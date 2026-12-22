@@ -1,0 +1,305 @@
+// ebike/api.hpp — PUBLIC CONTRACT of the engine-independent two-wheel physics core.
+//
+// This header is the shared contract between:
+//   * native/core        (implementation, pure C++20, NO Godot headers)
+//   * native/tests       (headless verification)
+//   * native/gdextension (Godot 4 binding: EBikeBody3D wraps BikeSim)
+//   * native/feedback    (haptics + audio DSP driven by BikeTelemetry)
+//   * game/              (GDScript reads telemetry as a Dictionary, see bottom)
+//
+// Rules: fields/functions may be ADDED, never renamed or removed without
+// updating every consumer.
+//
+// Conventions (identical to Godot so the binding is a straight copy):
+//   right = +X, up = +Y, forward = -Z. SI units, radians, double precision.
+//   Lean angle  > 0 = leaning right.   Steer angle > 0 = bars turned right.
+//   Pitch angle > 0 = nose up (wheelie).
+//   Wheel spin  > 0 = rolling forward. Wheel index 0 = front, 1 = rear.
+#pragma once
+#include <cstdint>
+
+namespace ebike {
+
+struct Vec3 { double x = 0, y = 0, z = 0; };
+struct Quat { double x = 0, y = 0, z = 0, w = 1; };
+
+// ---------------------------------------------------------------- surfaces --
+enum class Surface : uint8_t {
+    DryAsphalt = 0,
+    WetAsphalt,
+    PaintMetal,   // painted road markings, metal grates (very slippery wet)
+    PumpTarmac,   // smooth concrete / pump-track tarmac
+    Hardpack,     // hardpack dirt / clay
+    Gravel,       // loose gravel
+    Mud,          // mud / ruts
+    Sand,
+    Grass,
+    Wood,         // wooden ramps
+    Count
+};
+enum class TireType : uint8_t { Slick = 0, DualSport, Knobby, Count };
+enum class DriveType : uint8_t { RearHub = 0, MidDrive };
+enum class PowerMap : uint8_t { Eco = 0, Street, Race, Full, Count };
+
+// Per-surface tyre/ground parameters (the "surface physics matrix").
+// Looked up with surface_params(); grip is further scaled by
+// tire_surface_grip(TireType, Surface).
+struct SurfaceParams {
+    const char* name;
+    double mu_long;          // peak longitudinal friction coefficient
+    double mu_lat;           // peak lateral friction coefficient
+    double slide_ratio;      // sliding mu / peak mu (falloff past the peak)
+    double stiffness;        // slip-stiffness scale (1 = asphalt; loose < 1)
+    double rolling_resist;   // rolling resistance coefficient Crr
+    double sinkage;          // max tyre sinkage in metres at reference load
+    double sink_drag;        // extra drag coefficient per metre of sinkage
+    double roughness_amp;    // metres, small-scale height noise amplitude
+    double roughness_freq;   // 1/m spatial frequency of that noise
+    double roost;            // 0..1 how much material the tyre throws
+    double haptic_gain;      // 0..1 base texture rumble strength
+};
+const SurfaceParams& surface_params(Surface s);
+double tire_surface_grip(TireType t, Surface s);   // multiplier on mu
+
+// ------------------------------------------------------------ ground query --
+struct GroundHit {
+    double  distance = 0;            // along the ray
+    Vec3    point;
+    Vec3    normal{0, 1, 0};
+    Surface surface = Surface::DryAsphalt;
+};
+// Implemented by the host: analytic terrain in tests, Jolt ray casts in Godot.
+struct IGroundQuery {
+    virtual ~IGroundQuery() = default;
+    // dir is normalised. Returns false when nothing is hit within max_dist.
+    virtual bool raycast(const Vec3& origin, const Vec3& dir, double max_dist,
+                         GroundHit& out) const = 0;
+};
+
+// -------------------------------------------------------------------- spec --
+struct SuspensionSpec {
+    double travel = 0.20;            // m, full stroke
+    double spring_rate = 9000;       // N/m at the wheel
+    double progression = 0.0;        // 0 = linear; >0 rising rate (linkage)
+    double preload = 0.010;          // m of spring preload
+    double damp_compression = 700;   // N s/m
+    double damp_rebound = 1100;      // N s/m
+    double bump_stop_rate = 250000;  // N/m over the last bump_stop_len
+    double bump_stop_len = 0.015;    // m
+};
+struct WheelSpec {
+    double radius = 0.34;            // m, loaded tyre outer radius
+    double unsprung_mass = 9.0;      // kg: wheel+tyre+brake (+hub motor!)
+    double spin_inertia = 0.45;      // kg m^2 about the axle
+    double tire_stiffness = 180000;  // N/m radial
+    double tire_damping = 400;       // N s/m
+    TireType tire = TireType::Knobby;
+    double tire_width = 0.07;        // m (affects sinkage / flotation)
+    double brake_torque_max = 350;   // N m at full lever
+};
+struct GeometrySpec {
+    double wheelbase = 1.26;         // m
+    double head_angle_deg = 64.0;    // from horizontal (rake = 90 - this)
+    double fork_offset = 0.040;      // m; trail derives from head angle + offset
+    double com_height = 0.62;        // m above ground, bike+rider, static sag
+    double com_rear_bias = 0.54;     // fraction of static weight on the rear
+    double steer_inertia = 0.25;     // kg m^2 fork+wheel+bars about steer axis
+    double steer_damping = 2.0;      // N m s/rad (steering damper + friction)
+    double steer_limit_deg = 42.0;
+    double fork_flex = 0.0;          // 0 = rigid MX fork .. 1 = noodle
+    double tail_x = 0.0, tail_y = 0.75, tail_z = 0.80;  // scrape point (body, +z = behind)
+    double drag_area = 0.55;         // CdA m^2
+};
+struct PowertrainSpec {
+    DriveType drive = DriveType::MidDrive;
+    double pack_voltage_nominal = 60;   // V
+    double pack_capacity_ah = 38;
+    double pack_resistance = 0.045;     // ohm (voltage sag)
+    double battery_amps_max = 110;      // controller battery-current limit
+    double phase_amps_max = 380;        // controller phase-current limit
+    double motor_kv = 60;               // rpm per volt (back-EMF)
+    double motor_resistance = 0.012;    // ohm phase resistance (heat)
+    double gear_ratio = 7.6;            // motor revs per wheel rev (1 for direct hub)
+    double efficiency = 0.90;           // drivetrain mechanical
+    double regen_amps_max = 30;         // battery charge-current limit
+    double motor_thermal_mass = 4500;   // J/K
+    double motor_cooling = 14;          // W/K to ambient
+    double motor_temp_limit = 120;      // degC where derating reaches zero
+    double motor_temp_derate_start = 95;
+    double ctrl_thermal_mass = 900;     // J/K
+    double ctrl_cooling = 6;            // W/K
+    double ctrl_resistance = 0.004;     // ohm equivalent (heat)
+    double ctrl_temp_limit = 90;
+};
+struct RiderSpec {
+    double mass = 78;                // kg
+    double shift_fore = 0.22;        // m max forward CoM shift
+    double shift_aft = 0.30;         // m max rearward
+    double shift_lat = 0.16;         // m each side
+    double shift_vert = 0.14;        // m crouch range (preload)
+    double agility = 9.0;            // rad/s natural freq of the body servo
+};
+// Rider-skill / arcade assists layered ON TOP of the physics. 0 = raw sim.
+struct AssistSpec {
+    double balance = 1.0;            // lean-angle steering controller gain
+    double low_speed_stability = 1.0;// feet-down roll righting below ~2 m/s
+    double max_lean_deg = 52.0;      // stick full deflection
+    double wheelie_assist = 0.0;     // 0 = manual balance point only
+    double air_control = 1.0;        // scales rider reaction torques in the air
+};
+struct BikeSpec {
+    const char*    name = "unnamed";
+    double         bike_mass = 58;   // kg total bike INCLUDING both unsprung masses
+    GeometrySpec   geo;
+    SuspensionSpec susp[2];
+    WheelSpec      wheel[2];
+    PowertrainSpec power;
+    RiderSpec      rider;
+    AssistSpec     assist;
+};
+
+enum class BikePreset : uint8_t {
+    DiyHub1000W = 0,   // Tier 1: heavy MTB frame, rear hub motor, weak brakes
+    LightEmoto6kW,     // Tier 2: Light Bee / Sting class mid-drive
+    Emoto20kW,         // Tier 3: 72V Ultra-class
+    Apex60kW,          // Tier 4: 80 hp full-size MX e-moto class
+    Count
+};
+BikeSpec make_preset(BikePreset p);
+
+// ------------------------------------------------------------------- input --
+struct BikeInput {
+    double   steer = 0;          // -1..1  left stick X  (+ = right)
+    double   throttle = 0;       //  0..1  R2 / RT
+    double   front_brake = 0;    //  0..1  L2 / LT
+    double   rear_brake = 0;     //  0..1  L1 / LB (analog if available)
+    double   body_lat = 0;       // -1..1  right stick X (+ = right)
+    double   body_fore = 0;      // -1..1  right stick Y (+ = forward, - = back)
+    double   crouch = 0;         //  0..1  preload (compress legs)
+    PowerMap power_map = PowerMap::Street;
+    int      regen_level = 1;    //  0..3
+};
+
+// ------------------------------------------------------------------- state --
+struct ChassisState {
+    Vec3 pos;                    // body origin = nominal bike+rider CoM
+    Quat rot;
+    Vec3 lin_vel;
+    Vec3 ang_vel;                // world frame
+};
+
+struct WheelTelemetry {
+    bool    grounded = false;
+    Surface surface = Surface::DryAsphalt;
+    double  load = 0;            // N normal force
+    double  slip_ratio = 0;      // (wR - v)/|v|, + = wheelspin, - = braking
+    double  slip_angle = 0;      // rad
+    double  spin = 0;            // rad/s
+    double  long_force = 0;      // N, + = drives bike forward
+    double  lat_force = 0;       // N, + = to the right
+    double  grip_usage = 0;      // 0..1+ fraction of available friction used
+    double  susp_travel = 0;     // m compressed
+    double  susp_travel_norm = 0;// 0..1
+    double  susp_velocity = 0;   // m/s, + = compressing
+    bool    bottomed = false;    // on the bump stop this tick
+    double  bottom_out_force = 0;// N from the bump stop
+    double  sinkage = 0;         // m
+    bool    locked = false;      // brake lock-up
+    double  rotor_temp = 20;     // degC
+    Vec3    contact_point;       // world
+    Vec3    contact_normal{0, 1, 0};
+    Vec3    center;              // world wheel centre (for visuals)
+};
+
+enum class CrashReason : uint8_t { None = 0, LowSide, HighSide, LoopOut, Endo, Impact };
+
+struct BikeTelemetry {
+    WheelTelemetry wheel[2];
+    double speed = 0;            // m/s magnitude
+    double forward_speed = 0;    // m/s along bike forward
+    double lean_angle = 0;       // rad
+    double pitch_angle = 0;      // rad
+    double steer_angle = 0;      // rad
+    double yaw_rate = 0;         // rad/s
+    double drift_angle = 0;      // rad, body slip angle
+    double accel_long = 0;       // m/s^2 (body frame)
+    double accel_lat = 0;
+    bool   airborne = false;     // both wheels off the ground
+    double air_time = 0;         // s, current flight (0 on the ground)
+    double landing_impact = 0;   // m/s closing speed of the last touchdown (decays)
+    // powertrain
+    double motor_rpm = 0;
+    double motor_torque = 0;     // N m at the motor shaft (- = regen)
+    double wheel_torque = 0;     // N m at the rear wheel
+    double power_kw = 0;         // electrical, - = regen
+    double battery_voltage = 0;  // sagged
+    double battery_current = 0;  // A, - = charging
+    double phase_current = 0;    // A
+    double soc = 1;              // 0..1
+    double motor_temp = 25;      // degC
+    double motor_temp_norm = 0;  // 0..1 of motor_temp_limit
+    double ctrl_temp = 25;
+    double thermal_derate = 1;   // 1 = full power, 0 = cut
+    PowerMap power_map = PowerMap::Street;
+    int    regen_level = 1;
+    // rider / stunts
+    Vec3   rider_offset;         // body-frame CoM shift currently applied
+    bool   tail_contact = false; // scrape point touching the ground
+    double tail_scrape_speed = 0;// m/s sliding speed while scraping
+    Surface tail_surface = Surface::DryAsphalt;
+    bool   crashed = false;
+    CrashReason crash_reason = CrashReason::None;
+};
+
+// --------------------------------------------------------------------- sim --
+struct SimConfig {
+    double gravity = 9.81;
+    double air_density = 1.20;
+    double ambient_temp = 25;
+    // true  : core also resolves frame/tail/bar contact with the ground
+    //         (headless tests, no host physics engine).
+    // false : host (Jolt) owns chassis collision; core only does wheels,
+    //         and merely *detects* tail contact for telemetry.
+    bool   body_contacts = true;
+    bool   crash_detection = true;
+};
+
+class BikeSim {
+public:
+    explicit BikeSim(const BikeSpec& spec, const SimConfig& cfg = {});
+    ~BikeSim();
+    BikeSim(const BikeSim&) = delete;
+    BikeSim& operator=(const BikeSim&) = delete;
+
+    // Place the bike; zeroes wheel spin, settles suspension at static sag.
+    void reset(const ChassisState& chassis);
+
+    // Advance by dt using `substeps` equal fixed sub-steps (dt/substeps should
+    // be 1/240 s or smaller). The core integrates the chassis internally over
+    // the sub-steps (semi-implicit Euler) and writes the result to `chassis`.
+    //   Standalone host : use chassis.pos/rot/vel as the new truth.
+    //   Godot/Jolt host : called from _integrate_forces with custom_integrator;
+    //                     copy only lin_vel/ang_vel back to the body and let
+    //                     Jolt integrate the pose + resolve chassis collisions.
+    // Fully deterministic: same inputs -> bit-identical outputs.
+    void advance(double dt, int substeps, const BikeInput& input,
+                 const IGroundQuery& ground, ChassisState& chassis);
+
+    const BikeTelemetry& telemetry() const;
+    const BikeSpec&      spec() const;
+    void                 set_spec(const BikeSpec& spec);  // live upgrades (garage)
+    double               steer_angle() const;
+    double               wheel_rotation(int i) const;     // accumulated rad, for visuals
+    void                 clear_crash();
+
+private:
+    struct Impl;
+    Impl* impl_;
+};
+
+// GDScript telemetry contract: EBikeBody3D.get_telemetry() returns a Dictionary
+// whose keys are the BikeTelemetry field names above (snake_case). Per-wheel
+// fields are prefixed "front_" / "rear_" (e.g. "rear_slip_ratio",
+// "front_susp_velocity", "rear_surface" as int). Enums are ints. Vec3 -> Vector3.
+
+}  // namespace ebike
