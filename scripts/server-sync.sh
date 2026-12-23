@@ -12,13 +12,16 @@
 #
 # Environment:
 #   EBIKE_SERVER_HOST  SSH alias                (default: ebike-server)
-#   EBIKE_SERVER_DIR   install dir on the server (default: ebike-server, relative to the
-#                      remote home; for a Pterodactyl server use its volume path)
+#   EBIKE_SERVER_DIR   live server folder (default: the Pterodactyl server's volume)
+#   EBIKE_STAGE_DIR    staging folder in the remote home (default: ebike-server)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 HOST="${EBIKE_SERVER_HOST:-ebike-server}"
-RDIR="${EBIKE_SERVER_DIR:-ebike-server}"
+# Staging install in the remote home (deploy.sh target, native library build).
+STAGE_DIR="${EBIKE_STAGE_DIR:-ebike-server}"
+# Live server files: the Pterodactyl server's volume (mounted as /home/container).
+RDIR="${EBIKE_SERVER_DIR:-/var/lib/pterodactyl/volumes/d7d5dc6a-010d-447e-8d59-a2bede471c9e}"
 EXCLUDES=(.godot bin assets addons)
 
 # Printed on both sides, so the two listings are produced identically.
@@ -34,6 +37,21 @@ remote_manifest() {
     # that pack was built from. The remote login shell may not be bash.
     ssh -o BatchMode=yes -o ConnectTimeout="${EBIKE_SSH_TIMEOUT:-8}" "$HOST" bash -s <<EOF
 cat "${RDIR}/MANIFEST.sha256" 2>/dev/null || true
+EOF
+}
+
+# Is the running container older than the pack on disk? (Pterodactyl names
+# the container after the server UUID, which is the volume folder's name.)
+running_state() {
+    ssh -o BatchMode=yes -o ConnectTimeout=8 "$HOST" bash -s <<EOF 2>/dev/null || true
+c="\$(basename "${RDIR}")"
+started="\$(docker inspect -f '{{.State.StartedAt}}' "\$c" 2>/dev/null)" || { echo "server process: not running"; exit 0; }
+[ "\$(docker inspect -f '{{.State.Running}}' "\$c")" = true ] || { echo "server process: stopped"; exit 0; }
+if [ "\$(date -d "\$started" +%s)" -lt "\$(stat -c %Y "${RDIR}/ebike-server.pck")" ]; then
+    echo "server process: RUNNING OLD CODE (started before the last push) - restart it in the panel"
+else
+    echo "server process: running the pushed code"
+fi
 EOF
 }
 
@@ -59,6 +77,7 @@ EOF
     rm -rf "$tmp"
     if [[ -z "$changed$missing$extra" ]]; then
         echo "IN SYNC"
+        running_state
         return 0
     fi
     count() { if [[ -z "$1" ]]; then echo 0; else printf '%s\n' "$1" | wc -l; fi; }
@@ -72,18 +91,30 @@ EOF
 }
 
 do_push() {
-    # Build and copy the server pack (never uses sudo), then record what it was built from.
+    # 1. Build the pack and stage it in the remote home (never uses sudo, never starts anything).
     # shellcheck disable=SC2086
-    "${ROOT}/deploy/deploy.sh" --host "$HOST" ${EBIKE_DEPLOY_ARGS:---build-on-host}
+    "${ROOT}/deploy/deploy.sh" --host "$HOST" ${EBIKE_DEPLOY_ARGS:---build-on-host} | grep -E "^==>|ERROR|pck" || true
+    # 2. Copy pack + native library into the live volume. Wings owns the files
+    #    (group-writable), so copy contents only and keep its owner and modes.
     local tmp stamp
     tmp="$(mktemp)"; local_manifest > "$tmp"
     stamp="$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo '?')$(git -C "$ROOT" diff --quiet HEAD -- game 2>/dev/null || echo ' +uncommitted changes'), pushed $(date -u +%Y-%m-%dT%H:%MZ)"
-    rsync -a --chmod=F644 "$tmp" "${HOST}:${RDIR}/MANIFEST.sha256"; rm -f "$tmp"
     ssh -o BatchMode=yes "$HOST" bash -s <<EOF
+set -e
+test -d "${RDIR}" || { echo "live server folder not found: ${RDIR}" >&2; exit 1; }
+mkdir -p "${RDIR}/bin"
+cat "\$HOME/${STAGE_DIR}/ebike-server.pck" > "${RDIR}/ebike-server.pck.new"
+mv -f "${RDIR}/ebike-server.pck.new" "${RDIR}/ebike-server.pck"
+for f in "\$HOME/${STAGE_DIR}"/bin/*.so; do
+    [ -e "\$f" ] || continue
+    cat "\$f" > "${RDIR}/bin/\$(basename "\$f").new"
+    mv -f "${RDIR}/bin/\$(basename "\$f").new" "${RDIR}/bin/\$(basename "\$f")"
+done
 printf '%s\\n' "${stamp}" > "${RDIR}/DEPLOYED"
 EOF
-    echo "pushed. A running server keeps the old code until it is restarted with:"
-    echo "    ~/${RDIR}/deploy/server-ctl.sh stop && ~/${RDIR}/deploy/server-ctl.sh start   (on the server)"
+    ssh -o BatchMode=yes "$HOST" bash -c "'cat > \"${RDIR}/MANIFEST.sha256\"'" < "$tmp"; rm -f "$tmp"
+    echo "pushed to ${HOST}:${RDIR}"
+    echo "RESTART the server in the Pterodactyl panel to load the new code."
     do_check
 }
 
