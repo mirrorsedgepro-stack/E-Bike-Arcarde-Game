@@ -36,17 +36,17 @@ ask()  {   # ask "question" -> 0 for yes
 # ------------------------------------------------------------------ status --
 status_deps() {
     command -v godot >/dev/null && command -v blender >/dev/null \
-        && command -v aarch64-linux-gnu-g++ >/dev/null && echo done || echo "to do"
+        && command -v aarch64-linux-gnu-g++ >/dev/null && echo "done" || echo "to do"
 }
 status_dem() {
     if compgen -G "${DEM_DIR}/*.tif" >/dev/null || compgen -G "${DEM_DIR}/*.tiff" >/dev/null; then
-        echo done
+        echo "done"
     else
         echo "to do"
     fi
 }
-status_licences() { [[ -s "$LICENCE_FILE" ]] && echo done || echo "to do"; }
-status_github()   { gh auth status >/dev/null 2>&1 && echo done || echo "optional"; }
+status_licences() { [[ -s "$LICENCE_FILE" ]] && echo "done" || echo "to do"; }
+status_github()   { gh auth status >/dev/null 2>&1 && echo "done" || echo "optional"; }
 status_playtest() { echo "any time"; }
 
 # ------------------------------------------------------------------- steps --
@@ -94,7 +94,7 @@ step_dem() {
     done < <(find "$src" -maxdepth 2 -type f \( -iname '*dem*.tif' -o -iname '*dem*.tiff' \) -print0)
     # Zips: pull out only the GeoTIFFs (and their sidecars), never run anything.
     while IFS= read -r -d '' f; do
-        if unzip -l "$f" 2>/dev/null | grep -qiE '\.tiff?$'; then
+        if grep -qiE '\.tiff?$' < <(unzip -l "$f" 2>/dev/null); then
             note "unzip $(basename "$f")"
             unzip -n -j -q "$f" '*.tif' '*.tiff' '*.TIF' '*.tfw' '*.prj' -d "$DEM_DIR" 2>/dev/null
             found=$((found + 1))
