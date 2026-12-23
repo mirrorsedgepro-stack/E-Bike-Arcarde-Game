@@ -30,9 +30,12 @@ double motor_kt(const PowertrainSpec& s);
 double thermal_derate(const PowertrainSpec& s, const PowertrainState& st);
 
 // Pure function of the current state; does not modify `st`.
+// regen_scale (0..1) gates regenerative braking (0 while the driven wheel is
+// in the air); regen also tapers to zero between 95 % and 98 % SoC.
 PowertrainOut powertrain_eval(const PowertrainSpec& s, const PowertrainState& st,
                               double throttle, PowerMap map, int regen_level,
-                              double wheel_spin, double wheel_radius);
+                              double wheel_spin, double wheel_radius,
+                              double regen_scale = 1.0);
 
 // Integrate SoC, sag and temperatures using the currents of `out`.
 void powertrain_integrate(const PowertrainSpec& s, PowertrainState& st,

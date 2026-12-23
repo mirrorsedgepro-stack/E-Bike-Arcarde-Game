@@ -37,7 +37,7 @@ double thermal_derate(const PowertrainSpec& s, const PowertrainState& st) {
 
 PowertrainOut powertrain_eval(const PowertrainSpec& s, const PowertrainState& st,
                               double throttle, PowerMap map, int regen_level,
-                              double wheel_spin, double wheel_radius) {
+                              double wheel_spin, double wheel_radius, double regen_scale) {
     PowertrainOut o;
     const double kt = motor_kt(s);
     const double g = s.gear_ratio;
@@ -70,14 +70,17 @@ PowertrainOut powertrain_eval(const PowertrainSpec& s, const PowertrainState& st
         o.wheel_torque = o.motor_torque * g * s.efficiency;
         o.dtorque_dspin = kt * dI_dE * kt * g * g * s.efficiency;
         o.power_w = E * I + I * I * R;
-    } else if (regen_level > 0 && wm > 0) {
-        const double lvl = regen_level / 3.0;
+    } else if (regen_level > 0 && wm > 0 && regen_scale > 0) {
+        // a full pack cannot take charge: taper to nothing by 98 % SoC
+        const double accept = clampd(regen_scale, 0.0, 1.0) * (1.0 - smoothstep(0.95, 0.98, st.soc));
+        const double lvl = regen_level / 3.0 * accept;
         const double fade = smoothstep(1.0, 3.0, std::fabs(wheel_spin) * wheel_radius);
         const double i_batt_lim = s.regen_amps_max * lvl;
         // generator: E*I - I^2*R = V*i_batt  ->  smallest root
         double disc = E * E - 4.0 * R * V * i_batt_lim;
         double i_gen = disc > 0 ? (E - std::sqrt(disc)) / (2.0 * R) : E / (2.0 * R);
         double i_ph = std::min(i_gen, 0.45 * s.phase_amps_max * lvl) * fade * derate;
+        if (!(accept > 0)) i_ph = 0;
         if (i_ph < 0) i_ph = 0;
         I = -i_ph;
         o.motor_torque = kt * I;

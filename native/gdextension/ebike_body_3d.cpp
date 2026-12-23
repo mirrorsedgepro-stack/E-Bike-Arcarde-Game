@@ -46,6 +46,8 @@ void visit_wheel(const ebike::WheelTelemetry &w, F &f) {
     f("sinkage", w.sinkage);
     f("locked", w.locked);
     f("rotor_temp", w.rotor_temp);
+    f("wheel_speed", w.wheel_speed);
+    f("brake_fade", w.brake_fade);
     f("contact_point", w.contact_point);
     f("contact_normal", w.contact_normal);
     f("center", w.center);
@@ -70,6 +72,10 @@ void visit_telemetry(const ebike::BikeTelemetry &t, F &f) {
     f("airborne", t.airborne);
     f("air_time", t.air_time);
     f("landing_impact", t.landing_impact);
+    f("ground_time", t.ground_time);
+    f("landing_count", t.landing_count);
+    f("bottom_out_count", t.bottom_out_count);
+    f("crash_count", t.crash_count);
     f("motor_rpm", t.motor_rpm);
     f("motor_torque", t.motor_torque);
     f("wheel_torque", t.wheel_torque);
@@ -81,6 +87,7 @@ void visit_telemetry(const ebike::BikeTelemetry &t, F &f) {
     f("motor_temp", t.motor_temp);
     f("motor_temp_norm", t.motor_temp_norm);
     f("ctrl_temp", t.ctrl_temp);
+    f("ctrl_temp_norm", t.ctrl_temp_norm);
     f("thermal_derate", t.thermal_derate);
     f("power_map", static_cast<int>(t.power_map));
     f("regen_level", t.regen_level);
@@ -95,7 +102,7 @@ void visit_telemetry(const ebike::BikeTelemetry &t, F &f) {
 // Tripwire: a field added to the telemetry structs in api.hpp changes their
 // size and fails here until it is added to the visitors above (then update
 // the expected size). Keeps the Dictionary contract complete.
-static_assert(sizeof(ebike::WheelTelemetry) == 200 && sizeof(ebike::BikeTelemetry) == 648,
+static_assert(sizeof(ebike::WheelTelemetry) == 216 && sizeof(ebike::BikeTelemetry) == 712,
         "telemetry structs changed in api.hpp: update visit_wheel()/visit_telemetry() in ebike_body_3d.cpp");
 
 struct KeyCollector {
@@ -158,6 +165,12 @@ void EBikeBody3D::_notification(int p_what) {
 }
 
 void EBikeBody3D::rebuild_sim() {
+    if (sim_) {
+        const ebike::BikeTelemetry &old = sim_->telemetry();
+        count_base_[0] += old.landing_count;
+        count_base_[1] += old.bottom_out_count;
+        count_base_[2] += old.crash_count;
+    }
     sim_ = std::make_unique<ebike::BikeSim>(spec_, config_);
     needs_reset_ = true;
     events_primed_ = false;
@@ -247,7 +260,16 @@ void EBikeBody3D::_integrate_forces(PhysicsDirectBodyState3D *p_state) {
     const Transform3D sample_pose(Basis(q0.slerp(q1, k)), xf.origin.lerp(to_gd(chassis.pos), k));
     update_wheel_locals(sample_pose.is_finite() ? sample_pose : xf);
     telemetry_dirty_ = true;
-    emit_events(sim_->telemetry());
+    emit_events(counted_telemetry());
+}
+
+// Core telemetry with the event counters made monotonic across sim rebuilds.
+ebike::BikeTelemetry EBikeBody3D::counted_telemetry() const {
+    ebike::BikeTelemetry t = sim_->telemetry();
+    t.landing_count += count_base_[0];
+    t.bottom_out_count += count_base_[1];
+    t.crash_count += count_base_[2];
+    return t;
 }
 
 // Wheel visuals: body-local transform = wheel centre (suspension travel
@@ -275,12 +297,12 @@ void EBikeBody3D::update_wheel_locals(const Transform3D &p_body) {
 void EBikeBody3D::emit_events(const ebike::BikeTelemetry &t) {
     const bool bottomed[2] = { t.wheel[0].bottomed, t.wheel[1].bottomed };
     if (events_primed_) {
-        if (t.crashed && !was_crashed_) {
+        if (t.crash_count != seen_crash_count_) {
             emit_signal(sig_crashed_, static_cast<int>(t.crash_reason));
         }
-        // Ignore single-tick unloading over lips and kerbs: only a real
-        // flight counts as a landing.
-        if (was_airborne_ && !t.airborne && last_air_time_ >= MIN_FLIGHT_FOR_LANDED) {
+        // One per real landing: the core ignores wheels skipping over lips
+        // and kerbs and the rebound hop after a hard touchdown.
+        if (t.landing_count != seen_landing_count_) {
             emit_signal(sig_landed_, t.landing_impact);
         }
         for (int i = 0; i < 2; i++) {
@@ -290,9 +312,8 @@ void EBikeBody3D::emit_events(const ebike::BikeTelemetry &t) {
         }
     }
     events_primed_ = true;
-    was_crashed_ = t.crashed;
-    was_airborne_ = t.airborne;
-    last_air_time_ = t.airborne ? t.air_time : 0.0;
+    seen_crash_count_ = t.crash_count;
+    seen_landing_count_ = t.landing_count;
     was_bottomed_[0] = bottomed[0];
     was_bottomed_[1] = bottomed[1];
 }
@@ -372,6 +393,15 @@ void EBikeBody3D::set_body_lat(double v) { input_.body_lat = clamp_finite(v, -1.
 void EBikeBody3D::set_body_fore(double v) { input_.body_fore = clamp_finite(v, -1.0, 1.0); }
 void EBikeBody3D::set_crouch(double v) { input_.crouch = clamp_finite(v, 0.0, 1.0); }
 
+void EBikeBody3D::set_trick_input(double p_feet_off, double p_hands_off, double p_leg_out) {
+    input_.feet_off = clamp_finite(p_feet_off, 0.0, 1.0);
+    input_.hands_off = clamp_finite(p_hands_off, 0.0, 1.0);
+    input_.leg_out = clamp_finite(p_leg_out, -1.0, 1.0);
+}
+void EBikeBody3D::set_feet_off(double v) { input_.feet_off = clamp_finite(v, 0.0, 1.0); }
+void EBikeBody3D::set_hands_off(double v) { input_.hands_off = clamp_finite(v, 0.0, 1.0); }
+void EBikeBody3D::set_leg_out(double v) { input_.leg_out = clamp_finite(v, -1.0, 1.0); }
+
 void EBikeBody3D::set_power_map(PowerMapMode p_map) {
     input_.power_map = static_cast<ebike::PowerMap>(
             std::clamp(static_cast<int>(p_map), 0, static_cast<int>(POWER_MAP_COUNT) - 1));
@@ -385,7 +415,7 @@ void EBikeBody3D::set_regen_level(int p_level) {
 
 void EBikeBody3D::fill_telemetry() {
     ValueWriter writer{ telemetry_, telemetry_keys_ };
-    visit_telemetry(sim_->telemetry(), writer);
+    visit_telemetry(counted_telemetry(), writer);
     telemetry_dirty_ = false;
 }
 
@@ -450,8 +480,16 @@ void EBikeBody3D::reset_bike(const Transform3D &p_transform) {
 
 void EBikeBody3D::clear_crash() {
     sim_->clear_crash();
-    was_crashed_ = false;
     telemetry_dirty_ = true;
+}
+
+void EBikeBody3D::set_state_of_charge(double p_soc) {
+    sim_->set_state_of_charge(clamp_finite(p_soc, 0.0, 1.0));
+    telemetry_dirty_ = true;
+}
+
+double EBikeBody3D::get_state_of_charge() const {
+    return sim_->telemetry().soc;
 }
 
 String EBikeBody3D::get_surface_name(int p_surface) {
@@ -513,6 +551,13 @@ void EBikeBody3D::_bind_methods() {
     ClassDB::bind_method(D_METHOD("get_body_fore"), &EBikeBody3D::get_body_fore);
     ClassDB::bind_method(D_METHOD("set_crouch", "value"), &EBikeBody3D::set_crouch);
     ClassDB::bind_method(D_METHOD("get_crouch"), &EBikeBody3D::get_crouch);
+    ClassDB::bind_method(D_METHOD("set_trick_input", "feet_off", "hands_off", "leg_out"), &EBikeBody3D::set_trick_input, DEFVAL(0.0));
+    ClassDB::bind_method(D_METHOD("set_feet_off", "value"), &EBikeBody3D::set_feet_off);
+    ClassDB::bind_method(D_METHOD("get_feet_off"), &EBikeBody3D::get_feet_off);
+    ClassDB::bind_method(D_METHOD("set_hands_off", "value"), &EBikeBody3D::set_hands_off);
+    ClassDB::bind_method(D_METHOD("get_hands_off"), &EBikeBody3D::get_hands_off);
+    ClassDB::bind_method(D_METHOD("set_leg_out", "value"), &EBikeBody3D::set_leg_out);
+    ClassDB::bind_method(D_METHOD("get_leg_out"), &EBikeBody3D::get_leg_out);
     ClassDB::bind_method(D_METHOD("set_power_map", "power_map"), &EBikeBody3D::set_power_map);
     ClassDB::bind_method(D_METHOD("get_power_map"), &EBikeBody3D::get_power_map);
     ClassDB::bind_method(D_METHOD("set_regen_level", "level"), &EBikeBody3D::set_regen_level);
@@ -529,6 +574,8 @@ void EBikeBody3D::_bind_methods() {
     ClassDB::bind_method(D_METHOD("is_crashed"), &EBikeBody3D::is_crashed);
     ClassDB::bind_method(D_METHOD("reset_bike", "transform"), &EBikeBody3D::reset_bike);
     ClassDB::bind_method(D_METHOD("clear_crash"), &EBikeBody3D::clear_crash);
+    ClassDB::bind_method(D_METHOD("set_state_of_charge", "soc"), &EBikeBody3D::set_state_of_charge);
+    ClassDB::bind_method(D_METHOD("get_state_of_charge"), &EBikeBody3D::get_state_of_charge);
     ClassDB::bind_method(D_METHOD("get_sim_time_usec"), &EBikeBody3D::get_sim_time_usec);
     ClassDB::bind_method(D_METHOD("get_sim_time_avg_usec"), &EBikeBody3D::get_sim_time_avg_usec);
     ClassDB::bind_method(D_METHOD("get_rays_last_tick"), &EBikeBody3D::get_rays_last_tick);
@@ -557,6 +604,9 @@ void EBikeBody3D::_bind_methods() {
     ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "body_lat", PROPERTY_HINT_RANGE, "-1,1,0.001", rt), "set_body_lat", "get_body_lat");
     ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "body_fore", PROPERTY_HINT_RANGE, "-1,1,0.001", rt), "set_body_fore", "get_body_fore");
     ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "crouch", PROPERTY_HINT_RANGE, "0,1,0.001", rt), "set_crouch", "get_crouch");
+    ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "feet_off", PROPERTY_HINT_RANGE, "0,1,0.001", rt), "set_feet_off", "get_feet_off");
+    ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "hands_off", PROPERTY_HINT_RANGE, "0,1,0.001", rt), "set_hands_off", "get_hands_off");
+    ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "leg_out", PROPERTY_HINT_RANGE, "-1,1,0.001", rt), "set_leg_out", "get_leg_out");
     ADD_PROPERTY(PropertyInfo(Variant::INT, "power_map", PROPERTY_HINT_ENUM, "Eco,Street,Race,Full", rt), "set_power_map", "get_power_map");
     ADD_PROPERTY(PropertyInfo(Variant::INT, "regen_level", PROPERTY_HINT_RANGE, "0,3,1", rt), "set_regen_level", "get_regen_level");
 
@@ -594,6 +644,7 @@ void EBikeBody3D::_bind_methods() {
     BIND_ENUM_CONSTANT(CRASH_LOOP_OUT);
     BIND_ENUM_CONSTANT(CRASH_ENDO);
     BIND_ENUM_CONSTANT(CRASH_IMPACT);
+    BIND_ENUM_CONSTANT(CRASH_TRICK_BAIL);
 
     BIND_ENUM_CONSTANT(WHEEL_FRONT);
     BIND_ENUM_CONSTANT(WHEEL_REAR);
@@ -604,3 +655,4 @@ static_assert(static_cast<int>(EBikeBody3D::SURFACE_COUNT) == static_cast<int>(e
 static_assert(static_cast<int>(EBikeBody3D::PRESET_COUNT) == static_cast<int>(ebike::BikePreset::Count));
 static_assert(static_cast<int>(EBikeBody3D::POWER_MAP_COUNT) == static_cast<int>(ebike::PowerMap::Count));
 static_assert(static_cast<int>(EBikeBody3D::CRASH_IMPACT) == static_cast<int>(ebike::CrashReason::Impact));
+static_assert(static_cast<int>(EBikeBody3D::CRASH_TRICK_BAIL) == static_cast<int>(ebike::CrashReason::TrickBail));

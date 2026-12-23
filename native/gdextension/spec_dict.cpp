@@ -19,6 +19,7 @@ template <class S, class V>
 void visit_wheel(S &s, V &v) {
     F(radius); F(unsprung_mass); F(spin_inertia); F(tire_stiffness);
     F(tire_damping); F(tire); F(tire_width); F(brake_torque_max);
+    F(rotor_thermal_mass); F(rotor_cooling); F(brake_fade_temp);
 }
 template <class S, class V>
 void visit_geo(S &s, V &v) {
@@ -52,7 +53,7 @@ void visit_assist(S &s, V &v) {
     static_assert(sizeof(ebike::m_struct) == (m_slots) * sizeof(double), \
             #m_struct " changed in api.hpp: update its visit function in spec_dict.cpp")
 EBIKE_SPEC_SLOTS(SuspensionSpec, 8);
-EBIKE_SPEC_SLOTS(WheelSpec, 8);         // 7 doubles + TireType
+EBIKE_SPEC_SLOTS(WheelSpec, 11);        // 10 doubles + TireType
 EBIKE_SPEC_SLOTS(GeometrySpec, 13);
 EBIKE_SPEC_SLOTS(PowertrainSpec, 19);   // DriveType + 18 doubles
 EBIKE_SPEC_SLOTS(RiderSpec, 6);
