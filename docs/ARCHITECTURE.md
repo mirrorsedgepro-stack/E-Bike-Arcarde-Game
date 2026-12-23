@@ -1,7 +1,8 @@
 # System Architecture & Mini-PC Optimization Specification
 
 E-bike simulator: physics-driven two-wheel handling, stunts and police pursuit in a
-condensed 16 km × 16 km Sydney, built on Godot 4.8 with a C++20 physics core, tuned
+1:1 scale 16 km × 16 km recreation of Oran Park, NSW (§6.0; the condensed Sydney of earlier
+drafts is superseded), built on Godot 4.8 with a C++20 physics core, tuned
 for integrated-GPU mini-PCs (reference machine: Ryzen 7 7735HS / Radeon 680M).
 
 **How to read this document**
@@ -31,7 +32,7 @@ and that header disagree, the header wins and this document is wrong.
 | Stable 60 FPS at 1080p output on a Radeon 680M (reference); the same on a 780M and on Intel Arc iGPUs, a lower tier on Iris Xe (§1.2) | Ray tracing, SDFGI/VoxelGI, 4K, 120 FPS |
 | Deterministic, engine-independent core that is tested headless | Networked multiplayer / rollback (determinism makes it possible later; not planned) |
 | Every VFX, haptic and audio cue driven by physics telemetry | Hand-triggered, animation-driven effects |
-| A believable *condensed* Sydney built from open data | A 1:1 GIS-accurate city, real brands, real police insignia |
+| A true-scale 16 km × 16 km Oran Park (Western Sydney) built from open data: real roads, real elevation, real footprints (§6.0) | Survey-grade accuracy, hand-modelled landmarks, real brands, real police insignia |
 | Arch Linux / CachyOS first | Windows, macOS, consoles, Steam Deck verification (should work; not a target) |
 
 ### 1.2 Target machine
@@ -747,9 +748,52 @@ BikeTelemetry ─► ebike_feedback synth (C++, 48 kHz stereo float)
 
 ---
 
-## 6. World: condensed Sydney, 16 km × 16 km **[P3]**
+## 6. World: Oran Park 1:1, 16 km × 16 km **[P3]**
 
 Nothing in this section exists in Phase 1. Phase 1 uses a hand-built testbed scene.
+
+### 6.0 Lead decisions of 2026-12-23: Oran Park at 1:1 is the primary map
+
+These decisions supersede parts of §6.1–6.10, which are kept below as the record of the earlier design. Where
+a later subsection disagrees with this one, this one holds. The data pipeline, file formats and measurements
+are in [ORAN_PARK.md](ORAN_PARK.md).
+
+1. **Primary multiplayer map = Oran Park, NSW, at true scale.** A 16 km × 16 km square centred on Oran Park
+   Town Centre (lat −33.9996, lon 150.7440), in GDA2020 / MGA zone 56 (`EPSG:7856`): 1 Godot unit = 1 grid
+   metre, east → +X, north → −Z. It covers Oran Park, Harrington Park, Gregory Hills, Narellan, Cobbitty and
+   the edges of Camden, Bringelly and Leppington. **The condensed Sydney (§6.3) is dropped as the plan**; its
+   tool (`build_map_data.py`) stays as an optional small-area importer. The grid of §6.1 is unchanged
+   (256 chunks of 1 km, same indices, same `chunk_id` as `game/net/net_protocol.gd`), and "0 = harbour surface"
+   no longer applies: heights are real elevations (about 42–170 m in this square).
+2. **Terrain3D on clients, with all 256 regions loaded; no Terrain3D on the server.** Clients use Terrain3D
+   (`region_size 512`, `vertex_spacing 1.953125`, chunk `(cx, cz)` = region `(cx − 8, cz − 8)`), fed from the
+   EXR / r16 tiles. At the measured 3.33 MiB per region that is about **850 MiB** for the whole map. This is the
+   main min-spec concern: it fits the 22 GB reference machine but not comfortably an 8 GB mini PC next to the
+   §1.5 budgets. Proposed option, supported by the data without a rebuild: full-resolution regions only within
+   a few kilometres of the players, and the same node grid decimated 4× (128² samples, 7.8 m) for distant
+   regions, about 0.2 MiB each; this needs either Terrain3D's runtime `add_region` / `remove_region` (cost
+   still to **VERIFY**, §6.10 caveat 1) or a plain low-poly mesh for the far field. The **headless ARM64 server
+   does not load Terrain3D at all**: it uses the 65 × 65 height fields (`server/heightfields/`, 3.2 MiB for the
+   map), the building collision chunks and the lane graph, 51 MiB in total.
+3. **No floating origin.** Terrain3D ignores its node transform (§6.10, observed), the largest coordinate is
+   8 km, and the bike core computes in doubles. §6.8–6.9 are therefore **not** implemented. The cost is the one
+   computed in §6.8: at 4–8 km from the origin a single-precision ray-hit position is quantised to about
+   0.5 mm (1 mm beyond 8.2 km, which the map never reaches), i.e. up to roughly 88 N steps through a 180 kN/m
+   tyre. **This is an accepted risk that still has to be measured** (risk 10, Phase 3 exit criterion 5): ride
+   the same test at the map centre and at a corner and compare tyre-force noise. Fallbacks if it is felt:
+   filter the hit height over the three-ray patch (already planned), or resolve contact height in the core in
+   doubles from the height field instead of from the float ray hit.
+4. **Per-hit surface for terrain.** The terrain is one collider per chunk whose surface changes under the
+   wheel, so the "one `ebike::Surface` per collider" rule cannot hold for it. For terrain hits the surface
+   comes from the Terrain3D control map (clients) or the per-chunk surface raster `surface/s_XX_YY.png` /
+   `.s8` (anything without Terrain3D), looked up at the hit position. Road, kerb and footpath meshes keep the
+   old rule: the chunk loader builds one static body per surface id and tags it (ORAN_PARK.md §5.3).
+
+What already exists (built and measured, ORAN_PARK.md): the OSM extract and layers, the left-hand-traffic lane
+graph (75,601 lane edges, 272 clockwise roundabouts, 94.8 % of car lane-km strongly connected), terrain tiles,
+road meshes, 55,270 buildings as visual and collision chunks, shared materials, and a reference chunk loader.
+What does not: LiDAR elevation (the build uses the 30 m fallback), Terrain3D integration, streaming, vegetation,
+the three venues (anchors are proposed), bridges and tunnels.
 
 ### 6.1 Grid and coordinates
 
@@ -778,6 +822,9 @@ for the project owner, not something an engineering spec can settle; it is in th
 register (§10.2). No Google/Apple/Nearmap imagery or data is used at any stage.
 
 ### 6.3 The condensing projection
+
+> **Superseded by §6.0 (decision 1).** The primary map is not condensed. Kept as the description of the
+> optional `condensed` preset of the Phase 0 tool.
 
 Greater Sydney is roughly 70 km across; the game is 16 km. A uniform scale would shrink
 streets to footpaths, so the world is built by **window-and-stitch**:
@@ -951,6 +998,9 @@ ring 2  far           rest in frustum   far.res: terrain LOD2 + impostor cards
 
 ### 6.8 Why a floating origin
 
+> **Superseded by §6.0 (decision 3):** no floating origin. The table below is still the reference for the
+> size of the accepted error and for the test that has to confirm it.
+
 Godot's official builds use 32-bit floats for scene transforms and for Jolt. The tyre is
 a very stiff spring fed by ray-hit positions, so float quantisation turns directly into
 force noise:
@@ -970,6 +1020,8 @@ buzz in the bars, shows up as false `grip_usage`, and feeds haptics and audio. W
 1 km of the origin the same steps are 11–22 N, under 4 %.
 
 ### 6.9 Origin rebasing
+
+> **Not implemented (§6.0, decision 3).**
 
 - **Rule:** when the player's |x| or |z| in scene space exceeds 1,000 m, shift the world
   by `−1000 · round(x / 1000)` on that axis. Shifts are whole chunks, so chunk-local data
@@ -1570,7 +1622,7 @@ Places where the Phase 0 brief could not be followed literally, and what was don
 | **0. Setup and asset retrieval** (done, §9.6) | Root installer and environment check; manifests and fetchers for CC0 PBR textures (ORM-packed, with materials), four HDRIs with environments, VFX sprites and flipbooks, the Sydney map data pipeline (DEM tiles, per-chunk OSM JSON, surface rasters), model ledger with LOD tooling, generated attribution | 1. `scripts/assets/fetch_all.sh --dry-run` resolves every manifest entry against the live APIs. 2. A real fetch of at least four texture slots, one HDRI and a 2 km × 2 km map area imports in Godot 4.8 with zero import errors and every generated `.tres` loads (done, `docs/ASSETS.md` §9). 3. The unit tests in `scripts/assets/tests` pass. 4. `docs/ATTRIBUTION.md` is in sync with the manifests. **Still open:** the full 256-chunk build, LiDAR elevation, and every model (manual steps) |
 | **1. Core physics and controls testbed** (done) | `ebike_core` with all DOFs, surfaces, powertrain, four presets; `native/tests`; `EBikeBody3D`; testbed scene with every surface, a jump, a slope and a kerb; DualSense + Xbox input; HUD telemetry; haptics; procedural audio; **core tyre and spark VFX** (roost, burnout, wet spray, landing burst, scrape sparks: implemented, `game/vfx`) | 1. `ctest` passes, including the determinism test. 2. Each preset rides a slalom, an emergency stop and a jump in the headless tests within stated envelopes. 3. With assists at zero the bike is rideable by counter-steering; with assists on a new player can lap the testbed without falling. 4. Testbed holds 60 FPS at the Medium tier on the target for 30 minutes (MangoHud log, 1 % low ≥ 55). 5. Core cost ≤ 0.15 ms per tick (custom monitor). 6. Adaptive triggers work over USB; Bluetooth either works or degrades cleanly with a message. 7. No audio underruns in 30 minutes. 8. Particle count never exceeds the tier cap (monitor) |
 | **2. Stunts, economy, roster, garage** (now) | Stunt tracker and scoring, combo pot, banking and forfeits; cash; garage with upgrades as spec deltas; four-bike progression; rider IK, leg tricks, ragdoll bail; **dynamic mud and dirt shader on the bike and on the rider** (§8.4, one shared material, instance uniforms); audio thread synth | 1. Each stunt in §3.9 has a replay-driven test that detects it and one that does not false-trigger. 2. Every upgrade is a data file; applying and removing all upgrades returns a bit-identical spec. 3. Save/load round-trips cash, bikes and bindings. 4. A crash forfeits the pot and a clean stop banks it, verified by scripted input. 5. Bail and reset never leave the bike or rider stuck (1,000 randomised crash soak) |
-| **3. World, venues, traffic, pedestrians, police** | Importer stages 2–3 on top of the Phase 0 map data; Terrain3D terrain (§6.10); 256 chunks; streaming; floating origin (or its replacement, §6.10); three venues; lane-graph traffic; pedestrians; heat 1–5; weather; remaining VFX | 1. The importer rebuilds the world from raw data with one command, deterministically (identical hashes). 2. A scripted 16 km diagonal ride at 130 km/h never shows an unloaded ring-0 chunk and never exceeds a 25 ms frame. 3. Memory stays within §1.5 for a 60-minute soak. 4. CBD under a heat-5 pursuit holds 60 FPS at Medium (dynamic scale allowed down to 0.67). 5. Tyre-force noise at the map corner equals that at the centre (origin rebasing test). 6. Attribution screens and licence files are present and reviewed. 7. Traffic obeys signals and keeps left in a 10-minute observer soak with zero deadlocked junctions |
+| **3. World, venues, traffic, pedestrians, police** | **Oran Park 1:1 map (§6.0; data pipeline done, ORAN_PARK.md)**: install and stream the 256 chunks (terrain tiles, road meshes, building visual / collision chunks); Terrain3D terrain on clients, height fields on the server; no floating origin; LiDAR elevation in place of the fallback; three venues on the proposed anchors; lane-graph traffic on `road_graph.bin`; pedestrians; heat 1–5; weather; remaining VFX | 1. The importer rebuilds the world from raw data with one command, deterministically (identical hashes). 2. A scripted 16 km diagonal ride at 130 km/h never shows an unloaded ring-0 chunk and never exceeds a 25 ms frame. 3. Memory stays within §1.5 for a 60-minute soak. 4. CBD under a heat-5 pursuit holds 60 FPS at Medium (dynamic scale allowed down to 0.67). 5. Tyre-force noise at a map corner (8 km from the origin, no rebasing) is measured against the centre and is either below the haptics / `grip_usage` noise floor or mitigated (§6.0 decision 3). 5a. No output in the build carries `low_res_fallback: true`. 6. Attribution screens and licence files are present and reviewed. 7. Traffic obeys signals and keeps left in a 10-minute observer soak with zero deadlocked junctions |
 
 ### 10.2 Risk register
 
@@ -1585,7 +1637,7 @@ Places where the Phase 0 brief could not be followed literally, and what was don
 | 7 | **godot-cpp ABI drift** between the pinned godot-cpp, the pacman Godot and `tools/godot` | Medium | High | Pin `EBIKE_GODOTCPP_REF` and API level; CI smoke test loads the extension in the exact engine binary; `compatibility_minimum` in the `.gdextension` file |
 | 8 | **Importer data quality**: missing building heights, broken lane tags, DEM artefacts under bridges and along the harbour | High | Medium | Zone defaults, validation reports per chunk, hand-fix overlay files that survive re-imports |
 | 9 | **Licensing**: ODbL share-alike interpretation, DEM attribution wording, asset provenance | Medium | High | §6.2 plan; publish the derived database; owner sign-off before any public build; asset ledger |
-| 10 | Float precision far from the origin | Certain without mitigation | High | Floating origin (§6.8–6.9), with a test at the map corner |
+| 10 | Float precision far from the origin, **now without a floating origin** (§6.0 decision 3): up to 0.5 mm hit quantisation at 4–8 km | Certain | Medium to High, unmeasured | Corner-versus-centre test (Phase 3 criterion 5); three-ray patch filtering; if needed, contact height from the height field in doubles inside the core |
 | 11 | Streaming hitches from shader compilation or collider creation | Medium | Medium | Pre-compile material variants at load, time-sliced instantiation, colliders prebuilt in resources |
 | 12 | Audio latency or underruns with the generator path | Medium | Low | Queue-depth monitor; Phase 2 audio-thread playback |
 | 13 | Thermal throttling in long sessions | Medium | Medium | Frame caps, 30-minute soak as an exit criterion |
@@ -1599,6 +1651,12 @@ Places where the Phase 0 brief could not be followed literally, and what was don
 | 21 | Fallback elevation is a 30 m surface model: unrideable streets if it ships | Certain without LiDAR | High | Outputs are flagged `low_res_fallback`; ELVIS checklist; release gate: no fallback tiles in a public build |
 | 22 | Asset choices made from API metadata, not by eye | Medium | Low | Art pass over the 19 texture slots; ids are one-line changes in the manifest |
 | 23 | Intel iGPU support is specified but untested | Medium | Medium | §1.2 list; needs at least one Arc and one Iris Xe machine before it is advertised |
+| 24 | **Oran Park LiDAR not ordered**: ELVIS delivers by e-mail link, so a person must request it; until then the whole map sits on a smoothed 30 m surface model | Certain until done | High | Checklist in ORAN_PARK.md §3; pipeline ingests the tiles unchanged; exit criterion 5a |
+| 25 | **850 MiB of Terrain3D regions on 8 GB machines** (§6.0 decision 2) | High | High | Decimated far regions or a far-field mesh from the same grid; decide after a GPU and memory test with all 256 regions |
+| 26 | OpenStreetMap maps only 17 % of the buildings in the square; the rest come from a machine-extracted footprint set of unknown date (skewed or missing houses, empty new streets) | Certain | Medium | `src` recorded per building; `--osm-only` build; contribute footprints to OSM for the streets that matter; licence sign-off (risk 9) |
+| 27 | Lane graph: 5 % of car lane-km is outside the main strongly connected component (map-edge carriageways, 47 lanes without exit); OSM lane and turn tags are sparse | Certain | Medium | `in_main_component` per lane; edge despawn / respawn rule; `roads_report.json` lists the numbers per build |
+| 28 | Bridges and tunnels (353 ways) are not modelled: roads follow the graded terrain | Certain | Medium | Listed in `terrain_report.json`; deck and cut generation or hand work before those roads are used for pursuits |
+| 29 | Generated suburb looks bare and repetitive (no vegetation, fences, driveways; roofs approximated from rectangles; textures chosen from previews) | High | Medium | Vegetation and prop scatter from land use; art pass over `tools/oran_park_textures.json`; roof generator improvements |
 
 ---
 

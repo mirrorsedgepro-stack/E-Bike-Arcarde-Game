@@ -1,0 +1,479 @@
+{
+  "_comment": [
+    "Texture sets for the Oran Park 1:1 map. Read by tools/fetch_oran_park_textures.py through scripts/assets/fetch_textures.py (same schema as scripts/assets/texture_manifest.json).",
+    "Asset ids were chosen by querying both APIs on 2026-12-23 and looking at the sites' preview thumbnails and one in-engine render; nobody has compared them with photos of Oran Park yet. All are CC0 1.0.",
+    "representative=true marks the subset that tools/fetch_oran_park_textures.py downloads by default; --all fetches everything.",
+    "materials maps the material SLOT NAMES used inside the chunk .glb files to a texture set and its options. A slot whose texture set is not on disk gets a flat-colour material, so the map always loads."
+  ],
+  "schema": 1,
+  "default_format": "jpg",
+  "subdir": "oran_park",
+  "sources": {
+    "polyhaven": {
+      "api": "https://api.polyhaven.com",
+      "files_endpoint": "/files/{id}",
+      "info_endpoint": "/info/{id}",
+      "license": "CC0-1.0",
+      "license_url": "https://polyhaven.com/license"
+    },
+    "ambientcg": {
+      "api": "https://ambientcg.com/api/v2/full_json",
+      "license": "CC0-1.0",
+      "license_url": "https://docs.ambientcg.com/license/"
+    }
+  },
+  "slots": [
+    {
+      "slot": "op_brick_cream",
+      "title": "Cream / beige face brick (running bond)",
+      "source": "ambientcg",
+      "asset_id": "Bricks105",
+      "page_url": "https://ambientcg.com/a/Bricks105",
+      "license": "CC0-1.0",
+      "author": "ambientCG (Lennart Demes)",
+      "res": "2K",
+      "group": "building",
+      "surface": null,
+      "tile_size_m": 2.0,
+      "notes": "Light base brick. Charcoal, red and tan streets come from the vertex-colour tint, so the base must be pale.",
+      "representative": true
+    },
+    {
+      "slot": "op_brick_red",
+      "title": "Clean modern red face brick",
+      "source": "ambientcg",
+      "asset_id": "Bricks104",
+      "page_url": "https://ambientcg.com/a/Bricks104",
+      "license": "CC0-1.0",
+      "author": "ambientCG (Lennart Demes)",
+      "res": "2K",
+      "group": "building",
+      "surface": null,
+      "tile_size_m": 2.0,
+      "notes": "Alternative brick base for older Narellan / Camden streets.",
+      "representative": false
+    },
+    {
+      "slot": "op_render_white",
+      "title": "Smooth white render (stucco)",
+      "source": "ambientcg",
+      "asset_id": "Plaster001",
+      "page_url": "https://ambientcg.com/a/Plaster001",
+      "license": "CC0-1.0",
+      "author": "ambientCG (Lennart Demes)",
+      "res": "2K",
+      "group": "building",
+      "surface": null,
+      "tile_size_m": 2.0,
+      "notes": "Rendered walls; tinted grey / cream / charcoal per building.",
+      "representative": true
+    },
+    {
+      "slot": "op_render_grey",
+      "title": "Smooth light-grey render",
+      "source": "ambientcg",
+      "asset_id": "Concrete034",
+      "page_url": "https://ambientcg.com/a/Concrete034",
+      "license": "CC0-1.0",
+      "author": "ambientCG (Lennart Demes)",
+      "res": "2K",
+      "group": "building",
+      "surface": null,
+      "tile_size_m": 2.0,
+      "notes": "Second render base (smoother).",
+      "representative": false
+    },
+    {
+      "slot": "op_roof_corrugated",
+      "title": "Clean light-grey corrugated steel roofing",
+      "source": "polyhaven",
+      "asset_id": "corrugated_iron",
+      "page_url": "https://polyhaven.com/a/corrugated_iron",
+      "license": "CC0-1.0",
+      "author": "Jenelle van Heerden, Dimitrios Savva",
+      "res": "2K",
+      "group": "building",
+      "surface": null,
+      "tile_size_m": 2.0,
+      "notes": "Clean light-grey corrugated sheet, tinted to the common Australian steel-roof colours (dark grey, mid grey, off-white, light grey, deep red).",
+      "representative": true,
+      "metallic_const": 40
+    },
+    {
+      "slot": "op_roof_tile_grey",
+      "title": "Light grey concrete roof tiles",
+      "source": "ambientcg",
+      "asset_id": "RoofingTiles015A",
+      "page_url": "https://ambientcg.com/a/RoofingTiles015A",
+      "license": "CC0-1.0",
+      "author": "ambientCG (Lennart Demes)",
+      "res": "2K",
+      "group": "building",
+      "surface": null,
+      "tile_size_m": 2.0,
+      "notes": "Neutral base for tile roofs: the vertex tint turns it terracotta, charcoal or grey.",
+      "representative": true
+    },
+    {
+      "slot": "op_roof_tile_terracotta",
+      "title": "Terracotta clay roof tiles",
+      "source": "ambientcg",
+      "asset_id": "RoofingTiles014A",
+      "page_url": "https://ambientcg.com/a/RoofingTiles014A",
+      "license": "CC0-1.0",
+      "author": "ambientCG (Lennart Demes)",
+      "res": "2K",
+      "group": "building",
+      "surface": null,
+      "tile_size_m": 2.0,
+      "notes": "Untinted terracotta alternative for older streets.",
+      "representative": false
+    },
+    {
+      "slot": "op_roof_tile_charcoal",
+      "title": "Charcoal modern roof tiles",
+      "source": "ambientcg",
+      "asset_id": "RoofingTiles009",
+      "page_url": "https://ambientcg.com/a/RoofingTiles009",
+      "license": "CC0-1.0",
+      "author": "ambientCG (Lennart Demes)",
+      "res": "2K",
+      "group": "building",
+      "surface": null,
+      "tile_size_m": 2.0,
+      "notes": "Dark flat-profile tiles.",
+      "representative": false
+    },
+    {
+      "slot": "op_precast_panel",
+      "title": "Precast concrete panel",
+      "source": "ambientcg",
+      "asset_id": "Concrete048",
+      "page_url": "https://ambientcg.com/a/Concrete048",
+      "license": "CC0-1.0",
+      "author": "ambientCG (Lennart Demes)",
+      "res": "2K",
+      "group": "building",
+      "surface": null,
+      "tile_size_m": 2.0,
+      "notes": "Commercial walls (shops, medical, offices).",
+      "representative": true
+    },
+    {
+      "slot": "op_tiltup_concrete",
+      "title": "Tilt-up concrete",
+      "source": "ambientcg",
+      "asset_id": "Concrete046",
+      "page_url": "https://ambientcg.com/a/Concrete046",
+      "license": "CC0-1.0",
+      "author": "ambientCG (Lennart Demes)",
+      "res": "2K",
+      "group": "building",
+      "surface": null,
+      "tile_size_m": 2.0,
+      "notes": "Gregory Hills / Smeaton Grange warehouses.",
+      "representative": false
+    },
+    {
+      "slot": "op_glass_facade",
+      "title": "Glass / storefront facade",
+      "source": "ambientcg",
+      "asset_id": "Facade021A",
+      "page_url": "https://ambientcg.com/a/Facade021A",
+      "license": "CC0-1.0",
+      "author": "ambientCG (Lennart Demes)",
+      "res": "2K",
+      "group": "building",
+      "surface": null,
+      "tile_size_m": 4.0,
+      "notes": "Town-centre glazing; used as an alternative commercial wall.",
+      "representative": false
+    },
+    {
+      "slot": "op_metal_cladding",
+      "title": "Painted pale corrugated wall cladding",
+      "source": "ambientcg",
+      "asset_id": "CorrugatedSteel007A",
+      "page_url": "https://ambientcg.com/a/CorrugatedSteel007A",
+      "license": "CC0-1.0",
+      "author": "ambientCG (Lennart Demes)",
+      "res": "2K",
+      "group": "building",
+      "surface": null,
+      "tile_size_m": 2.0,
+      "notes": "Pale blue painted sheet: an untinted alternative for sheds. The default industrial wall uses op_roof_corrugated.",
+      "representative": false,
+      "metallic_const": 60
+    },
+    {
+      "slot": "op_roller_door",
+      "title": "Painted metal roller shutter",
+      "source": "polyhaven",
+      "asset_id": "painted_metal_shutter",
+      "page_url": "https://polyhaven.com/a/painted_metal_shutter",
+      "license": "CC0-1.0",
+      "author": "Dario Barresi, Rico Cilliers, Charlotte Baglioni",
+      "res": "2K",
+      "group": "building",
+      "surface": null,
+      "tile_size_m": 2.0,
+      "notes": "Reference for the roller-door cell of the trim atlas.",
+      "representative": false
+    },
+    {
+      "slot": "op_asphalt_fresh",
+      "title": "Fresh dark suburban asphalt",
+      "source": "polyhaven",
+      "asset_id": "clean_asphalt",
+      "page_url": "https://polyhaven.com/a/clean_asphalt",
+      "license": "CC0-1.0",
+      "author": "Dimitrios Savva",
+      "res": "2K",
+      "group": "road",
+      "surface": "DryAsphalt",
+      "tile_size_m": 2.0,
+      "notes": "New estate streets.",
+      "representative": true,
+      "anisotropic": true
+    },
+    {
+      "slot": "op_asphalt_arterial",
+      "title": "Dark cracked arterial asphalt",
+      "source": "polyhaven",
+      "asset_id": "asphalt_02",
+      "page_url": "https://polyhaven.com/a/asphalt_02",
+      "license": "CC0-1.0",
+      "author": "Rob Tuytel",
+      "res": "2K",
+      "group": "road",
+      "surface": "DryAsphalt",
+      "tile_size_m": 2.0,
+      "notes": "The Northern Road, Camden Valley Way, Narellan Road.",
+      "representative": false,
+      "anisotropic": true
+    },
+    {
+      "slot": "op_kerb_concrete",
+      "title": "Clean concrete (kerb, gutter, footpath, slab edge)",
+      "source": "ambientcg",
+      "asset_id": "Concrete047A",
+      "page_url": "https://ambientcg.com/a/Concrete047A",
+      "license": "CC0-1.0",
+      "author": "ambientCG (Lennart Demes)",
+      "res": "2K",
+      "group": "road",
+      "surface": "PumpTarmac",
+      "tile_size_m": 2.0,
+      "notes": "Kerb and gutter, footpaths, foundation skirts.",
+      "representative": true
+    },
+    {
+      "slot": "op_grass_paddock",
+      "title": "Dry golden-green paddock grass",
+      "source": "polyhaven",
+      "asset_id": "grass_ground",
+      "page_url": "https://polyhaven.com/a/grass_ground",
+      "license": "CC0-1.0",
+      "author": "Charlotte Baglioni",
+      "res": "2K",
+      "group": "terrain",
+      "surface": "Grass",
+      "tile_size_m": 2.0,
+      "notes": "Cobbitty / Bringelly paddocks, verges.",
+      "representative": true
+    },
+    {
+      "slot": "op_clay_red",
+      "title": "Red-brown clay",
+      "source": "polyhaven",
+      "asset_id": "red_laterite_soil_stones",
+      "page_url": "https://polyhaven.com/a/red_laterite_soil_stones",
+      "license": "CC0-1.0",
+      "author": "Amal Kumar",
+      "res": "2K",
+      "group": "terrain",
+      "surface": "Hardpack",
+      "tile_size_m": 2.0,
+      "notes": "Cumberland Plain clay: construction land, MX track.",
+      "representative": false
+    },
+    {
+      "slot": "op_gravel_trail",
+      "title": "Bush-trail gravel",
+      "source": "polyhaven",
+      "asset_id": "gravel_ground_01",
+      "page_url": "https://polyhaven.com/a/gravel_ground_01",
+      "license": "CC0-1.0",
+      "author": "Rob Tuytel",
+      "res": "2K",
+      "group": "terrain",
+      "surface": "Gravel",
+      "tile_size_m": 2.0,
+      "notes": "Fire trails and farm tracks.",
+      "representative": false
+    }
+  ],
+  "materials": {
+    "mat_wall_brick": {
+      "texture": "op_brick_cream",
+      "vertex_tint": true,
+      "fallback_color": [
+        0.62,
+        0.5,
+        0.42
+      ],
+      "roughness": 0.9
+    },
+    "mat_wall_render": {
+      "texture": "op_render_white",
+      "vertex_tint": true,
+      "fallback_color": [
+        0.86,
+        0.85,
+        0.82
+      ],
+      "roughness": 0.9
+    },
+    "mat_wall_commercial": {
+      "texture": "op_precast_panel",
+      "vertex_tint": true,
+      "fallback_color": [
+        0.72,
+        0.72,
+        0.7
+      ],
+      "roughness": 0.75
+    },
+    "mat_wall_industrial": {
+      "texture": "op_roof_corrugated",
+      "vertex_tint": true,
+      "fallback_color": [
+        0.66,
+        0.68,
+        0.7
+      ],
+      "roughness": 0.55,
+      "metallic": 0.3
+    },
+    "mat_roof_colorbond": {
+      "texture": "op_roof_corrugated",
+      "vertex_tint": true,
+      "fallback_color": [
+        0.55,
+        0.57,
+        0.6
+      ],
+      "roughness": 0.5,
+      "metallic": 0.3
+    },
+    "mat_roof_tile": {
+      "texture": "op_roof_tile_grey",
+      "vertex_tint": true,
+      "fallback_color": [
+        0.5,
+        0.42,
+        0.38
+      ],
+      "roughness": 0.85
+    },
+    "mat_windows_trim": {
+      "atlas": "trim_atlas",
+      "vertex_tint": false,
+      "fallback_color": [
+        0.25,
+        0.3,
+        0.36
+      ],
+      "roughness": 0.3
+    },
+    "mat_foundation": {
+      "texture": "op_kerb_concrete",
+      "vertex_tint": true,
+      "fallback_color": [
+        0.55,
+        0.54,
+        0.52
+      ],
+      "roughness": 0.9
+    },
+    "mat_lod2_silhouette": {
+      "vertex_tint": true,
+      "fallback_color": [
+        1.0,
+        1.0,
+        1.0
+      ],
+      "roughness": 1.0
+    },
+    "mat_road_asphalt": {
+      "texture": "op_asphalt_fresh",
+      "fallback_color": [
+        0.16,
+        0.16,
+        0.17
+      ],
+      "roughness": 0.9,
+      "surface": "DryAsphalt"
+    },
+    "mat_road_asphalt_arterial": {
+      "texture": "op_asphalt_arterial",
+      "fallback_color": [
+        0.27,
+        0.27,
+        0.28
+      ],
+      "roughness": 0.85,
+      "surface": "DryAsphalt"
+    },
+    "mat_kerb_concrete": {
+      "texture": "op_kerb_concrete",
+      "fallback_color": [
+        0.62,
+        0.62,
+        0.6
+      ],
+      "roughness": 0.8,
+      "surface": "PumpTarmac"
+    },
+    "mat_footpath_concrete": {
+      "texture": "op_kerb_concrete",
+      "fallback_color": [
+        0.68,
+        0.67,
+        0.64
+      ],
+      "roughness": 0.85,
+      "surface": "PumpTarmac"
+    },
+    "mat_road_marking": {
+      "atlas": "road_marking_atlas",
+      "alpha_scissor": true,
+      "fallback_color": [
+        0.92,
+        0.92,
+        0.9
+      ],
+      "roughness": 0.6
+    },
+    "mat_roundabout_island": {
+      "texture": "op_grass_paddock",
+      "fallback_color": [
+        0.33,
+        0.4,
+        0.22
+      ],
+      "roughness": 0.95,
+      "surface": "Grass"
+    },
+    "mat_bridge_deck": {
+      "texture": "op_kerb_concrete",
+      "fallback_color": [
+        0.55,
+        0.55,
+        0.54
+      ],
+      "roughness": 0.8,
+      "surface": "PumpTarmac"
+    }
+  }
+}

@@ -266,7 +266,46 @@ load in 4.8 with the panorama imported as BC6H.
 
 ---
 
-## 4. Sydney map data → `res://assets/map_data/`
+## 4. Map data → `res://assets/map_data/`
+
+### 4.0 Primary map: Oran Park at 1:1 (verified, whole map built)
+
+The game's main multiplayer map is now a true-scale 16 km × 16 km square centred on Oran Park, NSW. It has
+its own pipeline under `tools/` and its own document, **[ORAN_PARK.md](ORAN_PARK.md)**, which holds the
+coordinate system, the file formats, the ELVIS download checklist for this area and the measurements.
+
+```sh
+tools/fetch_oran_park_osm.sh                         # Geofabrik extract -> clip -> EPSG:7856 layers
+python3 tools/fetch_oran_park_footprints.py          # optional footprint supplement
+python3 tools/build_oran_park_terrain.py             # height tiles (EXR + r16), surface rasters, server height fields
+python3 tools/build_oran_park_roads.py               # lane graph, chunk JSON, road meshes
+python3 tools/build_oran_park_chunks.py --jobs 8     # buildings: visual + collision GLB per chunk
+python3 tools/fetch_oran_park_textures.py --all      # 19 CC0 sets, trim atlas, shared materials
+python3 tools/build_oran_park_index.py
+tools/install_oran_park.sh                           # assets_cache/oran_park -> game/assets (then godot --import)
+```
+
+| Output | Location after install | Size (measured, whole map) |
+|---|---|---:|
+| Height tiles, EXR and r16 | `map_data/heightmaps/` | 202.7 + 128.0 MiB |
+| Surface rasters | `map_data/surface/` | 1.4 MiB |
+| Server height fields | `map_data/server/heightfields/` | 3.2 MiB |
+| Chunk JSON | `map_data/chunks/` | 34.8 MiB |
+| Road meshes | `map_data/chunks/roads/` | 146.8 MiB |
+| Buildings: visual, collision, footprints | `map_data/chunks/visual/`, `…/collision/` | 443.5 + 22.0 + 15.6 MiB |
+| Lane graph | `map_data/road_graph.json`, `.bin` | 23.1 + 10.7 MiB |
+| Oran Park textures and materials | `textures/oran_park/` | 322 MiB |
+
+Unlike the Phase 0 tools, these write to `assets_cache/oran_park/` and are installed by a separate step, so a
+build never touches a Godot project that is open or importing. The elevation in the current build is the 30 m
+fallback (`low_res_fallback: true` in every output) until the NSW LiDAR is ordered: see ORAN_PARK.md §3.
+
+The remainder of this section describes the Phase 0 Sydney tool (`build_map_data.py`). It still works and its
+parsers are reused by the Oran Park pipeline, but the condensed-Sydney map is no longer the plan
+(ARCHITECTURE §6.0). Both write `map_data/chunks/chunk_XX_YY.json` and `map_data/heightmaps/tiles.json`:
+install one map or the other, not both.
+
+### 4.1 Sydney (Phase 0 tool, superseded as the primary map)
 
 ```sh
 scripts/assets/build_map_data.py --list-zones

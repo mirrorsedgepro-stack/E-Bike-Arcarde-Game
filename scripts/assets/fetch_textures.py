@@ -182,7 +182,7 @@ def process_slot(slot: dict, a, manifest: dict, lock: dict, derive_bases: set[st
     name = slot["slot"]
     res = a.res or slot.get("res", "2K")
     fmt = a.format or manifest.get("default_format", "jpg")
-    out_dir = a.dest / "textures" / name
+    out_dir = a.dest / "textures" / manifest.get("subdir", "") / name     # "subdir": optional, e.g. "oran_park"
     need_height = bool(slot.get("keep_height")) or name in derive_bases
     entry = {"slot": name, "source": slot["source"], "asset_id": slot.get("asset_id"), "res": res,
              "format": fmt, "license": slot.get("license"), "page_url": slot.get("page_url")}
@@ -293,7 +293,7 @@ def main(argv=None) -> int:
     derive_bases = {s["derive"]["from"] for s in slots if s["source"] == "derived"}
 
     a.dest = a.dest.resolve()
-    lock_path = a.dest / "textures" / "textures.lock.json"
+    lock_path = a.dest / "textures" / manifest.get("subdir", "") / "textures.lock.json"
     lock = common.load_json(lock_path).get("slots", {}) if lock_path.is_file() else {}
     total = 0
     failed = []

@@ -30,7 +30,7 @@ SERVER_KEY="${HOME}/.ssh/id_ed25519_ebike_server"
 SERVER_ALIAS="ebike-server"
 
 # Oran Park download envelope (WGS84) for the 16 km square.
-BBOX_N="-33.9275"; BBOX_S="-34.0717"; BBOX_W="150.6517"; BBOX_E="150.8363"
+BBOX_N="-33.9231"; BBOX_S="-34.0761"; BBOX_W="150.6517"; BBOX_E="150.8363"
 
 say()  { printf '\n\033[1m==> %s\033[0m\n' "$*"; }
 note() { printf '    %s\n' "$*"; }

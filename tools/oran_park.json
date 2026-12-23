@@ -1,0 +1,212 @@
+{
+  "_comment": [
+    "Single configuration for the Oran Park 1:1 map pipeline (docs/ORAN_PARK.md). Read by scripts/assets/oranpark.py and every tools/*oran_park* script.",
+    "The playable square is origin +/- 8000 m in EPSG:7856 easting / northing. Game axes: +X east, +Z south (north = -Z), +Y up, 1 unit = 1 m.",
+    "user_bbox_wsen is the WGS84 box from the brief. It is only a download envelope: it does not contain the metric square (see docs/ORAN_PARK.md section 1), so the tools pad it."
+  ],
+  "schema": 1,
+  "name": "oran_park",
+  "title": "Oran Park, NSW (1:1)",
+  "crs": "EPSG:7856",
+  "crs_name": "GDA2020 / MGA zone 56",
+  "origin_lonlat": [
+    150.744,
+    -33.9996
+  ],
+  "origin_name": "Oran Park Town Centre",
+  "user_bbox_wsen": [
+    150.6517,
+    -34.0717,
+    150.8363,
+    -33.9275
+  ],
+  "envelope_margin_m": 300.0,
+  "grid": {
+    "chunks": 16,
+    "chunk_size_m": 1000.0,
+    "tile_px": 512,
+    "height_min_m": -32.0,
+    "height_max_m": 480.0,
+    "surface_map_px": 512,
+    "server_px": 64
+  },
+  "paths": {
+    "raw": "raw_data",
+    "out": "assets_cache/oran_park",
+    "install": "game/assets"
+  },
+  "osm": {
+    "geofabrik_url": "https://download.geofabrik.de/australia-oceania/australia/australia-latest.osm.pbf",
+    "pbf": "raw_data/osm/australia-latest.osm.pbf",
+    "clip": "raw_data/osm/oran_park_16km.osm.pbf",
+    "layers": "raw_data/osm/layers"
+  },
+  "dem": {
+    "user_dir": "raw_data/dem",
+    "base_2m": "raw_data/dem/oran_park_16km_2m.tif",
+    "fallback_ground_filter_m": 75.0,
+    "fallback_smooth_m": 24.0
+  },
+  "terrain": {
+    "road_sink_m": 0.08,
+    "road_shoulder_m": 4.0,
+    "road_profile_smooth_m": 30.0,
+    "pad_blend_m": 3.0,
+    "default_surface": "Grass"
+  },
+  "roads": {
+    "kerb_height_m": 0.15,
+    "kerb_width_m": 0.3,
+    "footpath_width_m": 1.5,
+    "verge_width_m": 1.2,
+    "mesh_step_m": 8.0,
+    "uv_metres_per_unit": 2.0
+  },
+  "buildings": {
+    "level_height_m": 3.1,
+    "skirt_m": 2.0,
+    "uv_metres_per_unit": 2.0,
+    "eave_overhang_m": 0.45,
+    "roof_pitch_deg": 22.5,
+    "cells_per_chunk": 4,
+    "min_area_m2": 6.0
+  },
+  "venues": {
+    "_note": "Proposals from tools/propose_oran_park_venues.py. Footprint sizes are placeholders; slopes come from the elevation model in use when the tool ran.",
+    "low_res_elevation": true,
+    "pump_track": {
+      "title": "Pump track",
+      "status": "proposed",
+      "game_xz": [
+        -16.0,
+        120.0
+      ],
+      "ground_y_m": 95.43,
+      "mga56_en": [
+        291626.0,
+        6235473.9
+      ],
+      "lonlat": [
+        150.743798,
+        -34.000678
+      ],
+      "footprint_m": [
+        64,
+        48
+      ],
+      "aabb_game": [
+        -48.0,
+        96.0,
+        16.0,
+        144.0
+      ],
+      "chunks": [
+        [
+          7,
+          8
+        ],
+        [
+          8,
+          8
+        ]
+      ],
+      "mean_slope_pct": 1.09,
+      "relief_m": 0.41,
+      "distance_to_preferred_m": 121,
+      "preferred": "Oran Park town centre / Dawson-Damer Park",
+      "clear_of": "buildings +24 m, sealed roads and paths +16 m, water +16 m, built-up / wooded land use"
+    },
+    "race_track": {
+      "title": "Race circuit (tribute to the former Oran Park Raceway)",
+      "status": "proposed",
+      "game_xz": [
+        304.0,
+        -4032.0
+      ],
+      "ground_y_m": 68.83,
+      "mga56_en": [
+        291946.0,
+        6239625.9
+      ],
+      "lonlat": [
+        150.748248,
+        -33.963324
+      ],
+      "footprint_m": [
+        640,
+        960
+      ],
+      "aabb_game": [
+        -16.0,
+        -4512.0,
+        624.0,
+        -3552.0
+      ],
+      "chunks": [
+        [
+          7,
+          3
+        ],
+        [
+          7,
+          4
+        ],
+        [
+          8,
+          3
+        ],
+        [
+          8,
+          4
+        ]
+      ],
+      "mean_slope_pct": 2.66,
+      "relief_m": 16.44,
+      "distance_to_preferred_m": 4940,
+      "preferred": "site of the former raceway (now housing), then the flats toward Bringelly",
+      "clear_of": "buildings +24 m, sealed roads and paths +16 m, water +16 m, built-up / wooded land use"
+    },
+    "mx_track": {
+      "title": "Motocross track",
+      "status": "proposed",
+      "game_xz": [
+        -4072.0,
+        752.0
+      ],
+      "ground_y_m": 70.76,
+      "mga56_en": [
+        287570.0,
+        6234841.9
+      ],
+      "lonlat": [
+        150.699758,
+        -34.00556
+      ],
+      "footprint_m": [
+        420,
+        320
+      ],
+      "aabb_game": [
+        -4282.0,
+        592.0,
+        -3862.0,
+        912.0
+      ],
+      "chunks": [
+        [
+          3,
+          8
+        ],
+        [
+          4,
+          8
+        ]
+      ],
+      "mean_slope_pct": 3.99,
+      "relief_m": 15.83,
+      "distance_to_preferred_m": 66,
+      "preferred": "rolling clay hills toward Cobbitty",
+      "clear_of": "buildings +24 m, sealed roads and paths +16 m, water +16 m, built-up / wooded land use"
+    }
+  }
+}
