@@ -43,6 +43,12 @@ func u8() -> int:
 	return _buf.decode_u8(p) if p >= 0 else 0
 
 
+## `n` raw bytes (empty and ok = false when they are not there).
+func bytes(n: int) -> PackedByteArray:
+	var p := _take(n)
+	return _buf.slice(p, p + n) if p >= 0 else PackedByteArray()
+
+
 func s8() -> int:
 	var p := _take(1)
 	return _buf.decode_s8(p) if p >= 0 else 0

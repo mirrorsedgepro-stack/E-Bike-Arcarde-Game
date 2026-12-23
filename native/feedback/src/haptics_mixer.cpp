@@ -69,6 +69,9 @@ void HapticsMixer::reset() {
     low_s_ = high_s_ = r2_strength_ = 0;
     wheelspin_ = front_lock_ = rear_lock_ = scrape_ = 0;
     landing_env_ = bottom_env_ = crash_env_ = 0;
+    kerb_env_ = kerb_buzz_ = pulse_low_ = pulse_high_ = 0;
+    grind_level_ = grind_rough_ = grind_s_ = 0;
+    prev_kerb_strikes_ = -1;
     prev_landing_impact_ = 0;
     prev_bottomed_[0] = prev_bottomed_[1] = false;
     prev_crashed_ = prev_airborne_ = false;
@@ -76,6 +79,19 @@ void HapticsMixer::reset() {
     distance_ = 0;
     time_ = 0;
     tick_ = 0;
+}
+
+void HapticsMixer::pulse(float low, float high, double seconds) {
+    if (!(low == low) || !(high == high)) return;
+    low = clamp01(low); high = clamp01(high);
+    if (std::max(low, high) < std::max(pulse_low_, pulse_high_)) return;   // the stronger pending hit wins
+    pulse_low_ = low; pulse_high_ = high;
+    pulse_tau_ = std::clamp(seconds == seconds ? seconds : 0.1, 0.02, 1.0);
+}
+
+void HapticsMixer::set_grind(float level, float roughness) {
+    grind_level_ = level == level ? clamp01(level) : 0.f;
+    grind_rough_ = roughness == roughness ? clamp01(roughness) : 0.f;
 }
 
 const HapticsFrame& HapticsMixer::update(const BikeTelemetry& t, const BikeInput& in, double dt) {
@@ -94,6 +110,25 @@ const HapticsFrame& HapticsMixer::update(const BikeTelemetry& t, const BikeInput
     landing_env_ = decay(landing_env_, dt, 0.16);
     bottom_env_ = decay(bottom_env_, dt, 0.05);
     crash_env_ = decay(crash_env_, dt, 0.22);
+    kerb_env_ = decay(kerb_env_, dt, 0.07);
+    pulse_low_ = decay(pulse_low_, dt, pulse_tau_);
+    pulse_high_ = decay(pulse_high_, dt, pulse_tau_);
+
+    // Kerb strike (core v3): a short sharp knock on the light motor, harder
+    // with the closing speed; riding along the kerb face keeps a light buzz.
+    if (prev_kerb_strikes_ >= 0 && t.kerb_strike_count != prev_kerb_strikes_) {
+        const double ks = finite(t.kerb_strike_speed) ? std::fabs(t.kerb_strike_speed) : 0.0;
+        kerb_env_ = std::max(kerb_env_, clamp01(0.35 + ks / 3.0));
+    }
+    prev_kerb_strikes_ = t.kerb_strike_count;
+    kerb_buzz_ = follow(kerb_buzz_, (t.kerb_contact && speed > 1.0) ? clamp01(0.12 + speed / 60.0) : 0.f, dt, 0.01, 0.08);
+
+    // Grind layer (set by the game): grit modulated with distance so it reads
+    // as metal on an edge, not as a constant motor hum.
+    {
+        const float target = clamp01(grind_level_);
+        grind_s_ = follow(grind_s_, target, dt, 0.015, 0.08);
+    }
 
     // landing_impact is "closing speed of the last touchdown (decays)": a
     // rising edge marks a new touchdown.
@@ -206,6 +241,7 @@ const HapticsFrame& HapticsMixer::update(const BikeTelemetry& t, const BikeInput
         // do not "resume" a stale rumble when the rider respawns.
         low_s_ = high_s_ = wheelspin_ = front_lock_ = rear_lock_ = scrape_ = 0;
         landing_env_ = bottom_env_ = crash_env_ = 0;
+        kerb_env_ = kerb_buzz_ = pulse_low_ = pulse_high_ = grind_s_ = 0;
         r2_strength_ = 0;
     } else if (t.crashed) {
         f.low_rumble = clamp01(crash_env_ * cfg_.rumble_gain);
@@ -213,8 +249,15 @@ const HapticsFrame& HapticsMixer::update(const BikeTelemetry& t, const BikeInput
     } else {
         const float rg = std::max(cfg_.rumble_gain, 0.f);
         const float tg = std::max(cfg_.trigger_gain, 0.f);
-        f.low_rumble = clamp01((low_s_ + landing_env_ + 0.9f * bottom_env_ + crash_env_) * rg);
-        f.high_rumble = clamp01((high_s_ + 0.35f * landing_env_ + bottom_env_ + crash_env_) * rg);
+        // grind: smooth materials live on the light motor, rough ones add the heavy one
+        const float g_grit = 0.5f + 0.5f * static_cast<float>(std::sin(distance_ * (40.0 + 80.0 * grind_rough_)) *
+                                                              std::sin(distance_ * 13.7));
+        const float g_high = grind_s_ * (0.25f + 0.45f * grind_rough_) * (1.f - grind_rough_ * (1.f - g_grit));
+        const float g_low = grind_s_ * grind_rough_ * 0.45f * g_grit;
+        f.low_rumble = clamp01((low_s_ + landing_env_ + 0.9f * bottom_env_ + crash_env_ +
+                                0.45f * kerb_env_ + pulse_low_ + g_low) * rg);
+        f.high_rumble = clamp01((high_s_ + 0.35f * landing_env_ + bottom_env_ + crash_env_ +
+                                 kerb_env_ + kerb_buzz_ + pulse_high_ + g_high) * rg);
         f.trigger_rumble_right = clamp01(wheelspin_ * rg);
         f.trigger_rumble_left = clamp01(front_lock_ * rg);
 

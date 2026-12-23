@@ -13,8 +13,9 @@ godot --path game res://venues/mx_track_scene.tscn
 ```
 
 Extra keys in a venue scene: **L** next layout (race: full / supermoto, pump:
-loop / transfer), **P** next spawn point; everything else as on the testbed
-(garage, reset, next bike, pause).
+loop / transfer), **O** next spawn point (both remappable in Controls);
+everything else as in the city maps (garage, reset, next bike, Esc pause
+menu, **P** drone camera). See docs/SHELL.md.
 
 All numbers below were measured on the mini PC (Radeon 680M) with
 `game/tests/venue_build_test.gd`, `venue_ride_test` and `venue_shots`.

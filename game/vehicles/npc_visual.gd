@@ -89,10 +89,10 @@ static func model_for(id: int) -> String:
 	return ids[0]
 
 
-## Builds one not yet built (model, paint) body texture per call (about 0.1 s
-## each: TrafficCarVisual repaints a 1024 x 1024 albedo on the CPU). Call once
-## per frame after loading, under `parent`, until it returns false: 26
-## hitches up front instead of one whenever a new colour drives into view.
+## Asks for one not yet built (model, paint) body texture per call. Call once
+## per frame after loading, under `parent`, until it returns false. The
+## texture itself is baked on a worker thread (TrafficCarVisual._painted, with
+## a disk cache), so a step costs one hidden car instance, not 0.1 s.
 static func prewarm_step(parent: Node) -> bool:
 	var combos: Array = _shared.get("prewarm", [])
 	if not _shared.has("prewarm"):

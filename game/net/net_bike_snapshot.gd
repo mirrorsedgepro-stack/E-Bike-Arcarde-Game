@@ -3,7 +3,7 @@ extends RefCounted
 ## One bike state sample in engineering units: what a client streams to the
 ## server (MSG_BIKE_STATE) and what the server relays (MSG_BIKE_BATCH records).
 ## Reused, never allocated per packet. Layout and quantisation: NetCodec /
-## docs/NETWORK.md 4.2.
+## docs/NETWORK.md 6.2.
 ##
 ## Position is chunk + local so the 16 km world never passes through a
 ## float32 Vector3: `chunk` = cz * 16 + cx, `local.x/.z` in [0, 1000) metres
@@ -45,6 +45,23 @@ var hands_on_bars := 2
 var extension := 0.0
 var leg_out := 0.0
 var rider_offset := Vector3.ZERO   ## body-frame CoM shift
+# Rider controls and state (protocol 4, body bytes 53-59): what the remote
+# rider rig shows instead of estimating it from the bike's motion.
+var front_brake := 0.0             ## 0..1 lever (4 bits)
+var rear_brake := 0.0
+var body_lat := 0.0                ## -1..1 weight left / right (the rider's input)
+var body_fore := 0.0               ## -1..1 weight back / forward
+var steer_input := 0.0             ## -1..1 bar input (not the steer angle)
+var crouch := 0.0                  ## 0..1 (2 bits)
+var kit := 0                       ## riding gear preset 0..15
+var susp_speed := 0.0              ## |fork velocity| + |shock velocity|, m/s (0..5.1): how hard the bike works under the rider
+var grinding := false
+var grind_stance := 0              ## NetProtocol.GRIND_STANCES index
+var grind_left := false
+var stance_id := 0                 ## NetProtocol.STANCE_IDS index (wheelie stance shown; 0 = none)
+var stance_mirror := false
+var stunting := false              ## stunt detector busy (server: police state `stunting`)
+var covered := false               ## under a roof / bridge (server: police helicopter `covered`)
 ## Optional raw IK targets (body frame, metres): hand L/R, foot L/R, pelvis, head.
 var has_ik := false
 var ik := PackedVector3Array([Vector3.ZERO, Vector3.ZERO, Vector3.ZERO, Vector3.ZERO, Vector3.ZERO, Vector3.ZERO])
@@ -92,6 +109,10 @@ func copy_from(o: NetBikeSnapshot) -> void:
 	trick_phase = o.trick_phase; trick_mirror = o.trick_mirror; feet_on_pegs = o.feet_on_pegs
 	hands_on_bars = o.hands_on_bars; extension = o.extension; leg_out = o.leg_out
 	rider_offset = o.rider_offset; has_ik = o.has_ik
+	front_brake = o.front_brake; rear_brake = o.rear_brake; body_lat = o.body_lat; body_fore = o.body_fore
+	steer_input = o.steer_input; crouch = o.crouch; kit = o.kit; susp_speed = o.susp_speed
+	grinding = o.grinding; grind_stance = o.grind_stance; grind_left = o.grind_left; stance_id = o.stance_id; stance_mirror = o.stance_mirror
+	stunting = o.stunting; covered = o.covered
 	if has_ik:
 		for i: int in NetProtocol.BIKE_IK_TARGETS:
 			ik[i] = o.ik[i]

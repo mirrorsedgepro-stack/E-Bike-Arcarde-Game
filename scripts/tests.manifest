@@ -1,0 +1,106 @@
+# tests.manifest — every automated suite, read by scripts/test_all.sh.
+#
+#   name | tags | pass regex (empty = exit code only) | command
+#
+# Command prefixes:
+#   godot: <args>   ${GODOT} --headless --audio-driver Dummy --path game <args>
+#   sh: <command>   bash -c, run from the repository root (GODOT, ROOT exported)
+#
+# Tags:
+#   core     also run by scripts/test_headless.sh (the quick binding check)
+#   assets   needs git-ignored assets (user models, map data); skipped by --ci
+#   gpu      needs a display / GPU; skipped by --ci and unless --gpu is given
+#   net      opens real sockets on loopback
+#   netns    needs unprivileged user namespaces; skipped by --ci
+#   slow     more than about a minute on the mini PC
+#   perf     asserts on wall-clock timings: run alone after the others (and skipped by --ci)
+#   alone    timing-sensitive (real processes in real time): run alone after the others, also in CI
+#   native   needs a configured CMake build tree (EBIKE_CTEST_DIR, default build/template_release)
+#   lint
+#
+# A suite passes when the command exits 0, prints no engine error line
+# ("ERROR:" / "SCRIPT ERROR:") and, if a regex is given, prints a match.
+# Exit 0 with a "SKIP ..." line and no match = the suite skipped itself
+# (assets not installed): reported as skipped, not failed. Give every suite
+# that can skip itself a regex, or the skip is counted as a pass.
+
+native ctest            | native        |                              | sh: ctest --test-dir "${EBIKE_CTEST_DIR:-build/template_release}" --output-on-failure -j4
+python unit tests       |               | ^OK                          | sh: python3 -m unittest discover -s scripts/assets/tests 2>&1
+shellcheck              | lint          |                              | sh: scripts/lint.sh
+
+headless ride           | core          | HEADLESS RIDE: PASS          | godot: --fixed-fps 120 res://tests/headless_ride.tscn
+vfx logic               | core          |                              | godot: -s res://tests/vfx_logic_test.gd
+stunt scoring           | core          | STUNT SCORING TEST: PASS     | godot: -s res://tests/stunt_scoring_test.gd
+progression             | core          | PROGRESSION TEST: PASS       | godot: -s res://tests/progression_test.gd
+stunt logic             | core          | STUNT LOGIC TEST: PASS       | godot: -s res://tests/stunt_logic_test.gd
+stunt catalog ride      | core          | STUNT CATALOG RIDE: PASS     | godot: --fixed-fps 120 res://tests/stunt_catalog_ride_test.tscn
+stunt ride              | core          | STUNT RIDE: PASS             | godot: --fixed-fps 120 res://tests/stunt_ride_test.tscn
+rider logic             | core          | RIDER LOGIC: PASS            | godot: -s res://tests/rider_logic_test.gd
+rider ride              | core          | RIDER RIDE: PASS             | godot: --fixed-fps 120 res://tests/rider_ride_test.tscn
+garage logic            | core          | PASS                         | godot: -s res://tests/garage_logic_test.gd
+garage menu             | core          | PASS                         | godot: -s res://tests/garage_menu_test.gd
+shell save slots        | core          | SHELL SAVE TEST: PASS        | godot: -s res://tests/shell_save_test.gd
+shell settings          | core          | SHELL SETTINGS TEST: PASS    | godot: -s res://tests/shell_settings_test.gd
+shell menu              | core          | SHELL MENU TEST: PASS        | godot: -s res://tests/shell_menu_test.gd -- --no-sim
+ride map                | core          | RIDE MAP TEST: PASS          | godot: -s res://tests/ride_map_test.gd
+garage ride             | core          | PASS                         | godot: --fixed-fps 120 res://tests/garage_ride_test.tscn
+bike visuals            | core          | BIKE VISUALS TEST: PASS      | godot: -s res://tests/bike_visuals_test.gd
+demo reel               | core          | crashes 0                    | godot: --fixed-fps 120 res://demo/demo_reel.tscn -- --check
+
+build info              |               | BUILD INFO TEST: PASS        | godot: -s res://tests/build_info_test.gd
+audio logic             |               | AUDIO LOGIC TEST: PASS       | godot: -s res://tests/audio_logic_test.gd
+audio session           |               | AUDIO SESSION TEST: PASS     | godot: -s res://tests/audio_session_test.gd
+rider body              | perf          | PASS                         | godot: -s res://tests/rider_body_test.gd
+handling ride           |               | handling_ride_test: PASS     | godot: --fixed-fps 120 res://tests/handling_ride_test.tscn
+kbm logic               |               | KBM LOGIC: PASS              | godot: -s res://tests/kbm_logic_test.gd
+kbm ride                |               | KBM RIDE: PASS               | godot: --fixed-fps 120 res://tests/kbm_ride_test.tscn
+grind physics           |               | GRIND PHYSICS: PASS          | godot: --fixed-fps 120 res://tests/grind_physics_test.tscn
+grind world             |               | GRIND WORLD: PASS            | godot: --fixed-fps 120 res://tests/grind_world_test.tscn
+models logic            |               | MODELS LOGIC: PASS           | godot: --fixed-fps 120 -s res://tests/models_logic_test.gd
+map smoke               |               | SMOKE map=                   | godot: -s res://tests/map_smoke_test.gd
+venue build             |               |                              | godot: -s res://tests/venue_build_test.gd
+venue ride              |               | PASS                         | godot: --fixed-fps 120 res://tests/venue_ride_test.tscn
+world ride              |               | ^PASS  world_ride_test       | godot: --fixed-fps 120 res://tests/world_ride_test.tscn
+world stream            |               | ^PASS  world_stream_test     | godot: --fixed-fps 120 res://tests/world_stream_test.tscn
+world server collision  |               | ^PASS  world_server_collision_test | godot: res://tests/world_server_collision_test.tscn
+join ui                 |               |                              | godot: res://tests/join_ui_test.tscn
+spot records client     |               |                              | godot: res://tests/spot_records_client_test.tscn
+
+ped logic               |               |                              | godot: -s res://tests/ped_logic_test.gd
+ped visual              |               |                              | godot: -s res://tests/ped_visual_test.gd
+ped host                |               |                              | godot: -s res://tests/ped_host_test.gd
+traffic graph           |               |                              | godot: -s res://tests/traffic_graph_test.gd
+traffic sim             |               |                              | godot: -s res://tests/traffic_sim_test.gd
+traffic host            |               |                              | godot: -s res://tests/traffic_host_test.gd
+npc assets              |               | NPC ASSETS: PASS             | godot: -s res://tests/npc_assets_test.gd
+npc traffic models      |               | NPC TRAFFIC MODELS: PASS     | godot: --fixed-fps 120 res://tests/npc_traffic_models_test.tscn
+npc traffic fallback    |               | NPC TRAFFIC MODELS: PASS     | godot: --fixed-fps 120 res://tests/npc_traffic_models_test.tscn -- --no-car-models
+police logic            |               |                              | godot: -s res://tests/police_logic_test.gd
+police pursuit          |               |                              | godot: -s res://tests/police_pursuit_test.gd
+police world            |               |                              | godot: -s res://tests/police_world_test.gd
+police hud              |               |                              | godot: -s res://tests/police_hud_test.gd
+sim world               | alone         |                              | godot: -s res://tests/sim_world_test.gd
+sim net                 |               |                              | godot: -s res://tests/sim_net_test.gd
+sim tokyo play          | alone         | SIM TOKYO PLAY: PASS         | godot: --fixed-fps 120 res://tests/sim_tokyo_play_test.tscn
+sim tokyo play threaded | alone         | SIM TOKYO PLAY: PASS         | godot: --fixed-fps 120 res://tests/sim_tokyo_play_test.tscn -- --sim-thread=on
+perf bench (cpu)        | perf,slow     | wrote .*build/perf/ci.json   | sh: scripts/perf_bench.sh --ci
+
+net codec               |               |                              | godot: -s res://tests/net_codec_test.gd
+net interest            |               |                              | godot: -s res://tests/net_interest_test.gd
+net lan filter          |               |                              | godot: -s res://tests/net_lan_filter_test.gd
+net lobby               |               |                              | godot: -s res://tests/net_lobby_test.gd
+net protocol4           |               |                              | godot: -s res://tests/net_protocol4_test.gd
+net server logic        |               |                              | godot: -s res://tests/net_server_logic_test.gd
+net spot records        |               |                              | godot: -s res://tests/net_spot_records_test.gd
+net client smoke        | net           |                              | godot: -s res://tests/net_client_smoke_test.gd
+net integration         | net,slow,alone|                              | sh: NET_TEST_DIR="${TEST_TMP}/net" game/tests/net_integration.sh
+net lobby loopback      | net,assets    |                              | sh: game/tests/net_lobby_loopback.sh
+net spot loopback       | net           |                              | sh: game/tests/net_spot_loopback.sh
+oran sim                | assets        | ORAN SIM TEST: [0-9]+ passed, 0 failed | godot: -s res://tests/oran_sim_test.gd
+oran play               | assets,slow   | ORAN PLAY TEST: [0-9]+ passed, 0 failed | godot: --fixed-fps 120 res://tests/oran_play_test.tscn
+oran net loopback       | net,assets,alone | oran_net_loopback: [0-9]+ passed, 0 failed | sh: game/tests/oran_net_loopback.sh
+server pack             | net,assets,slow,alone | server_pack_test: [0-9]+ passed, 0 failed | sh: game/tests/server_pack_test.sh
+net netns               | net,netns     |                              | sh: game/tests/net_netns_test.sh
+
+police perf             | perf          |                              | godot: -s res://tests/police_perf_test.gd
+stunt perf              | perf          | PASS                         | godot: -s res://tests/stunt_perf_test.gd

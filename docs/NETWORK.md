@@ -125,7 +125,7 @@ All integers little-endian. Every packet starts with:
 
 | Offset | Type | Field |
 |---|---|---|
-| 0 | u8 | `PROTOCOL_VERSION` (3) |
+| 0 | u8 | `PROTOCOL_VERSION` (4) |
 | 1 | u8 | message type |
 
 Packets with a wrong version byte, unknown type, wrong direction, wrong
@@ -143,21 +143,22 @@ there is no negotiation and no compatibility layer):
 | 1 | first protocol |
 | 2 | map id + lobby / map selection, handling modes, session scoreboard, `HEAT` pursuit view (extended in place, never deployed) |
 | 3 | rail spot records: `SPOT_RESULT` (0x17), `SPOT_RECORDS` (0x18) (§12b). No existing layout changed; the bump keeps a build that does not know the two messages off a server that sends them |
+| 4 | bike body 53 → 60 bytes (rider block: brakes, weight shift, bar input, crouch, kit, suspension speed, grind, wheelie stance, `stunting`, `covered`); `HELLO` + bike tier, level, title, player id; roster entry + level, title; `LOADOUT` + tier; `COMBO_BANKED` carries the stunt list (§12d); new `PLAYER_INFO` (0x19), `PROGRESSION` (0x1A) (§12c); at most 18 bikes per batch |
 
 ### 6.1 Message table
 
 | Id | Name | Dir | Ch | Payload size (bytes) |
 |---|---|---|---|---|
-| 0x01 | `HELLO` | C→S | 3 | 19 + strings + spec JSON (≤ 8192) |
-| 0x02 | `WELCOME` | S→C | 3 | 33 + strings + roster (≈ 21 per player) + map list (≤ 16 ids) |
+| 0x01 | `HELLO` | C→S | 3 | 38 + strings + spec JSON (≤ 8192) |
+| 0x02 | `WELCOME` | S→C | 3 | 33 + strings + roster (≈ 23 per player) + map list (≤ 16 ids) |
 | 0x03 | `REJECT` | S→C | 3 | 5 + text; server disconnects afterwards |
 | 0x04 | `PING` | C→S | 1 | 6 |
 | 0x05 | `PONG` | S→C | 1 | 10 |
-| 0x06 | `PLAYER_JOIN` | S→C | 3 | 13 + name + bike id |
+| 0x06 | `PLAYER_JOIN` | S→C | 3 | 15 + name + bike id |
 | 0x07 | `PLAYER_LEAVE` | S→C | 3 | 5 |
-| 0x08 | `LOADOUT` | C→S | 4 | 9 + bike id + spec JSON |
+| 0x08 | `LOADOUT` | C→S | 4 | 10 + bike id + spec JSON |
 | 0x09 | `PLAYER_LOADOUT` | S→C | 4 | 11 + bike id + spec JSON |
-| 0x0A | `COMBO_BANKED` | C→S | 3 | 16 |
+| 0x0A | `COMBO_BANKED` | C→S | 3 | 14 + stunts (1–96) = **15–110** |
 | 0x0B | `LEADERBOARD` | S→C | 3 | 4 + board + ≤ 10 × (7 + name) |
 | 0x0C | `HEAT` | S→C | 3 | 37 + 2 × members + 2 × units |
 | 0x0D | `GATE_CROSS` | C→S | 3 | 8 |
@@ -172,8 +173,10 @@ there is no negotiation and no compatibility layer):
 | 0x16 | `SCOREBOARD` | S→C | 3 | 3 + 7 × players (≤ 32) |
 | 0x17 | `SPOT_RESULT` | C→S | 3 | 20 + spot id (1–40) = 21–60 |
 | 0x18 | `SPOT_RECORDS` | S→C | 4 | 4 + ≤ 11 × (13 + spot id + 2 names) ≤ **1104** |
-| 0x20 | `BIKE_STATE` | C→S | 1 | **61** (97 with raw IK block) |
-| 0x21 | `BIKE_BATCH` | S→C | 1 | 9 + **57** × bikes (≤ 20 per packet) |
+| 0x19 | `PLAYER_INFO` | both | 3 | C→S: **4**; S→C: **6** |
+| 0x1A | `PROGRESSION` | S→C | 4 | **41** |
+| 0x20 | `BIKE_STATE` | C→S | 1 | **68** (104 with raw IK block) |
+| 0x21 | `BIKE_BATCH` | S→C | 1 | 9 + **64** × bikes (≤ 18 per packet) |
 | 0x22 | `NPC_BATCH` | S→C, agent→S | 2 | 9 + **19** × NPCs (≤ 62 per packet) |
 | 0x23 | `RADAR` | S→C | 1 | 9 + **9** × players |
 | 0x30 | `AGENT_CHUNKS` | S→agent | 3 | 11 + chunks |
@@ -182,7 +185,7 @@ there is no negotiation and no compatibility layer):
 Strings are length-prefixed UTF-8 (`str8`: u8 length, `str16`: u16 length),
 each with its own maximum; control characters are stripped on receive.
 
-### 6.2 `BIKE_STATE` (client → server, 61 bytes)
+### 6.2 `BIKE_STATE` (client → server, 68 bytes)
 
 | Offset | Type | Field | Encoding |
 |---|---|---|---|
@@ -190,10 +193,10 @@ each with its own maximum; control characters are stripped on receive.
 | 1 | u8 | type 0x20 | |
 | 2 | u16 | `seq` | wraps; older-or-equal sequence numbers are ignored |
 | 4 | u32 | `time_ms` | sample time on the **server clock** as estimated by the client (§7.1) |
-| 8 | 53 B | bike body | below |
-| 61 | 36 B | optional IK block | present iff body bit `has_ik` |
+| 8 | 60 B | bike body | below |
+| 68 | 36 B | optional IK block | present iff body bit `has_ik` |
 
-**Bike body (53 bytes).** Offsets relative to the body start.
+**Bike body (60 bytes).** Offsets relative to the body start.
 
 | Off | Type | Field | Quantisation / range |
 |---|---|---|---|
@@ -226,6 +229,17 @@ each with its own maximum; control characters are stripped on receive.
 | 48 | u8 | trick extension | 0…1 / 255 |
 | 49 | i8 | leg out | −1 (left) … +1 (right) / 127 |
 | 50 | 3 × i8 | rider body offset | 4 mm steps, ±0.508 m |
+| 53 | u8 | brakes | front << 4 \| rear, each 0…1 / 15 (the rider's lever inputs, not the deceleration) |
+| 54 | i8 | body lean input | −1 (left) … +1 / 127 |
+| 55 | i8 | body fore / aft input | −1 … +1 / 127 |
+| 56 | i8 | bar (steer) input | −1 … +1 / 127: the stick, where offset 25 is the resulting fork angle |
+| 57 | u8 | crouch, flags, kit | bits 6–7 crouch 0…1 / 3; bit 5 `stunting` (the client's stunt detector is busy); bit 4 `covered` (roof / bridge above the rider); bits 0–3 kit: `RiderMeshBuilder.KITS` index + 1, 0 = not sent |
+| 58 | u8 | suspension speed | \|fork\| + \|shock\| shaft speed, 0.02 m/s steps, saturates at 5.1 m/s (landing-impact drive for the rider's body) |
+| 59 | u8 | rider bits | bit 0 grinding; bits 1–2 grind stance (`GRIND_STANCES`: 5-0, feeble, smith); bit 3 the grind posture leans left; bits 4–6 wheelie stance (`STANCE_IDS`: none, foot drag, knee knock, knee-to-knee hop, side saddle, seat stander); bit 7 stance mirrored |
+
+Bytes 53–59 are the protocol 4 **rider block** (7 bytes). They exist for
+two readers: the remote `RiderRig` (§7.3) and the server's police AI, which
+reads `stunting` and `covered` out of the validated snapshot (§15).
 
 **IK block (36 bytes, optional):** 6 targets (hand L, hand R, foot L, foot R,
 pelvis, head) × 3 × i16 in bike-local millimetres. It is sent only while the
@@ -241,16 +255,16 @@ the receiver by the same `RiderRig` from trick id + phase + extension + mirror
 | 0 | u8, u8 | version, type 0x21 |
 | 2 | u16 | batch sequence (per receiver) |
 | 4 | u32 | server time of this tick (ms) |
-| 8 | u8 | record count (1–20) |
+| 8 | u8 | record count (1–18) |
 | 9 | … | records |
 
-Record (57 bytes, 93 with IK):
+Record (64 bytes, 100 with IK):
 
 | Off | Type | Field |
 |---|---|---|
 | 0 | u16 | entity id (player id 1–255) |
 | 2 | i16 | age in ms: `batch time − sample time`, so the receiver recovers each bike's exact sample time |
-| 4 | 53 B | bike body, **byte-identical** to what the owner sent (the server validates but never re-quantises) |
+| 4 | 60 B | bike body, **byte-identical** to what the owner sent (the server validates but never re-quantises) |
 
 ### 6.4 `NPC_BATCH` (server → client, agent → server)
 
@@ -283,12 +297,15 @@ every player **outside** the receiver's interest set, for the minimap.
 * `HELLO`: u32 magic `"EBK1"`, u8 protocol, u8 role (0 player, 1 agent),
   str8 game version (≤ 16), str8 name (≤ 24), str8 bike id (≤ 32),
   u32 spec hash, str16 bike spec JSON (≤ 8192), u8 handling mode
-  (0 realistic, 1 arcade; anything else = malformed).
+  (0 realistic, 1 arcade; anything else = malformed), u8 bike tier (0 =
+  unknown, 1–4), u8 rider level (0 = unknown, 1–50), u8 title (index into
+  `NetProtocol.TITLE_IDS`, 0 = none; an index outside the list = malformed),
+  16-byte player id (all zero = anonymous, §12c). Exact length required.
 * `WELCOME`: u16 your id, u8 max players, u8 tick Hz, u8 NPC Hz, u32 world
   seed, u32 server time ms, str8 server name, str8 game version, world block
   (f32 time of day s, f32 day rate, u8 weather, u8 rain, u8 wetness),
   u8 roster count, roster entries (u16 id, u8 role, u8 heat, u32 spec hash,
-  str8 name, str8 bike id, u8 handling mode), str8 map id (≤ 32; "" = no
+  str8 name, str8 bike id, u8 handling mode, u8 level, u8 title), str8 map id (≤ 32; "" = no
   map: lobby, or demo NPCs), then the map block: u8 map state (0 lobby,
   1 loaded), u16 picker id (the player who may send `MAP_SELECT`; 0 = none),
   str8 default map (highlighted in the picker), u8 n (≤ 16), n × str8 map
@@ -300,10 +317,21 @@ every player **outside** the receiver's interest set, for the minimap.
   5 not LAN, 6 agent not local, 7 timeout, 8 kicked, 9 shutdown), u8 server
   protocol version, str8 text.
 * `PING`: u32 client clock ms. `PONG`: u32 echoed client ms, u32 server ms.
-* `COMBO_BANKED`: u32 score, u32 cash, u16 multiplier × 100, u8 stunt count,
-  u16 combo duration (0.1 s, saturating), u8 handling mode the combo was
-  ridden in. The server range-checks score / multiplier / stunt count and
-  logs the rest; it does not re-derive the score.
+* `COMBO_BANKED` (the banked combo summary of `StuntScorer.combo_summary`,
+  §12d): u32 XP, u32 cash, u16 combo duration (0.1 s, saturating), u8
+  handling mode the combo was ridden in, u8 n (1–96), n × u8 stunt id
+  (index into `NetProtocol.STUNT_IDS`: the stunt catalog ids plus the bonus
+  ids `near_miss`, `time_trial`, `pursuit_escape`; append-only). Exact
+  length 14 + n; an index outside the table = malformed.
+* `LOADOUT`: str8 bike id, str16 spec JSON, u8 bike tier (0 = unknown, 1–4).
+* `PLAYER_INFO` (name-tag data, §8.2a): C→S u8 level (0–50), u8 title index;
+  S→C u16 player, u8 level, u8 title, relayed to everyone on change. Exact
+  lengths 4 / 6; a title index outside the allow-list = malformed.
+* `PROGRESSION` (the server's ledger of this player id, §12c; 41 bytes):
+  u8 flags (bit 0 persisted, bit 1 first visit), u32 XP, u8 level (1–50),
+  u32 cash earned, u32 combos, u32 best combo, 4 × u32 mastery XP
+  (`RiderProgression.DISCIPLINES` order), u32 flagship XP, u8 unlocked
+  titles (bit i = `TITLE_IDS[i]`).
 * `MAP_SELECT`: str8 map id (1–32 bytes). Only acted on in the lobby, only
   from the picker, only for an id in the server's own list (§12a).
 * `MAP_CHANGED`: u8 state (0 lobby, 1 loaded), u16 picker id, str8 map id.
@@ -421,10 +449,33 @@ fails above 25 cm. Extrapolated frames: 2 of ~3700.
 (`get_telemetry()`, wheel/suspension nodes, contact flags), so the existing
 `VfxDirector` (roost, skid marks, scrape sparks, landing dust) and `RiderRig`
 (lean, trick poses, leg-out, bails) play back from replicated state without
-knowing the bike is remote. `NpcProxy` does the same for vehicles: it shows head/brake lights from the
+knowing the bike is remote. Since protocol 4 the proxy also has the rider's
+own inputs as properties (`steer`, `throttle`, `front_brake`, `rear_brake`,
+`body_lat`, `body_fore`), so the rig reads the controls exactly as on a local
+bike (brake fingers, weight shift, bar push) instead of estimating them from
+the motion; `get_grind_state()` returns the replicated grind (the rig's grind
+posture layer follows it); the telemetry's suspension velocities are scaled
+to the owner's real shaft speed (byte 58: the 8-bit travel alone is too
+coarse at relay rate to drive the body's landing compression); and
+`NetWorldView` hands `get_remote_state()` (trick, phase, mirror, leg-out,
+wheelie stance, kit) to **`RiderRig.apply_remote_state()`** every frame. `NpcProxy` does the same for vehicles: it shows head/brake lights from the
 flag bits and drives a `PoliceLightbar` (when that class exists) from the
 lights/siren bits; `flags`, `state`, `speed` and `npc_type` are public for
 audio and AI-debug layers.
+
+### 7.3a Name tags
+
+`NetWorldView` puts one `Label3D` (billboard, depth-tested, unshaded, no
+shadow) over every remote player: `Name [R|A] Lv N` and, on a second line,
+the title the player wears. Level and title come from `HELLO` / the roster
+and `PLAYER_INFO`; both are **client claims shown as decoration** (LAN
+trust, §14) - the title is one of `NetProtocol.TITLE_IDS`, the text is looked
+up locally (`TITLE_TEXT`), so nothing a peer sends is ever drawn except its
+sanitised name. Tags are opaque up to 45 m and fade out by 70 m in eight
+alpha steps evaluated at 10 Hz (the label mesh is rebuilt only when the step
+changes; no per-frame cost). Switch: `GameSettings` key **`hud_name_tags`**
+(bool, default on; stored with the other HUD toggles in the global settings),
+plus the `name_tags` export of the view.
 
 ### 7.4 VFX budget across directors
 
@@ -449,7 +500,7 @@ drops the snapshot (the previous valid one stays current) and adds a strike.
 
 | Check | Rule | Default |
 |---|---|---|
-| Rate | token bucket per message type (rate/s, burst) | bike state 80, 40; ping 8, 16; events 10, 20; chat 1, 4; loadout 0.5, 3; rail spot results 2, 4; agent NPC batches 400, 200 |
+| Rate | token bucket per message type (rate/s, burst) | bike state 80, 40; ping 8, 16; events 10, 20 (a `COMBO_BANKED` costs 4 tokens: 2.5 combos/s sustained, 5 in a burst); chat 1, 4; loadout 0.5, 3; rail spot results 2, 4; agent NPC batches 400, 200 |
 | Sequence | `seq` strictly newer (wrap-aware) | |
 | Speed | `|v| ≤ max_speed` | 120 m/s |
 | Position step | distance from last accepted ≤ `max(|v|, |v_prev|) · dt · 1.5 + slack` | slack 6 m |
@@ -463,9 +514,9 @@ drops the snapshot (the previous valid one stays current) and adds a strike.
   (flag set in the relayed record so observers snap) instead of freezing the
   player for everyone.
 * `strike_limit` (240) violations within 10 s → kick with a `NOTICE`.
-* Combo scores are range-checked (`score ≤ 2 000 000`, multiplier 1–25,
-  rate-limited); gate crossings are checked for order, player position near
-  the gate, minimum segment time and timestamp sanity.
+* Banked combos go through `ComboBankValidator` with the server's own
+  knowledge of the player (§12d); gate crossings are checked for order,
+  player position near the gate, minimum segment time and timestamp sanity.
 * Rail spot results are checked against the rail catalog of the loaded map
   (spot exists, distance fits the rail, duration / speeds / XP plausible,
   player near the spot): §12b.
@@ -558,19 +609,22 @@ header 4 + ENet command 8 + Godot packet-type byte 1. ENet's own counters
 
 | Stream | Payload | On wire | at 30 Hz | at 60 Hz |
 |---|---|---|---|---|
-| Player upload (`BIKE_STATE`) | 61 B | 102 B | 3.06 kB/s (24 kbit/s) | **6.12 kB/s (49 kbit/s)** |
-| One remote bike in a batch (marginal) | 57 B | 57 B | 1.71 kB/s | 3.42 kB/s |
+| Player upload (`BIKE_STATE`) | 68 B | 109 B | 3.27 kB/s (26 kbit/s) | **6.54 kB/s (52 kbit/s)** |
+| One remote bike in a batch (marginal) | 64 B | 64 B | 1.92 kB/s | 3.84 kB/s |
 | Bike batch packet overhead (per observer) | 9 B | 50 B | 1.50 kB/s | 3.00 kB/s |
 | One moving NPC (marginal) | 19 B | 19 B | **0.57 kB/s** | 1.14 kB/s |
 | … same NPC in a neighbour chunk (÷2) | | | 0.29 kB/s | 0.57 kB/s |
 | One stationary NPC (1 s keyframe) | 19 B | 19 B | 0.02 kB/s | 0.02 kB/s |
 | NPC batch packet overhead (per packet, ≤ 62 NPCs) | 9 B | 50 B | 1.50 kB/s | 3.00 kB/s |
-| Parked player (dead-band, 2 Hz) | 61 B | 102 B | 0.2 kB/s | 0.2 kB/s |
+| Parked player (dead-band, 2 Hz) | 68 B | 109 B | 0.2 kB/s | 0.2 kB/s |
 
-**Measured** upload at 60 Hz: 4.39 kB/s at ENet level = 73.2 B/packet
-(61 + 13, minus nothing, plus the 1 Hz ping) → 6.1 kB/s on the wire. The
+**Measured** upload at 60 Hz: 4.82 kB/s at ENet level = 80.3 B/packet
+(68 + 13, minus nothing, plus the 1 Hz ping) → 6.5 kB/s on the wire. The
 integration test asserts the ENet-level figure stays within −5 % / +15 % of
-`send_hz × 74 B`.
+`send_hz × 81 B`.
+
+Protocol 3 → 4 (the 7-byte rider block): upload 61 → 68 B payload (6.12 →
+6.54 kB/s on the wire at 60 Hz, +6.9 %), relay record 57 → 64 B.
 
 ### 11.2 Worst case: 8 players + 120 NPCs, everyone in one bubble
 
@@ -578,17 +632,17 @@ Per player, downstream, defaults (60 Hz bikes, 30/15 Hz NPCs):
 
 | Part | Calculation | kB/s |
 |---|---|---|
-| 7 remote bikes | 7 × 57 × 60 | 23.9 |
+| 7 remote bikes | 7 × 64 × 60 | 26.9 |
 | bike batch overhead | 50 × 60 | 3.0 |
 | 14 NPCs in own chunk | 14 × 19 × 30 | 8.0 |
 | 106 NPCs in neighbour chunks | 106 × 19 × 15 | 30.2 |
 | NPC batch overhead | ≈ 60 packets × 50 | 3.0 |
-| **Total (estimate)** | | **68.1 kB/s ≈ 545 kbit/s** |
+| **Total (estimate)** | | **71.1 kB/s ≈ 569 kbit/s** (protocol 3: 68.1) |
 
 **Measured** (`net_integration.sh bench`, 8 scripted clients + 120 demo NPCs
-that all move every tick): 64.6 kB/s per player at ENet level + 28 B × ~120
-packets/s ≈ **68.0 kB/s on the wire**. Server totals: **≈ 545 kB/s out
-(4.4 Mbit/s)**, ≈ 49 kB/s in. With everything at 30 Hz (`send_hz = 30`,
+that all move every tick), protocol 4: 67.0 kB/s per player at ENet level +
+28 B × ~120 packets/s ≈ **70.3 kB/s on the wire** (protocol 3 measured 64.6 →
+68.0). Server totals: **≈ 562 kB/s out (4.5 Mbit/s)**, ≈ 51 kB/s in. With everything at 30 Hz (`send_hz = 30`,
 `tick_hz = 30`, `npc_hz = 15`) the figures halve (estimate: ≈ 34 kB/s per
 player). Both fit 100 Mbit Ethernet and ordinary 5 GHz Wi-Fi with a wide
 margin; this is the worst case, since players spread over the map see fewer
@@ -685,9 +739,9 @@ Realistic laps keep `lap:<venue>` (all rows recorded before modes existed
 are Realistic), Arcade laps go to `lap:<venue>:arcade`.
 
 **Scoreboard**: the server keeps each player's best single `COMBO_BANKED`
-score since the map was chosen (best-only: a lower combo changes nothing),
-after the same checks as the all-time boards (`Leaderboards.validate_combo`;
-the one upper bound is `Leaderboards.max_combo_score`), and broadcasts
+XP since the map was chosen (best-only: a lower combo changes nothing),
+after the same checks as the all-time boards (`ComboBankValidator`, §12d;
+the one absolute upper bound is `Leaderboards.max_combo_score`), and broadcasts
 `SCOREBOARD` on change, on join, on leave (the leaver's row is gone) and on
 a mode change. Scores reset when a map is selected or unloaded. The value is
 whatever `StuntScorer.combo_banked` reported; there is no second scoring
@@ -771,6 +825,197 @@ broadcast names the local player (also under a name the server made unique:
 the value that comes back is matched against the one that was sent).
 `RailKingBanner` shows the holder while the player is within 45 m of a
 spot's rail and somebody else holds its record in the player's current mode.
+
+## 12c. Server-side progression (per-player ledger)
+
+The server keeps its own progression record for every **player id**: XP,
+level, mastery per discipline, flagship XP, unlocked titles, cash earned,
+combo count, best combo, visits. It is fed only by combos the server has
+validated (§12d), using the same `RiderProgression` class and `StuntTuning`
+curve as the client, so levels and titles mean the same thing on both sides.
+
+* **Player id.** 16 random bytes the client creates once
+  (`Crypto.generate_random_bytes`) and keeps in its save (`SaveGame` section
+  `net`, key `player_id`, 32 hex digits; one per save slot). It is sent in
+  `HELLO` only and never relayed to other players. It is **not an account**:
+  there is no password, no registration and no proof of ownership. Anyone
+  who copies a save file (or reads the id off the wire on the same LAN) *is*
+  that player as far as the ledger goes. This is deliberate - the game is
+  LAN-only among people who share a room or a house (§14), and the ledger
+  holds nothing but prestige numbers. All zero = anonymous: such a player
+  gets a session-only ledger that is never written.
+* **Files.** `<state_dir>/players/<32 hex>.json`, one per id, ≤ 4096 bytes
+  (measured: about 400 bytes), written to `<file>.tmp` and renamed (atomic on
+  POSIX: a crash leaves the previous complete file, and a stale `.tmp` is
+  never read). The file name is built only from an id that is exactly 32
+  lower-case hex digits. Saved with the periodic state save, when a player
+  leaves and at shutdown. A damaged or oversized file is skipped (logged as
+  `progress_damaged`, the player starts a fresh ledger that replaces it at
+  the next save); every number read is clamped. At most
+  `progression_max_players` (4096) files: further new ids play unrecorded
+  (`progress_full`). Worst case on disk: 4096 × 4 kB = 16 MB.
+* **Mastery** is attributed from the stunt list of the combo (the wire has no
+  per-stunt breakdown): each listed stunt weighs in with its catalog base XP,
+  per-second stunts with base XP × their share of the duration.
+* **Reported back** as `PROGRESSION` right after `WELCOME` and after every
+  validated combo (`NetClient.server_progression`, signal
+  `progression_received`). The same id connected twice (one save on two PCs)
+  shares one ledger object, so neither session overwrites the other.
+* **LAN prestige.** Board `lan_xp` (name → ledger XP) rides the ordinary
+  `LEADERBOARD` message; name tags show level and title (§7.3a).
+
+**Reconciliation rule: the local save is the player's progression; the
+server's ledger is a second, independent tally and is never merged into
+it.** The client does not overwrite, raise or lower local XP, cash, mastery
+or titles from `PROGRESSION`, in either direction:
+
+* the two legitimately differ - the local save also counts offline play and
+  other servers; the ledger counts only what *this* server validated;
+* merging "max of both" would let any server (or anyone replaying a captured
+  player id on a server they run) write into a player's save; merging "sum"
+  double-counts every online combo;
+* so the ledger is **informational**: UI may show "on this server: Lv N,
+  X XP" next to the local numbers, and LAN-facing prestige (the `lan_xp`
+  board) uses the server's value because that is the one other players can
+  trust to have been validated here.
+
+The level / title on a **name tag** is the client's own claim (its local
+progression), relayed after allow-listing; it is decoration, not a record.
+
+## 12d. Combo validation (anti-cheat)
+
+The client scores stunts; the server decides whether a banked combo is
+believable before anything counts. `NetClient` sends the fields of
+`StuntScorer.combo_summary` as `COMBO_BANKED`; `ServerCore._on_combo` runs
+`ComboBankValidator.validate()` with a context built **only from what the
+server itself knows**:
+
+| Context | Source on the server |
+|---|---|
+| `heat` | the highest pursuit level `PursuitState` had for the player during the combo's own duration + 3 s (a per-session log of level changes) |
+| `bike_tier` | the server's copy of the bike roster (`BikeData.BIKES`, in the server pack) for the session's bike id; the tier byte of `HELLO` / `LOADOUT` is used only for ids the roster does not know; 0 = unknown = the most generous class |
+| mode | the mode byte of the message must be a valid mode; the mode multipliers come from `StuntTuning` |
+| `max_air_s`, `air_total_s` | flights measured from the airborne flag of the player's **validated** snapshots (sample times; a crashed / ragdoll rider is not flying) inside the same window |
+| `wet_possible` | the server's own weather (wet now or within the last 60 s) |
+| `bonus_cash`, `cash_payout_multiplier` | the pursuit-escape reward the server granted in the last 15 s (once; only if the list has `pursuit_escape`), plus `combo_purse_cap` (default 5000) per `time_trial` entry |
+
+The validator computes the most the listed stunts could have paid (every
+one-shot at its best landing, per-second stunts filling the whole duration at
+the best listed rate, the combo multiplier the list itself earns) and refuses
+claims above that, lists that cannot fit in the duration, finishers that were
+not earned, and - new with the server's flight log - **air stunts without
+air**: a flip / 360 entry counts `floor((longest flight + 0.05 s) / 0.5 s)`
+rotations (1–3) instead of the former blanket triple, and a list with
+one-shot air stunts when less than 0.3 s of air was seen is refused
+(`no_air_time`). 0.5 s per rotation is a sustained 12.6 rad/s, about twice
+the bike's air-control authority. An absolute cap
+(`Leaderboards.max_combo_score`) still applies on top.
+
+A refused combo: `stat_violations` and `combo_rejected` counters (also per
+session), a strike, a `combo_rejected` log line with the reason and the
+bound, and a `NOTICE` to the sender ("Combo not counted by the server
+(reason)"; `NetClient.combo_refused`). Nothing else is sent to anyone. An
+accepted combo, and only an accepted one, updates the all-time boards, the
+session scoreboard, the ledger (§12c) and the pursuit stunt event - and
+becomes the backing for **rail spot XP** (§12b): the XP of a `SPOT_RESULT`
+is recorded only if it does not exceed the player's last validated combo,
+that combo listed a grind, and it was banked at most 20 s earlier;
+otherwise the XP claim alone is dropped (`spot_xp_dropped`, a violation)
+while the distance, which has its own checks, stands.
+
+Limits of this check, stated plainly: it bounds, it does not replay. A
+modified client can still claim up to the bound for stunts it lists and has
+the air time for, and the air-time and `stunting` / `covered` flags come
+from the client's own snapshot. It stops absurd scores and free XP, not a
+careful cheat on a LAN among friends.
+
+## 12e. Oran Park (`map=oran_park`) and map data on the server
+
+The server offers `oran_park` when `res://assets/sim/oran_park.simmap.json`
+and `oran_park.rgc` are present (export: `godot --headless --path game -s
+res://sim/export_sim_bundle.gd -- --map=oran_park`; 1.8 KiB + 22.4 MiB; loads
+in about 1-3.5 s; +50 MiB RSS). The graph has 149,246 edges: 42,564 car
+lanes, 52,780 junction connectors with give-way, 1,751 roundabout ring lanes
+and 115 signal controllers.
+
+The whole graph is in memory, but the simulation is interest-managed. Only
+the 3 x 3 chunks around each rider are active: 8 vehicles and 6 pedestrians
+per chunk, 126 NPCs per rider, with a global cap of 1040 that comes from the
+bundle. `npc_global_cap` can raise that cap but not lower it; to thin the
+map, edit `config` in the `.simmap.json`. The population is pulled to within
+450 m (vehicles) or 220 m (pedestrians) of the nearest rider. NPCs more than
+3 chunks from every rider are left to hibernate with their chunk.
+
+Line of sight for police and helicopter comes from `WorldCollision` (height
+fields and building footprints), loaded per active chunk at about 57 KiB and
+6 ms each. Together with the rail spot table (§12b) it is read from the **map
+data directory** (cfg `rail_dir`), which must contain:
+
+| Path | Files | Size | Read by |
+|---|---|---|---|
+| `server/heightfields/index.json` + `*.h16` + `*.s8` | 513 | 3.2 MiB | `WorldCollision` (terrain) |
+| `chunks/collision/chunk_XX_YY_bld.json` | 256 | 15.6 MiB | `WorldCollision` (building footprints) |
+| `chunks/rails/index.json` | 1 | 48 KiB | `RailCatalog` (named spots) |
+
+770 files, **18.8 MiB**, out of a 1.5 GB map data directory. Nothing else of
+it is read by the server: not the GLB chunks, not the EXR height maps, not
+`road_graph.bin` / `.json` (the compiled graph is inside the `.rgc`).
+
+**Where the server finds it.** Map data is git-ignored and is *not* in the
+server pack (`deploy/export_presets.server.cfg` excludes `assets/map_data/*`,
+and `deploy.sh` leaves it out of the scratch copy the pack is built from).
+`ServerConfig.resolve_map_data_dir()`: an explicit `rail_dir` is used as it
+is; the default `res://assets/map_data` is used when it has the data (a
+development tree); otherwise `map_data/` in the server's working directory
+(the folder that holds the pack: `/home/container` under Pterodactyl), else
+next to the engine binary. The start-up line `evt=map_data dir=… source=
+project|beside_pack|config|none rails=… collision=…` says what was found.
+Without the data every map still runs; Oran Park then has no rail records
+and logs `world_collision_missing` (police see through terrain and
+buildings).
+
+**How it gets there.** `scripts/server-sync.sh push` (after the pack):
+`rsync -rLt --files-from=<the list above>` into `<server dir>/map_data/` -
+only listed files are sent, files in `map_data/` that are no longer listed
+are removed, nothing outside that folder is touched - and writes
+`MANIFEST.data.sha256` (SHA-256 of every sent file, plus of the sim bundles
+`pack/assets/sim/*` the pack was built from). `scripts/server-sync.sh data`
+prints the list with sizes without contacting the server.
+`scripts/server-sync.sh check` now also reports **data drift**: local data
+manifest against the server's (changed / missing / only on server) and the
+server's manifest against a re-hash of its own `map_data/` (a file deleted
+or damaged there). `EBIKE_SERVER_HOST=local:<dir>` runs the data half
+against a local folder (`tests/server_pack_test.sh`).
+
+Log events: `world_collision_ready`, `world_collision_missing`, `map_data`.
+There are 21 safehouses in the bundle. There are no protocol changes: NPC
+ids, chunks and records are as on every map, and world coordinates are the
+map's own (±8000 m, y 42-170 m).
+
+**Measured** on the x86 development machine while other test suites were
+running (load average 11-28 on 16 threads), `oran_net_loopback.sh bench`,
+8 riders in 8 separate bubbles (70 active chunks, about 1000 NPCs awake):
+tick 9.4 ms average, 67 ms worst (per-second maxima mostly 13-25 ms), 47 %
+of one core, 250 MiB RSS, about 9.7 kbit/s out per player. One rider: 128
+NPCs awake in 9 chunks, 1.2-1.3 ms per sim tick. **Not measured on ARM64.**
+By the same 0.35-0.45x single-thread estimate as §11.3 a Pi 5 class board
+would not hold 60 Hz with eight riders spread over Oran Park at this
+population (estimate: 20-27 ms average tick); use `tick_hz=30` there or
+lower the per-chunk counts in the bundle's `config`.
+
+Tests: `tests/oran_sim_test.gd`, `tests/oran_net_loopback.sh [bench]`,
+`tests/oran_play_test.tscn`, `tests/server_pack_test.sh`.
+
+## 12f. Not replicated: Spot Builder objects
+
+Placed Spot Builder objects (rails, ledges, ramps a player builds) are
+**local only** in protocol 4. Other players do not see them, the server does
+not know them, and grinds on them cannot set a rail record (the spot id is
+not in the server's table, so `SPOT_RESULT` is rejected as an unknown spot).
+A later version needs: a bounded per-player object list (type from an
+allow-list, transform inside the map bounds, count and rate limits), a
+reliable add / remove message pair with interest filtering, and a server
+rule for whether built rails may hold records.
 
 ## 13. Failure modes
 
@@ -937,8 +1182,12 @@ What `deploy.sh` does, in order:
    the host and compile there with its gcc/cmake through
    `build-aarch64.sh --native`) or `--allow-missing-extension`.
 4. Server pack: `godot --headless --export-pack "Linux Server <arch>"` on a
-   scratch copy of `game/` with `deploy/export_presets.server.cfg` → 0.6 MB
-   `ebike-server.pck` (no export templates needed, `game/` untouched).
+   scratch copy of `game/` with `deploy/export_presets.server.cfg` → 25 MiB
+   `ebike-server.pck` (23 MiB of it the two sim bundles; no export templates
+   needed, `game/` untouched). Streamed map data is left out of the copy and
+   of the pack (§12e); the client-only `GameSettings` autoload is removed
+   from the scratch project (its script needs `res://ui`, which the server
+   preset drops). `deploy/pack-list.py <pck> [--summary]` lists the result.
 5. `rsync` to `~/ebike-server/` on the host: `godot`, `ebike-server.pck`,
    `bin/*.so`, `deploy/` scripts, `sudo-install.sh`. `state/` and
    `server.cfg` on the host are never overwritten.
@@ -994,6 +1243,17 @@ and drives `NpcAgent`s. Rules implemented and unit-tested:
   group heat + member list to all players (minimap, HUD).
 * Heat changes come only from the server (police AI, or the `/heat` debug
   command when `debug_commands` is on); clients cannot set heat.
+* **Rider state the police AI reads online** (the same keys `LivingWorld`
+  feeds offline, docs/INTEGRATION.md): `stunting` and `covered` are the two
+  flag bits of the validated bike snapshot (body byte 57; `covered` is also
+  set by the server's own building data where the map has it), `bike_tier`
+  is the session's tier from the server's bike roster (§12d), and `in_venue`
+  is derived by the server: true for 6.5 s after it busted the player
+  (arrest hold 2.5 s + release grace 4 s, the offline values), so a rider
+  who is being released cannot collect new offences or be chased at once.
+  While a rider is stopped, pursuit units brake to a walking pace inside
+  7 m and take box-in slots around the rider instead of driving through
+  (docs/POLICE.md).
 
 ## 16. Configuration and operations
 
@@ -1006,23 +1266,33 @@ Logs are one logfmt line per event on stdout (`t=… lvl=… evt=… k=v`), e.g.
 `player_left`, `sanity_violation`, `sanity_resync`, `heat_changed`,
 `race_event`, `lobby_ready`, `map_picker`, `map_selected`,
 `map_select_rejected`, `map_unloaded`, `player_mode`, `combo_banked`,
+`combo_rejected`, `player_info`, `loadout_changed`, `progression_ready`,
+`progress_damaged`, `progress_full`,
 `rails_loaded`, `spot_result`, `spot_record`, `spot_rejected`,
+`spot_xp_dropped`,
 `stats` (players, NPCs awake/hibernated, active chunks, wire
 bytes/s, tick ms, CPU %, violations, malformed, rate-limited, rejected,
-map, maps_loaded, top_score, spot_results, spot_rejected, spot_records).
+map, maps_loaded, top_score, spot_results, spot_rejected, spot_records,
+combos, combo_rejected, ledgers, ledger_saves).
+
+Combo / progression keys (§12c, §12d): `combo_purse_cap` (0–1 000 000,
+default 5000), `progression` (default true), `progression_max_players`
+(0–100 000, default 4096).
 
 Map keys: `map_select` (`first_player` | `fixed`), `map` (default
 highlighted map, or the fixed one), `lobby_grace_s` (0–86400, default 60).
 
-Rail spot keys (§12b): `rail_dir` (map data directory with
-`chunks/rails/index.json`, default `res://assets/map_data`; read-only),
-`rail_map` (spot table for a `fixed` server without a map, default none).
+Map data keys (§12b, §12e): `rail_dir` (map data directory: rail spot index
+and the server collision subset; default `res://assets/map_data`, falling
+back to `map_data/` beside the pack; read-only), `rail_map` (spot table for
+a `fixed` server without a map, default none).
 
 ## 17. Tests
 
 | Test | What it proves | Result on the dev machine |
 |---|---|---|
-| `tests/net_codec_test.gd` | round trips, quantisation bounds, truncation/garbage rejection, 20 000-packet fuzz; `HELLO` mode, `WELCOME` map block, `MAP_SELECT`, `MAP_CHANGED`, `PLAYER_MODE`, `SCOREBOARD`, 16-byte `COMBO_BANKED`, beacon map id / lobby flag; `SPOT_RESULT` / `SPOT_RECORDS` round trips, id / mode / count / flag validation, page size, 20 000 mutated spot packets | 29 cases pass |
+| `tests/net_codec_test.gd` | round trips, quantisation bounds, truncation/garbage rejection, 20 000-packet fuzz; `HELLO` mode, `WELCOME` map block, `MAP_SELECT`, `MAP_CHANGED`, `PLAYER_MODE`, `SCOREBOARD`, `COMBO_BANKED` with its stunt list, beacon map id / lobby flag; `SPOT_RESULT` / `SPOT_RECORDS` round trips, id / mode / count / flag validation, page size, 20 000 mutated spot packets | 29 cases pass |
+| `tests/net_protocol4_test.gd` | protocol 4: 68-byte state / 64-byte record / 18 per batch; rider block round trip and saturation; `HELLO` tier / level / title / id bounds; `PLAYER_INFO`, `PROGRESSION`, `COMBO_BANKED` strict decoding; title allow-list, name-tag text, relay on change; the validator wired into `ServerCore` (accept, reject by tier / heat / air time / cash / ungranted escape reward, notice, counters, agents); rail XP tied to a validated grind combo; ledger persistence, atomic rename, size bound, damaged / oversized / hostile files, id sanitising, player cap, shared ledger for one id; `stunting` / `covered` / `bike_tier` / `in_venue` reaching the sim; 30 000 mutated packets + 4000 hostile packets into a live core | 17 cases pass |
 | `tests/net_lan_filter_test.gd` | IPv4/IPv6 parsing and classification, boundaries of every range, Tailscale/CGNAT refusal, multi-homed interface selection (/22 broadcast, docker/tailscale/veth skipped) | 131 cases pass |
 | `tests/net_interest_test.gd` | grid convention, hysteresis, 3×3 relevance, NPC life cycle/pooling/budgets, pursuit rules | 17 cases pass |
 | `tests/net_server_logic_test.gd` | `ServerCore` with a mock transport and **injected peer addresses**: LAN gate, handshake, relay, sanity checks, abuse, events, both NPC modes, gates, leaderboards, config, container-host narrowing (`lan_cidrs`, `lan_interface`) | 31 cases pass |
@@ -1036,6 +1306,8 @@ Rail spot keys (§12b): `rail_dir` (map data directory with
 | `tests/net_integration.sh` | real server + 4–5 real clients over loopback: handshake, version reject, interest/radar, interpolation error, NPC bubble/hibernation, in-process and agent modes, beacon, graceful shutdown, bandwidth; plus a real non-LAN source address if the machine has one, and `bind_ip=auto` on this multi-homed machine (LAN address answers; loopback and the Tailscale address do not) | 39 checks pass |
 | `tests/net_netns_test.sh` | two network namespaces over veth plus a Tailscale-like link (`tailscale0`, 100.x addresses): directed-broadcast discovery, LAN filter against real public and CGNAT source addresses, `lan-detect.sh`, generated and static nftables rules, own-table and uninstall, unrelated UDP traffic unaffected | 36 checks pass |
 | `tests/net_integration.sh bench` | 8 players + 120 NPCs measurements (§11) | |
+| `tests/oran_sim_test.gd`, `tests/oran_net_loopback.sh`, `tests/oran_play_test.tscn` | Oran Park: bundle + `WorldSim` headless (safehouses, graph, budgets); real server + two riders 6 chunks apart, each shown only its own bubble's NPCs, `world_collision_ready`; single-player streaming + living world | 5 / 14 / 13 pass |
+| `tests/server_pack_test.sh` | builds the pack as `deploy.sh` does and lists it (sim bundles, bike roster, stunt catalog, net / server / sim code inside; map data, tests, client UI outside; 25 MiB); `server-sync.sh push` to a local folder (only the 18.8 MiB subset, manifest, `check` in sync, a deleted / damaged / changed file each detected, stale file removed); boots **the pack** on loopback with `map_select=first_player`: `tokyo` and `oran_park` offered, a real client selects each, rails and collision read from `map_data/` beside the pack, no script errors | 59 checks pass |
 
 Not covered by any test: real ARM64 hardware, real Wi-Fi loss/jitter, more
 than one physical machine, the systemd unit as a system service, ufw rules.

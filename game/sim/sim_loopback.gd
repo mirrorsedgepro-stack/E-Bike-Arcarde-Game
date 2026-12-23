@@ -46,3 +46,18 @@ func publish(world: NpcWorld, now_ms: int) -> void:
 	if not world.gone_ids.is_empty():
 		entities_left.emit(world.gone_ids)
 		world.gone_ids.clear()
+
+
+## Same, from the hand-off buffer of a tick that ran on the sim thread:
+## `records` holds `count` 19-byte records back to back, `times[i]` is the sim
+## time of record i. Runs on the main thread (WorldSimHost).
+func publish_packed(records: PackedByteArray, times: PackedInt32Array, count: int, gone: PackedInt32Array) -> void:
+	var st := _state
+	var size := NetProtocol.NPC_RECORD_SIZE
+	for i: int in count:
+		NetCodec.read_npc_record(records, i * size, st)
+		st.time_ms = times[i]
+		npc_snapshot.emit(st)
+	last_published = count
+	if not gone.is_empty():
+		entities_left.emit(gone)

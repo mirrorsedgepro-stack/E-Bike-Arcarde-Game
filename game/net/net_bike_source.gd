@@ -27,6 +27,17 @@ var _have_last := false
 var _landing_count := 0
 var _was_airborne := false
 var _find_cooldown := 0
+var _has_controls := false         # steer / brakes / body_* inputs readable on the bike (EBikeBody3D)
+var _has_crouch := false
+var _grind: Node
+var _scorer: Node
+var _cover_tick := 0
+var _covered := false
+var _ray: PhysicsRayQueryParameters3D
+## Physics layer of the map collision (MapSession.LAYER_WORLD) for the
+## "under a roof" ray, and its length (WorldSimHost.COVER_RAY).
+var world_layer := 1
+var cover_ray_m := 45.0
 
 
 func _init(p_tree: SceneTree = null) -> void:
@@ -39,6 +50,10 @@ func set_bike(node: Node3D) -> void:
 	if bike != null:
 		_has_steer = bike.has_method(&"get_steer_angle")
 		_has_throttle = &"throttle" in bike
+		_has_controls = &"front_brake" in bike and &"rear_brake" in bike and &"body_lat" in bike \
+				and &"body_fore" in bike and &"steer" in bike
+		_has_crouch = &"crouch" in bike
+		_grind = null
 
 
 func capture(out: NetBikeSnapshot, origin: Vector3) -> bool:
@@ -135,6 +150,7 @@ func capture(out: NetBikeSnapshot, origin: Vector3) -> bool:
 		if rider.has_method(&"is_ragdolled") and rider.call(&"is_ragdolled"):
 			f |= P.BF_RAGDOLL
 	out.flags = f
+	_capture_rider(out, t)
 
 	out.has_ik = false
 	if send_raw_ik and ik_provider.is_valid():
@@ -144,3 +160,77 @@ func capture(out: NetBikeSnapshot, origin: Vector3) -> bool:
 			for i: int in P.BIKE_IK_TARGETS:
 				out.ik[i] = targets[i]
 	return true
+
+
+# Protocol 4 rider block: the rider's own inputs (so the remote rig shows the
+# real brake fingers, weight shift and bar input instead of guessing them from
+# the bike's motion), the grind, and the two facts the server's police AI
+# cannot see in a snapshot: stunting and "under cover".
+func _capture_rider(out: NetBikeSnapshot, t: Dictionary) -> void:
+	if _has_controls:
+		out.front_brake = clampf(bike.get(&"front_brake"), 0.0, 1.0)
+		out.rear_brake = clampf(bike.get(&"rear_brake"), 0.0, 1.0)
+		out.body_lat = clampf(bike.get(&"body_lat"), -1.0, 1.0)
+		out.body_fore = clampf(bike.get(&"body_fore"), -1.0, 1.0)
+		out.steer_input = clampf(bike.get(&"steer"), -1.0, 1.0)
+	else:
+		out.front_brake = 0.0
+		out.rear_brake = 0.0
+		out.body_lat = 0.0
+		out.body_fore = 0.0
+		out.steer_input = clampf(out.steer / 0.4, -1.0, 1.0)
+	out.crouch = clampf(bike.get(&"crouch"), 0.0, 1.0) if _has_crouch else 0.0
+	out.susp_speed = absf(float(t.get(&"front_susp_velocity", 0.0))) + absf(float(t.get(&"rear_susp_velocity", 0.0)))
+	out.kit = 0
+	out.stance_id = 0
+	out.stance_mirror = false
+	if rider != null:
+		var kit: Variant = rider.get(&"kit_preset")
+		if typeof(kit) == TYPE_INT and kit >= 0:
+			out.kit = clampi(kit + 1, 0, 15)       # 0 = not sent
+		# The wheelie stance being entered or held (StanceController phase 1 / 2).
+		if rider.has_method(&"get_stance_state"):
+			var ss: Dictionary = rider.call(&"get_stance_state")
+			var phase := int(ss.get(&"phase", 0))
+			if phase == 1 or phase == 2:
+				out.stance_id = maxi(P.STANCE_IDS.find(StringName(str(ss.get(&"id", "")))), 0)
+				out.stance_mirror = bool(ss.get(&"mirror", false))
+	out.grinding = false
+	out.grind_stance = 0
+	out.grind_left = false
+	if not is_instance_valid(_grind) and tree != null:
+		_grind = null
+		for g: Node in tree.get_nodes_in_group(&"grind_controller"):
+			if g.get(&"bike") == bike or bike.is_ancestor_of(g):
+				_grind = g
+				break
+	if _grind != null and _grind.has_method(&"get_grind_state"):
+		var gs: Dictionary = _grind.call(&"get_grind_state")
+		if bool(gs.get("grinding", false)):
+			out.grinding = true
+			out.grind_stance = maxi(P.GRIND_STANCES.find(StringName(str(gs.get("stance", "")))), 0)
+			# The side the local rig's grind posture leans to (it follows the roll).
+			if rider != null and rider.has_method(&"get_grind_pose_state"):
+				out.grind_left = float((rider.call(&"get_grind_pose_state") as Dictionary).get(&"side", 1.0)) < 0.0
+			else:
+				out.grind_left = float(gs.get("roll_error_deg", 0.0)) < 0.0
+	if not is_instance_valid(_scorer) and tree != null:
+		_scorer = tree.get_first_node_in_group(&"stunt_scorer")
+	out.stunting = false
+	if _scorer != null:
+		var det: Variant = _scorer.get(&"detector")
+		if det != null and det.has_method(&"is_busy"):
+			out.stunting = det.call(&"is_busy")
+	# One upward ray on the world layer every 15th capture (4 Hz at 60 Hz).
+	_cover_tick -= 1
+	if _cover_tick <= 0 and bike.is_inside_tree():
+		_cover_tick = 15
+		if _ray == null:
+			_ray = PhysicsRayQueryParameters3D.new()
+			_ray.collision_mask = world_layer
+		var pos := bike.global_position
+		_ray.from = pos + Vector3(0.0, 2.2, 0.0)
+		_ray.to = pos + Vector3(0.0, cover_ray_m, 0.0)
+		var space := bike.get_world_3d().direct_space_state if bike.get_world_3d() != null else null
+		_covered = space != null and not space.intersect_ray(_ray).is_empty()
+	out.covered = _covered

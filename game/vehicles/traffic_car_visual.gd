@@ -148,20 +148,61 @@ func _build_model() -> void:
 
 # Body material with the paint colour swapped in through the paint mask
 # (one cached texture per model + colour, shared by every car using it).
+#
+# The material is returned at once with the model's own albedo; the painted
+# texture is produced on a WorkerThreadPool thread and swapped in when it is
+# ready (a frame or two with a warm disk cache, ~0.1 s per colour the first
+# time), so no frame pays for it. Before: the 1024 x 1024 blend loop ran on
+# the main thread, one colour per frame for the first seconds on a map.
+# Disk cache: user://cache/paint/<model>_<colour>_<signature>.png.
 func _painted(mat: StandardMaterial3D) -> StandardMaterial3D:
 	if paint.a <= 0.0 or not info.has("paint_mask"):
 		return null
 	var key := "%s#%s" % [model_id, paint.to_html(false)]
 	if _paint_cache.has(key):
 		return _paint_cache[key]
-	var mask_tex := load("%s/%s/%s" % [Models.CARS_DIR, model_id, info.paint_mask]) as Texture2D
+	var src := _model_pixels(mat)
+	if src.is_empty():
+		return null
+	var copy := mat.duplicate() as StandardMaterial3D
+	_paint_cache[key] = copy
+	var path := "%s/%s_%s_%s.png" % [PAINT_CACHE_DIR, model_id, paint.to_html(false), src["sig"]]
+	if sync_paint:
+		var tex := _bake(src, paint, path)
+		if tex != null:
+			copy.albedo_texture = tex
+	else:
+		paints_pending += 1
+		var task := [0]
+		# Static callable with copies: this node may be freed before the task runs.
+		task[0] = WorkerThreadPool.add_task(TrafficCarVisual._bake_task.bind(src, paint, path, copy, task), false, "car paint")
+	return copy
+
+
+## Tests / tools: bake on the calling thread instead of a worker.
+static var sync_paint := false
+## Paint textures still being produced on worker threads.
+static var paints_pending := 0
+const PAINT_CACHE_DIR := "user://cache/paint"
+const PAINT_CACHE_VERSION := 1
+static var _model_src: Dictionary = {}     ## model id -> {a, m, w, h, sig} or {}
+
+
+# Main thread, once per model: the albedo and the mask as raw bytes.
+func _model_pixels(mat: StandardMaterial3D) -> Dictionary:
+	if _model_src.has(model_id):
+		return _model_src[model_id]
+	var out := {}
+	_model_src[model_id] = out
+	var mask_path := "%s/%s/%s" % [Models.CARS_DIR, model_id, info.paint_mask]
+	var mask_tex := load(mask_path) as Texture2D
 	var albedo_tex := mat.albedo_texture
 	if mask_tex == null or albedo_tex == null:
-		return null
+		return out
 	var albedo := albedo_tex.get_image()
 	var mask := mask_tex.get_image()
-	if albedo == null or mask == null:
-		return null
+	if albedo == null or mask == null or albedo.is_empty() or mask.is_empty():
+		return out
 	albedo.decompress()
 	mask.decompress()
 	albedo.clear_mipmaps()
@@ -170,24 +211,56 @@ func _painted(mat: StandardMaterial3D) -> StandardMaterial3D:
 	mask.convert(Image.FORMAT_L8)
 	if mask.get_size() != albedo.get_size():
 		mask.resize(albedo.get_width(), albedo.get_height(), Image.INTERPOLATE_BILINEAR)
-	var a := albedo.get_data()
-	var m := mask.get_data()
-	var r := int(paint.r8)
-	var g := int(paint.g8)
-	var b := int(paint.b8)
-	for i in m.size():
-		var w := m[i]
-		if w > 8:
-			var j := i * 3
-			a[j] = (a[j] * (255 - w) + r * w) / 255
-			a[j + 1] = (a[j + 1] * (255 - w) + g * w) / 255
-			a[j + 2] = (a[j + 2] * (255 - w) + b * w) / 255
-	var img := Image.create_from_data(albedo.get_width(), albedo.get_height(), false, Image.FORMAT_RGB8, a)
+	out["a"] = albedo.get_data()
+	out["m"] = mask.get_data()
+	out["w"] = albedo.get_width()
+	out["h"] = albedo.get_height()
+	out["sig"] = "%08x" % (hash([PAINT_CACHE_VERSION, out["w"], out["h"], hash(out["a"]), hash(out["m"])]) & 0xFFFFFFFF)
+	return out
+
+
+# Any thread. The painted albedo as a texture: from the disk cache, else
+# blended here and written to it.
+static func _bake(src: Dictionary, colour: Color, cache_path: String) -> ImageTexture:
+	var w: int = src["w"]
+	var h: int = src["h"]
+	var img: Image = null
+	if FileAccess.file_exists(cache_path):
+		img = Image.load_from_file(cache_path)
+		if img != null and (img.get_width() != w or img.get_height() != h):
+			img = null
+		if img != null and img.get_format() != Image.FORMAT_RGB8:
+			img.convert(Image.FORMAT_RGB8)
+	if img == null:
+		var a: PackedByteArray = (src["a"] as PackedByteArray).duplicate()
+		var m: PackedByteArray = src["m"]
+		var r := int(colour.r8)
+		var g := int(colour.g8)
+		var b := int(colour.b8)
+		for i in m.size():
+			var wgt := m[i]
+			if wgt > 8:
+				var j := i * 3
+				a[j] = (a[j] * (255 - wgt) + r * wgt) / 255
+				a[j + 1] = (a[j + 1] * (255 - wgt) + g * wgt) / 255
+				a[j + 2] = (a[j + 2] * (255 - wgt) + b * wgt) / 255
+		img = Image.create_from_data(w, h, false, Image.FORMAT_RGB8, a)
+		DirAccess.make_dir_recursive_absolute(PAINT_CACHE_DIR)
+		img.save_png(cache_path)
 	img.generate_mipmaps()
-	var copy := mat.duplicate() as StandardMaterial3D
-	copy.albedo_texture = ImageTexture.create_from_image(img)
-	_paint_cache[key] = copy
-	return copy
+	return ImageTexture.create_from_image(img)
+
+
+static func _bake_task(src: Dictionary, colour: Color, cache_path: String, copy: StandardMaterial3D, task: Array) -> void:
+	var tex := _bake(src, colour, cache_path)
+	TrafficCarVisual._bake_done.call_deferred(copy, tex, task)
+
+
+static func _bake_done(copy: StandardMaterial3D, tex: ImageTexture, task: Array) -> void:
+	WorkerThreadPool.wait_for_task_completion(int(task[0]))
+	paints_pending -= 1
+	if tex != null:
+		copy.albedo_texture = tex
 
 
 func _build_placeholder() -> void:

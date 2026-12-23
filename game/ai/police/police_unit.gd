@@ -285,6 +285,18 @@ func _tick(dt: float, _world: NpcWorld) -> void:
 	if not on_duty:
 		return
 	_prev_v = v
+	if order == Order.RETURN and released_s < tuning.release_hold_s and kind != Kind.ROADBLOCK and _slow_rider_near():
+		# Just released next to a slow / stopped rider (a bust): stay put,
+		# lights on, instead of pulling away past them.
+		released_s += dt
+		lights = true
+		v = maxf(0.0, v - brake * dt)
+		pos.x += heading.x * v * dt
+		pos.z += heading.z * v * dt
+		_write()
+		return
+	if order == Order.RETURN and lights:
+		lights = false
 	match order:
 		Order.PATROL, Order.RETURN:
 			_tick_patrol(dt)
@@ -324,6 +336,52 @@ func _write() -> void:
 		f |= NetProtocol.NF_TELEPORT
 	flags = f
 	state = (order & 0x0F) | ((role & 0x0F) << 4)
+
+
+func _slow_rider_near() -> bool:
+	var rr := tuning.release_hold_range_m * tuning.release_hold_range_m
+	var ps := heat.players()
+	for i: int in ps.size():
+		var r := ps[i]
+		var dx := r.pos.x - pos.x
+		var dz := r.pos.z - pos.z
+		if dx * dx + dz * dz <= rr and r.speed < tuning.stopped_exit_speed and absf(r.pos.y - pos.y) < 4.0:
+			return true
+	return false
+
+
+## Speed envelope around riders (PoliceTuning.approach_*): the closer to a
+## rider this unit is, the nearer its speed must be to the rider's own, down
+## to a crawl inside `approach_radius_m`. A unit that already has the rider
+## behind it is free to pull away. Applies to every way of moving (route,
+## formation, free steering).
+func _rider_envelope(target: float) -> float:
+	var t := tuning
+	var pursuing := group_id != 0 or order == Order.CHASE
+	var r0 := t.bike_approach_radius_m if kind == Kind.BIKE else t.approach_radius_m
+	var past := -(length * 0.5 + 1.0)
+	var k := 2.0 * brake * 0.6
+	var hw := width * 0.5 + 2.0
+	var hx := heading.x
+	var hz := heading.z
+	var ps := heat.players()
+	for i: int in ps.size():
+		var r := ps[i]
+		var relx := r.pos.x - pos.x
+		var relz := r.pos.z - pos.z
+		var d2 := relx * relx + relz * relz
+		if d2 > 3600.0 or absf(r.pos.y - pos.y) > 4.0:
+			continue
+		if relx * hx + relz * hz < past:
+			continue
+		var creep := t.approach_creep
+		if not pursuing and absf(relz * hx - relx * hz) > hw:
+			creep = t.pass_speed       # driving by, rider clear of the swept path
+		var rs := r.speed
+		var c := rs + 2.0 * maxf(0.0, rs - t.stopped_enter_speed) + sqrt(creep * creep + k * maxf(0.0, sqrt(d2) - r0))
+		if c < target:
+			target = c
+	return target
 
 
 func _tick_patrol(dt: float) -> void:
@@ -610,7 +668,7 @@ func _drive_route(dt: float, cap: float, stop_d: float, random_turns: bool) -> v
 	var target := minf(cap, _preview_v)
 	if stop_d < 1e8:
 		target = minf(target, sqrt(2.0 * brake * 0.6 * maxf(0.0, stop_d - 0.3)))
-	target = _yield_cap(target)
+	target = _rider_envelope(_yield_cap(target))
 	if target > v:
 		v = minf(target, v + accel * dt)
 	else:
@@ -806,6 +864,8 @@ func _drive_formation(dt: float, r: HeatSystem.PlayerRec) -> void:
 	if lon > 0.0 and absf(lat) < clear_side and lon < half + 8.0:
 		v_min = 0.0
 	v_des = clampf(v_des, v_min, max_speed)
+	if v_des > 0.0:
+		v_des = _rider_envelope(v_des)
 	# In the rider's lane ahead of them: gentle braking only (no brake checks).
 	var dec := brake
 	if lon > 0.0 and absf(lat) < clear_side:

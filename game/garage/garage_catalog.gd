@@ -30,8 +30,34 @@ var load_errors: PackedStringArray = []
 
 
 static func load_default() -> GarageCatalog:
-	return GarageCatalog.new(BikeData.BIKES, PartData.PARTS, BikeData.TIER_STOCK,
+	return GarageCatalog.new(roster_rows(), PartData.PARTS, BikeData.TIER_STOCK,
 			PartData.SLOTS, PartData.SPEC_LIMITS)
+
+
+## BikeData.BIKES plus the optional BikeData.MODEL_BIKES whose user model is
+## installed (BikeVisuals.model_available), merged in by tier, then price.
+## A fresh clone has no models: the result is exactly BikeData.BIKES.
+static func roster_rows() -> Array:
+	var rows: Array = BikeData.BIKES.duplicate()
+	for extra: Dictionary in BikeData.MODEL_BIKES:
+		if not BikeVisuals.model_available(str(extra.get("model", ""))):
+			continue
+		var at := rows.size()
+		for i in rows.size():
+			var row: Dictionary = rows[i]
+			if int(row.tier) > int(extra.tier) or (int(row.tier) == int(extra.tier) and int(row.price) > int(extra.price)):
+				at = i
+				break
+		rows.insert(at, extra)
+	return rows
+
+
+## Is `id` a roster bike that is merely not installed here (optional model)?
+static func is_optional_bike(id: StringName) -> bool:
+	for extra: Dictionary in BikeData.MODEL_BIKES:
+		if extra.id == id:
+			return true
+	return false
 
 
 func _init(bike_rows: Array, part_rows: Array, tier_stock: Dictionary,

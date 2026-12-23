@@ -10,6 +10,7 @@
 // (same call sequence -> bit-identical frames). Not thread-safe: call from
 // one thread (the physics thread).
 #pragma once
+#include <algorithm>
 #include <cstdint>
 
 #include <ebike/api.hpp>
@@ -103,6 +104,19 @@ public:
     float wheelspin_level() const { return wheelspin_; }
     float front_lock_level() const { return front_lock_; }
     float landing_level() const { return landing_env_; }
+    float kerb_level() const { return kerb_env_; }
+    float event_level() const { return std::max(pulse_low_, pulse_high_); }
+
+    // --- game-side events (things the bike telemetry does not carry) --------
+    // One-shot hit on the body motors, e.g. the landing verdict of the stunt
+    // layer (stomped = short and crisp, sketchy = long and heavy) or a rail
+    // kink. Strengths 0..1, `seconds` = time to decay to ~37 %. The strongest
+    // pending pulse wins; pulses do not add up.
+    void pulse(float low, float high, double seconds);
+    // Continuous layer while a grind is held: `level` 0..1 (0 = off, scale it
+    // with speed), `roughness` 0..1 (0 = waxed steel: a smooth light hum,
+    // 1 = raw concrete: a coarse heavy grate). Call every tick or on change.
+    void set_grind(float level, float roughness);
 
 private:
     HapticsConfig    cfg_;
@@ -114,6 +128,11 @@ private:
     float wheelspin_ = 0, front_lock_ = 0, rear_lock_ = 0, scrape_ = 0;
     // one-shot envelopes
     float landing_env_ = 0, bottom_env_ = 0, crash_env_ = 0;
+    float kerb_env_ = 0, kerb_buzz_ = 0;
+    int   prev_kerb_strikes_ = -1;
+    float pulse_low_ = 0, pulse_high_ = 0;
+    double pulse_tau_ = 0.1;
+    float grind_level_ = 0, grind_rough_ = 0, grind_s_ = 0;
     // edge detectors
     double prev_landing_impact_ = 0;
     bool   prev_bottomed_[2] = {false, false};

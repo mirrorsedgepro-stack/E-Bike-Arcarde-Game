@@ -2,11 +2,9 @@ class_name GrindRail3D
 extends Path3D
 ## A grindable rail as a node: a Path3D whose curve is the top edge the pegs
 ## slide on, in group "grind_rail". The GrindController accepts ANY Path3D in
-## that group and reads these five tags as properties or as metadata, so a
-## Spot Builder rail needs nothing from this class.
-##
-## (The class is not called `GrindRail`: res://stunts/grind_rail.gd, the stunt
-## system's lock sampler, already owns that global name. See docs/GRIND_RAILS.md.)
+## that group and reads these five tags as properties or as metadata. Spot
+## Builder rails are GrindRail3D too (SpotCatalog.make_rail). See
+## docs/GRIND_RAILS.md.
 ##
 ## Convention for kind "ledge": the solid is to the LEFT of the point order;
 ## the bike grinds on the right.

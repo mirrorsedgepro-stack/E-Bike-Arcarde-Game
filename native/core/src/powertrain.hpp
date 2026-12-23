@@ -22,7 +22,13 @@ struct PowertrainOut {
     double derate = 1;
 };
 
-struct PowerMapParams { double power_frac, phase_frac, curve; };
+// lift_*: front-lift (wheelie / launch) control window in rad of pitch above
+// the ground, lo = torque starts to fade, hi = no torque; *_ask = the same
+// with the rider leaning fully back. lift = 0 disables it (Full map).
+struct PowerMapParams {
+    double power_frac, phase_frac, curve;
+    double lift = 0, lift_lo = 0, lift_hi = 0, lift_lo_ask = 0, lift_hi_ask = 0;
+};
 PowerMapParams power_map_params(PowerMap m);
 
 double pack_open_circuit_voltage(const PowertrainSpec& s, double soc);

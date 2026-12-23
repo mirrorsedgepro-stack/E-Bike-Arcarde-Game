@@ -6,6 +6,9 @@ extends RefCounted
 ##   Banked XP   = BaseXP   x units x M_landing x M_combo x M_mode(xp)   x M_bike x M_risk x M_freshness
 ##   Banked cash = BaseCash x units x M_landing x M_combo x M_mode(cash) x M_bike x M_risk x M_freshness
 ##
+## Per-second balance stunts ridden in a wheelie stance also take M_style
+## (StuntTuning.style_modifiers, 1.0 otherwise; "style" in the breakdown).
+##
 ## `units` is 1 per performance, or the qualifying seconds of a per-second
 ## stunt. M_combo is the same for the whole pot and is applied when it banks;
 ## every other multiplier is fixed when the stunt is added and kept in that
@@ -52,20 +55,21 @@ func _init(p_catalog: StuntCatalog = null) -> void:
 
 ## One stunt's full breakdown for the given multipliers. Pure: changes nothing.
 func compute(def: StuntDefinition, units: float, landing_grade: StringName, combo: float,
-		p_mode: StringName, p_tier: int, p_heat: int, p_los: bool, wet: bool, freshness: float) -> Dictionary:
+		p_mode: StringName, p_tier: int, p_heat: int, p_los: bool, wet: bool, freshness: float,
+		style: float = 1.0) -> Dictionary:
 	var landing := tuning.landing_multiplier(landing_grade)
 	var mode_xp := tuning.mode_xp_for(p_mode)
 	var mode_cash := tuning.mode_cash_for(p_mode)
 	var bike := tuning.bike_multiplier(p_tier, def.category)
 	var risk := tuning.risk_multiplier(p_heat, p_los, wet)
-	var common := units * landing * combo * bike * risk * freshness
+	var common := units * landing * combo * bike * risk * freshness * style
 	return {
 		"id": def.id, "event": def.id, "name": def.display_name, "category": def.category,
 		"units": units, "base_xp": def.base_xp, "base_cash": def.base_cash,
 		"landing": landing, "landing_grade": landing_grade, "combo": combo,
 		"mode": p_mode, "mode_xp": mode_xp, "mode_cash": mode_cash,
 		"bike": bike, "bike_tier": p_tier, "risk": risk, "heat": p_heat if p_los else 0, "wet": wet,
-		"freshness": freshness,
+		"freshness": freshness, "style": style,
 		"xp": def.base_xp * common * mode_xp,
 		"cash": def.base_cash * common * mode_cash,
 	}
@@ -76,8 +80,11 @@ static func describe(b: Dictionary) -> String:
 	var units := ""
 	if not is_equal_approx(float(b.units), 1.0):
 		units = " x %.2f" % float(b.units)
-	return "%s: %d%s x landing %.2f x combo %.2f x mode %.2f x bike %.2f x risk %.2f x fresh %.2f = %d XP / $%d" % [
-		b.name, roundi(b.base_xp), units, b.landing, b.combo, b.mode_xp, b.bike, b.risk, b.freshness,
+	var style := ""
+	if not is_equal_approx(float(b.get("style", 1.0)), 1.0):
+		style = " x style %.2f" % float(b.style)
+	return "%s: %d%s x landing %.2f x combo %.2f x mode %.2f x bike %.2f x risk %.2f x fresh %.2f%s = %d XP / $%d" % [
+		b.name, roundi(b.base_xp), units, b.landing, b.combo, b.mode_xp, b.bike, b.risk, b.freshness, style,
 		roundi(b.xp), roundi(b.cash)]
 
 
@@ -90,9 +97,11 @@ func is_empty() -> bool:
 ## Adds a finished stunt (detector event id) to the pot with the current
 ## context. `units` = 1, a count (double flip = 2) or qualifying seconds.
 ## Returns its breakdown with combo = 1.0 (the pot's multiplier is applied at
-## the bank), or {} when the event is not a scored stunt.
+## the bank), or {} when the event is not a scored stunt. `style` = M_style
+## (only applied to per-second stunts of StuntTuning.style_category, capped
+## at the table's largest value).
 func add_stunt(event_id: StringName, units: float = 1.0, landing_grade: StringName = &"clean",
-		wet: bool = false) -> Dictionary:
+		wet: bool = false, style: float = 1.0) -> Dictionary:
 	var def := catalog.def_for_event(event_id)
 	if def == null or units <= 0.0:
 		return {}
@@ -101,7 +110,11 @@ func add_stunt(event_id: StringName, units: float = 1.0, landing_grade: StringNa
 			return {}
 		if def.max_seconds > 0.0:
 			units = minf(units, def.max_seconds)
-	var b := compute(def, units, landing_grade, 1.0, mode, bike_tier, heat, police_los, wet, _use_freshness(def.id))
+	if def.per_second and def.category == tuning.style_category:
+		style = clampf(style, 1.0, tuning.style_multiplier_max())
+	else:
+		style = 1.0
+	var b := compute(def, units, landing_grade, 1.0, mode, bike_tier, heat, police_los, wet, _use_freshness(def.id), style)
 	b["event"] = event_id
 	entries.append(b)
 	if def.counts_for_combo:

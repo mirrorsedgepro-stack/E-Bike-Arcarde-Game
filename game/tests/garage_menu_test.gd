@@ -146,7 +146,8 @@ func _run() -> void:
 	await _frames(2)
 	_menu.open(GarageMenu.TAB_BIKES)
 	await _frames(2)
-	for i in 6:
+	# (by id, not by row count: optional model bikes shift the rows when installed)
+	for i in _garage.catalog.bike_order.find(&"southerly_20"):
 		await _action(&"ui_down")
 	_check(_focused_row().get("id") == &"southerly_20", "row 7 (%s)" % [_focused_row().get("id")])
 	await _action(&"ui_accept")

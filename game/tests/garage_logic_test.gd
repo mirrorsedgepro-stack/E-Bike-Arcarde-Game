@@ -97,6 +97,17 @@ func _cash() -> int:
 	return _wallet.cash
 
 
+## Stands in for the bike's GrindController (the garage's part hook).
+class PegStub:
+	extends Node
+	var friction := -1.0
+	var calls := 0
+
+	func set_part_friction_multiplier(multiplier: float) -> void:
+		friction = multiplier
+		calls += 1
+
+
 func _new_body() -> Object:
 	return ClassDB.instantiate(&"EBikeBody3D")
 
@@ -624,6 +635,35 @@ func _test_apply() -> void:
 	body.set(&"power_map", 1)
 	_garage.apply_to_bike(body, BikeData.STARTER_BIKE)
 	_check(int(body.get(&"power_map")) == 3, "power map not clamped to the controller's maps")
+	# Part flags with an effect outside the spec ops: waxed pegs reach the
+	# bike's grind controller, the scrape bar the native geo.scrape_bar.
+	var pegs := PegStub.new()
+	body.add_child(pegs)
+	_garage.apply_to_bike(body, &"quokka_lx6")
+	_check(_near(pegs.friction, 1.0) and pegs.calls == 1, "stock pegs: grind friction multiplier %.2f (%d calls)" % [pegs.friction, pegs.calls])
+	var has_bar_key: bool = ((body.call(&"get_spec") as Dictionary).geo as Dictionary).has("scrape_bar")
+	if has_bar_key:
+		_check(_near(float((body.call(&"get_spec") as Dictionary).geo.scrape_bar), 0.0), "stock tail: geo.scrape_bar should be 0")
+	var loadout: Dictionary = _garage._bikes[&"quokka_lx6"].loadout
+	var kept := loadout.duplicate()
+	loadout[&"pegs"] = &"pegs_waxed"
+	loadout[&"scrape_bar"] = &"scrape_bar_ti"
+	_check(_garage.has_flag(&"waxed_pegs", &"quokka_lx6") and _garage.has_flag(&"scrape_bar", &"quokka_lx6"), "flags of the fitted parts")
+	_garage.apply_to_bike(body, &"quokka_lx6")
+	_check(_near(pegs.friction, PartData.WAXED_PEG_GRIND_FRICTION) and PartData.WAXED_PEG_GRIND_FRICTION < 1.0,
+			"waxed pegs: grind friction multiplier %.2f" % pegs.friction)
+	_check((body.get_meta(&"garage_flags") as Dictionary).get(&"waxed_pegs", false), "meta garage_flags has no waxed_pegs")
+	if has_bar_key:
+		_check(_near(float((body.call(&"get_spec") as Dictionary).geo.scrape_bar), 1.0), "scrape bar: geo.scrape_bar is %s" % [(body.call(&"get_spec") as Dictionary).geo.scrape_bar])
+	else:
+		print("    note: this native build has no geo.scrape_bar; the garage left the spec alone")
+	loadout.clear()
+	loadout.merge(kept)
+	_garage.apply_to_bike(body, &"quokka_lx6")
+	_check(_near(pegs.friction, 1.0), "parts removed: grind friction multiplier %.2f" % pegs.friction)
+	if has_bar_key:
+		_check(_near(float((body.call(&"get_spec") as Dictionary).geo.scrape_bar), 0.0), "scrape bar removed: geo.scrape_bar not back to 0")
+	_check(_near(PartData.grind_friction_multiplier({}), 1.0) and _near(PartData.scrape_bar_value({}), 0.0), "PartData helpers on empty flags")
 	body.queue_free()
 	_garage.set_active_bike(BikeData.STARTER_BIKE)
 

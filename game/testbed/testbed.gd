@@ -12,6 +12,15 @@ extends Node3D
 ##   x = -100   WHOOPS         ten 0.35 m rollers, 4 m pitch (hardpack)
 ##   x = -130   WOOD RAMP      wooden up-ramp, deck and down-ramp
 ##   x = -160   WET PATCH      wet asphalt with painted zebra stripes
+##   x = -190.. JUMP LINE      five lanes, all heading -Z, take-off foot at z = -20,
+##                             70 m of flat run-up from z = +50 (see JUMP_DESIGNS / JUMPS):
+##     x = -190  SMALL   tabletop, 2.0 m lip @ 25 deg,  9 m/s at the lip, ~0.9 s of air
+##     x = -204  MEDIUM  tabletop, 3.5 m lip @ 29 deg, 12 m/s, ~1.3 s
+##     x = -220  LARGE   tabletop, 6.0 m lip @ 35 deg, 15 m/s, ~1.9 s
+##     x = -240  FLIP RAMP  freestyle ramp (2.6 m @ 58 deg, R 5.5) + 4 m landing hill, 11 m/s
+##     x = -258  FOAM PIT   the same ramp into a foam pit (soft catch + respawn)
+##   Speeds are lip speeds; the signs show the flat approach speed that coasts
+##   up the face to them (sqrt(v^2 + 2 g h)).
 ##
 ## Surface tagging: every StaticBody3D carries meta `surface` (int,
 ## EBikeBody3D.SURFACE_*), which is what the bike's ground rays read.
@@ -22,6 +31,21 @@ const PAD_LIP := 0.02            # pads sit 2 cm proud of the base so rays hit t
 const SURFACE_LANE_START_Z := -20.0
 const SURFACE_LANE_PAD_LENGTH := 14.0
 const SURFACE_LANE_WIDTH := 8.0
+
+## ---- jump line -------------------------------------------------------------
+## Designs, positions and the table live in JumpLine (testbed/jump_line.gd, no
+## scene dependencies); these are aliases for tests that hold a Testbed.
+const JUMP_FOOT_Z := JumpLine.FOOT_Z
+const JUMP_RUNUP := JumpLine.RUNUP
+const JUMP_ORDER := JumpLine.ORDER
+const FOAM_PIT_HEIGHT := JumpLine.FOAM_PIT_HEIGHT
+const FOAM_ARREST_TAU := 0.22    # s, velocity decay of a bike at the top of the foam (it gets firmer with depth)
+const FOAM_RESPAWN_DELAY := 1.0  # s in the foam before the bike is put back on the run-up
+
+## Jump table for tests and signs, by name ("small", "medium", "large", "flip",
+## "foam"): see JumpLine.table() for the fields (run_start, lip, heading,
+## design_speed, approach_speed, air_time, spec, ...).
+static var JUMPS: Dictionary = JumpLine.table()
 
 const SURFACE_LABELS: PackedStringArray = [
 	"DRY ASPHALT", "WET ASPHALT", "PAINT / METAL", "PUMP TARMAC", "HARDPACK",
@@ -58,6 +82,10 @@ var rider: RiderRig
 var handling: HandlingControl
 
 var _garage_dirty := false
+var _foam_area: Area3D
+var _foam_box := AABB()
+var _foam_time := -1.0           # >= 0: seconds the bike has been in the foam
+var _foam_crash_detection := true
 
 var _grid_texture: ImageTexture
 var _materials: Array[StandardMaterial3D] = []
@@ -84,6 +112,7 @@ func _ready() -> void:
 	_build_whoops()
 	_build_wood_ramp()
 	_build_wet_patch()
+	_build_jump_line()
 
 	# Garage: owned bikes + fitted parts decide what the player rides.
 	garage = Garage.new()
@@ -140,6 +169,10 @@ func _ready() -> void:
 		var feedback: Node = ClassDB.instantiate(&"EBikeFeedback")
 		feedback.name = "Feedback"
 		add_child(feedback)
+		# Landing verdict, grind and rail-kink haptics (res://feedback/feel_events.gd).
+		var feel := FeelEvents.new()
+		feel.name = "FeelEvents"
+		add_child(feel)
 	hud.vfx = vfx
 	_apply_dirt_materials()
 	_top_up_charge()
@@ -444,6 +477,152 @@ func _build_wet_patch() -> void:
 	# Zebra crossing: painted stripes are their own (slippery) surface.
 	for i in 8:
 		_add_pad("ZebraStripe%d" % i, Vector3(X, 0.005, -40.0 - 1.2 * i), Vector2(12.0, 0.6), EBikeBody3D.SURFACE_PAINT_METAL)
+
+
+# -------------------------------------------------------------- jump line ---
+
+func _build_jump_line() -> void:
+	var paint := _make_material(Color(0.78, 0.78, 0.74), 0.5)
+	var mat := _materials[EBikeBody3D.SURFACE_HARDPACK]
+	_add_label("JUMP LINE", Vector3(-222.0, 6.0, JUMP_FOOT_Z + JUMP_RUNUP + 6.0), 220)
+	for key: String in JUMP_ORDER:
+		var j: Dictionary = JUMPS[key]
+		var sp: Dictionary = j.spec
+		JumpKit.build(_world, "Jump_%s" % key, j.transform, sp, mat)
+		var x: float = (j.foot as Vector3).x
+		var half: float = float(sp.width) * 0.5
+		# start line, lane edges along the run-up, sign by the take-off and at the start
+		_add_visual_box(Vector3(x, 0.006, JUMP_FOOT_Z + JUMP_RUNUP), Vector3(2.0 * half, 0.012, 0.3), paint)
+		for side: float in [-half, half]:
+			_add_visual_box(Vector3(x + side, 0.006, JUMP_FOOT_Z + JUMP_RUNUP * 0.5), Vector3(0.12, 0.012, JUMP_RUNUP), paint)
+		var sign_text := "%s\n%d km/h" % [j.title, roundi(float(j.approach_speed) * 3.6)]
+		if key != "foam":
+			sign_text += "  -  %.1f s air" % float(j.air_time)
+		_add_label(sign_text, Vector3(x - half - 1.6, 3.2, JUMP_FOOT_Z + 1.0), 110)
+		_add_label(sign_text, Vector3(x, 3.4, JUMP_FOOT_Z + JUMP_RUNUP + 3.0), 90)
+	_build_foam_pit(JUMPS["foam"])
+
+
+## Foam pit behind the foam ramp: an Area3D (group `foam_pit`, no collider the
+## bike can hit) with a bed of foam blocks drawn in it. _physics_process()
+## arrests the player's bike inside it and puts it back on the run-up.
+func _build_foam_pit(j: Dictionary) -> void:
+	_foam_box = j.pit
+	var centre := _foam_box.get_center()
+	_foam_area = Area3D.new()
+	_foam_area.name = "FoamPit"
+	_foam_area.add_to_group(&"foam_pit")
+	_foam_area.position = centre
+	_foam_area.collision_layer = 0
+	_foam_area.collision_mask = 0xFFFFFFFF
+	_foam_area.monitorable = false
+	_foam_area.set_meta(&"respawn", j.run_start)
+	var shape := BoxShape3D.new()
+	shape.size = _foam_box.size
+	var col := CollisionShape3D.new()
+	col.shape = shape
+	_foam_area.add_child(col)
+	_world.add_child(_foam_area)
+	# the bed: one dark slab (so nothing shows between the blocks) + two layers of blocks
+	var slab_mat := StandardMaterial3D.new()
+	slab_mat.albedo_color = Color(0.10, 0.16, 0.30)
+	slab_mat.roughness = 1.0
+	_add_visual_box(Vector3(centre.x, (FOAM_PIT_HEIGHT - 0.5) * 0.5, centre.z), Vector3(_foam_box.size.x - 0.1, FOAM_PIT_HEIGHT - 0.5, _foam_box.size.z - 0.1), slab_mat)
+	const BLOCK := 0.62
+	var nx := int(floor(_foam_box.size.x / BLOCK))
+	var nz := int(floor(_foam_box.size.z / BLOCK))
+	var block := BoxMesh.new()
+	block.size = Vector3(BLOCK, BLOCK, BLOCK) * 0.93
+	var mm := MultiMesh.new()
+	mm.transform_format = MultiMesh.TRANSFORM_3D
+	mm.use_colors = true
+	mm.mesh = block
+	mm.instance_count = nx * nz
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 77
+	var shades: Array[Color] = [Color(0.20, 0.42, 0.85), Color(0.26, 0.52, 0.92), Color(0.14, 0.32, 0.72), Color(0.95, 0.78, 0.20)]
+	for iz in nz:
+		for ix in nx:
+			var p := Vector3(_foam_box.position.x + (ix + 0.5) * _foam_box.size.x / nx, FOAM_PIT_HEIGHT - BLOCK * 0.5 - rng.randf() * 0.18,
+					_foam_box.position.z + (iz + 0.5) * _foam_box.size.z / nz)
+			var basis := Basis.from_euler(Vector3(rng.randf_range(-0.25, 0.25), rng.randf_range(-PI, PI), rng.randf_range(-0.25, 0.25)))
+			mm.set_instance_transform(iz * nx + ix, Transform3D(basis, p))
+			mm.set_instance_color(iz * nx + ix, shades[3] if rng.randf() < 0.08 else shades[rng.randi() % 3])
+	var foam_mat := StandardMaterial3D.new()
+	foam_mat.vertex_color_use_as_albedo = true
+	foam_mat.roughness = 1.0
+	var blocks := MultiMeshInstance3D.new()
+	blocks.name = "FoamBlocks"
+	blocks.multimesh = mm
+	blocks.material_override = foam_mat
+	_world.add_child(blocks)
+	# padded walls on the three open sides (visual only: riding into the pit from the side is caught too)
+	var wall_mat := StandardMaterial3D.new()
+	wall_mat.albedo_color = Color(0.85, 0.30, 0.12)
+	wall_mat.roughness = 0.8
+	var wall_h := FOAM_PIT_HEIGHT - 0.25
+	for side: float in [-1.0, 1.0]:
+		_add_visual_box(Vector3(centre.x + side * (_foam_box.size.x * 0.5 + 0.12), wall_h * 0.5, centre.z), Vector3(0.24, wall_h, _foam_box.size.z + 0.48), wall_mat)
+	_add_visual_box(Vector3(centre.x, wall_h * 0.5, _foam_box.position.z - 0.12), Vector3(_foam_box.size.x, wall_h, 0.24), wall_mat)
+
+
+## Foam pit catch. While the player's bike is inside the pit volume its
+## velocity and spin decay (time constant FOAM_ARREST_TAU at the top, shorter
+## with depth) and gravity is carried by the foam, so it sinks about a metre
+## and stops above the floor; crash
+## detection is off for that time; whatever flight / trick the stunt detector
+## was tracking is dropped without a verdict (no crash, no pay, an unbanked
+## combo pot from before the jump is kept). After FOAM_RESPAWN_DELAY the bike
+## is put back at the foam ramp's run-up start.
+func _physics_process(delta: float) -> void:
+	if _foam_area == null or get_tree().paused:
+		return
+	var inside := _foam_box.has_point(bike.global_position)
+	if _foam_time < 0.0:
+		if not inside:
+			return
+		_foam_time = 0.0
+		_foam_crash_detection = bike.crash_detection
+		bike.crash_detection = false
+		_foam_drop_flight()
+		hud.message = "FOAM PIT"
+	_foam_time += delta
+	if inside:
+		# soft on top, firm further down: the bike never reaches the floor
+		var depth := clampf((FOAM_PIT_HEIGHT - bike.global_position.y) / (FOAM_PIT_HEIGHT - 0.9), 0.0, 1.0)
+		var k := exp(-delta * (1.0 + 7.0 * depth * depth) / FOAM_ARREST_TAU)
+		bike.linear_velocity = bike.linear_velocity * k + Vector3.UP * 9.81 * delta
+		bike.angular_velocity = bike.angular_velocity * k
+		_foam_drop_flight()
+	if _foam_time >= FOAM_RESPAWN_DELAY or (not inside and _foam_time > 0.1):
+		var respawn := inside
+		_foam_time = -1.0
+		bike.crash_detection = _foam_crash_detection
+		if respawn:
+			foam_pit_respawn()
+
+
+## Puts the bike on the foam ramp's run-up start (also clears a crash).
+func foam_pit_respawn() -> void:
+	var start: Vector3 = JUMPS["foam"].run_start
+	bike.clear_crash()
+	_foam_drop_flight()
+	reset_bike(Transform3D(Basis.IDENTITY, start + Vector3.UP * (float(bike.get_spec().geo.com_height) + 0.03)))
+
+
+func is_in_foam_pit() -> bool:
+	return _foam_time >= 0.0
+
+
+## The scorer holds air stunts until the landing verdict; a catch in the foam
+## is no landing, so drop them (and the detector's flight) without any event.
+func _foam_drop_flight() -> void:
+	if scorer == null:
+		return
+	scorer.detector.reset()
+	var held: Variant = scorer.get(&"_flight")
+	if held is Array:
+		(held as Array).clear()
 
 
 # --------------------------------------------------------------- builders ---

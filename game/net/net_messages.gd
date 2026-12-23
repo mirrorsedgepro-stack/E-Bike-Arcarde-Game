@@ -59,12 +59,15 @@ static func _done(r: NetReader, d: Dictionary) -> Dictionary:
 
 # ---------------------------------------------------------------- HELLO -----
 # magic u32 | proto u8 | role u8 | game_version str8 | name str8 | bike_id str8
-# | spec_hash u32 | spec_json str16 | mode u8 (P.MODE_*)
+# | spec_hash u32 | spec_json str16 | mode u8 (P.MODE_*) | tier u8 (0 unknown,
+# 1..4) | level u8 (0 unknown, 1..50) | title u8 (P.TITLE_IDS index, 0 none) |
+# uid 16 bytes (the client's random player id; all zero = anonymous)
+# `extra` keys (all optional): tier, level, title (index), uid (PackedByteArray, 16).
 # (proto is repeated in the body so a version-mismatched peer can still be
 # told why it is rejected: byte 0 of *this* message is not checked first.)
 
 static func encode_hello(proto: int, game_version: String, role: int, name: String,
-		bike_id: String, spec_json: String, mode: int = 0) -> PackedByteArray:
+		bike_id: String, spec_json: String, mode: int = 0, extra: Dictionary = {}) -> PackedByteArray:
 	var w := _begin(P.MSG_HELLO)
 	w.put_u32(P.HELLO_MAGIC)
 	w.put_u8(proto)
@@ -75,7 +78,29 @@ static func encode_hello(proto: int, game_version: String, role: int, name: Stri
 	w.put_u32(spec_hash(spec_json))
 	_put_str16(w, spec_json, P.MAX_SPEC_BYTES)
 	w.put_u8(mode)
+	w.put_u8(clampi(int(extra.get("tier", 0)), 0, P.MAX_BIKE_TIER))
+	w.put_u8(clampi(int(extra.get("level", 0)), 0, P.MAX_LEVEL))
+	w.put_u8(clampi(int(extra.get("title", 0)), 0, P.TITLE_IDS.size() - 1))
+	w.put_data(uid_bytes(extra.get("uid")))
 	return w.data_array
+
+
+## Exactly PLAYER_UID_BYTES bytes: `uid` when it is a PackedByteArray of that
+## size, else all zero (anonymous).
+static func uid_bytes(uid: Variant) -> PackedByteArray:
+	if typeof(uid) == TYPE_PACKED_BYTE_ARRAY and (uid as PackedByteArray).size() == P.PLAYER_UID_BYTES:
+		return uid
+	var z := PackedByteArray()
+	z.resize(P.PLAYER_UID_BYTES)
+	return z
+
+
+## True when the id is all zero: the player asked for no persistence.
+static func uid_is_anonymous(uid: PackedByteArray) -> bool:
+	for b: int in uid:
+		if b != 0:
+			return false
+	return true
 
 
 static func decode_hello(buf: PackedByteArray) -> Dictionary:
@@ -88,8 +113,10 @@ static func decode_hello(buf: PackedByteArray) -> Dictionary:
 		"name": NetReader.sanitize(r.str8(P.MAX_NAME_BYTES), P.MAX_NAME_BYTES),
 		"bike_id": NetReader.sanitize(r.str8(P.MAX_BIKE_ID_BYTES), P.MAX_BIKE_ID_BYTES),
 		"spec_hash": r.u32(), "spec_json": r.str16(P.MAX_SPEC_BYTES), "mode": r.u8(),
+		"tier": r.u8(), "level": r.u8(), "title": r.u8(), "uid": r.bytes(P.PLAYER_UID_BYTES),
 	}
-	if int(d.mode) >= P.MODE_COUNT:
+	if int(d.mode) >= P.MODE_COUNT or int(d.tier) > P.MAX_BIKE_TIER or int(d.level) > P.MAX_LEVEL \
+			or int(d.title) >= P.TITLE_IDS.size():
 		return {}
 	return _done(r, d)
 
@@ -203,6 +230,7 @@ static func decode_welcome(buf: PackedByteArray) -> Dictionary:
 
 
 # roster entry: id u16 | role u8 | heat u8 | spec_hash u32 | name str8 | bike_id str8 | mode u8
+# | level u8 (0 unknown) | title u8 (P.TITLE_IDS index)
 static func _put_roster_entry(w: StreamPeerBuffer, e: Dictionary) -> void:
 	w.put_u16(e.get("id", 0))
 	w.put_u8(e.get("role", 0))
@@ -211,6 +239,8 @@ static func _put_roster_entry(w: StreamPeerBuffer, e: Dictionary) -> void:
 	_put_str8(w, e.get("name", ""), P.MAX_NAME_BYTES)
 	_put_str8(w, e.get("bike_id", ""), P.MAX_BIKE_ID_BYTES)
 	w.put_u8(clampi(int(e.get("mode", 0)), 0, P.MODE_COUNT - 1))
+	w.put_u8(clampi(int(e.get("level", 0)), 0, P.MAX_LEVEL))
+	w.put_u8(clampi(int(e.get("title", 0)), 0, P.TITLE_IDS.size() - 1))
 
 
 static func _get_roster_entry(r: NetReader) -> Dictionary:
@@ -218,10 +248,10 @@ static func _get_roster_entry(r: NetReader) -> Dictionary:
 		"id": r.u16(), "role": r.u8(), "heat": r.u8(), "spec_hash": r.u32(),
 		"name": NetReader.sanitize(r.str8(P.MAX_NAME_BYTES), P.MAX_NAME_BYTES),
 		"bike_id": NetReader.sanitize(r.str8(P.MAX_BIKE_ID_BYTES), P.MAX_BIKE_ID_BYTES),
-		"mode": r.u8(),
+		"mode": r.u8(), "level": r.u8(), "title": r.u8(),
 	}
-	if int(e.mode) >= P.MODE_COUNT:
-		r.ok = false               # unknown handling mode: the whole message is malformed
+	if int(e.mode) >= P.MODE_COUNT or int(e.level) > P.MAX_LEVEL or int(e.title) >= P.TITLE_IDS.size():
+		r.ok = false               # unknown handling mode / level / title: the whole message is malformed
 	return e
 
 
@@ -311,21 +341,24 @@ static func decode_player_leave(buf: PackedByteArray) -> Dictionary:
 
 
 # -------------------------------------------------------------- LOADOUT -----
-# C>S: bike_id str8 | spec_hash u32 | spec_json str16
-# S>C: player_id u16 | same
+# C>S: bike_id str8 | spec_hash u32 | spec_json str16 | tier u8 (0 unknown, 1..4)
+# S>C: player_id u16 | bike_id str8 | spec_hash u32 | spec_json str16
 
-static func encode_loadout(bike_id: String, spec_json: String) -> PackedByteArray:
+static func encode_loadout(bike_id: String, spec_json: String, tier: int = 0) -> PackedByteArray:
 	var w := _begin(P.MSG_LOADOUT)
 	_put_str8(w, bike_id, P.MAX_BIKE_ID_BYTES)
 	w.put_u32(spec_hash(spec_json))
 	_put_str16(w, spec_json, P.MAX_SPEC_BYTES)
+	w.put_u8(clampi(tier, 0, P.MAX_BIKE_TIER))
 	return w.data_array
 
 
 static func decode_loadout(buf: PackedByteArray) -> Dictionary:
 	var r := _reader(buf)
 	var d := {"bike_id": NetReader.sanitize(r.str8(P.MAX_BIKE_ID_BYTES), P.MAX_BIKE_ID_BYTES),
-		"spec_hash": r.u32(), "spec_json": r.str16(P.MAX_SPEC_BYTES)}
+		"spec_hash": r.u32(), "spec_json": r.str16(P.MAX_SPEC_BYTES), "tier": r.u8()}
+	if int(d.tier) > P.MAX_BIKE_TIER:
+		return {}
 	return _done(r, d)
 
 
@@ -347,26 +380,118 @@ static func decode_player_loadout(buf: PackedByteArray) -> Dictionary:
 
 
 # ------------------------------------------------- COMBO / LEADERBOARD ------
-# COMBO_BANKED C>S: score u32 | cash u32 | multiplier u16 (x100) | stunts u8 |
-# duration u16 (0.1 s, first stunt to banking) | mode u8 (P.MODE_*)
+# COMBO_BANKED C>S (protocol 4: the banked combo SUMMARY the server validates):
+# xp u32 | cash u32 | duration u16 (0.1 s, first stunt to banking, saturating) |
+# mode u8 (P.MODE_*) | n u8 (1..MAX_COMBO_STUNTS) | n x stunt u8 (P.STUNT_IDS index)
+# Exact length 14 + n. The fields are StuntScorer.combo_summary's xp, cash,
+# duration, mode_tag and stunt_ids (catalog ids in the order performed,
+# bonuses last). An id that is not in P.STUNT_IDS cannot be encoded: it is
+# written as STUNT_UNKNOWN and the server refuses the packet as malformed.
 
-static func encode_combo_banked(score: int, cash: int, multiplier: float, stunts: int,
-		duration_s: float = 0.0, mode: int = 0) -> PackedByteArray:
+static func encode_combo_banked(xp: int, cash: int, duration_s: float, mode: int, stunt_ids: Array) -> PackedByteArray:
 	var w := _begin(P.MSG_COMBO_BANKED)
-	w.put_u32(clampi(score, 0, 0xFFFFFFFF))
+	w.put_u32(clampi(xp, 0, 0xFFFFFFFF))
 	w.put_u32(clampi(cash, 0, 0xFFFFFFFF))
-	w.put_u16(clampi(roundi(multiplier * 100.0), 0, 65535))
-	w.put_u8(clampi(stunts, 0, 255))
 	w.put_u16(clampi(roundi(duration_s * 10.0), 0, 65535))
 	w.put_u8(clampi(mode, 0, P.MODE_COUNT - 1))
+	var n := mini(stunt_ids.size(), P.MAX_COMBO_STUNTS)
+	w.put_u8(n)
+	for i: int in n:
+		w.put_u8(P.stunt_to_id(StringName(str(stunt_ids[i]))))
 	return w.data_array
 
 
+## { xp, cash, duration_s, mode, stunt_ids: Array[StringName] }, {} when malformed
+## (wrong length, no stunt, too many, an id outside P.STUNT_IDS, bad mode).
 static func decode_combo_banked(buf: PackedByteArray) -> Dictionary:
 	var r := _reader(buf)
-	var d := {"score": r.u32(), "cash": r.u32(), "multiplier": r.u16() / 100.0, "stunts": r.u8(),
-		"duration_s": r.u16() * 0.1, "mode": r.u8()}
-	if int(d.mode) >= P.MODE_COUNT:
+	var d := {"xp": r.u32(), "cash": r.u32(), "duration_s": r.u16() * 0.1, "mode": r.u8()}
+	var n := r.u8()
+	if not r.ok or int(d.mode) >= P.MODE_COUNT or n < 1 or n > P.MAX_COMBO_STUNTS or r.remaining() != n:
+		return {}
+	var ids: Array[StringName] = []
+	for i: int in n:
+		var id := r.u8()
+		if id >= P.STUNT_IDS.size():
+			return {}
+		ids.append(P.STUNT_IDS[id])
+	d["stunt_ids"] = ids
+	return _done(r, d)
+
+
+# PLAYER_INFO (name-tag data)  C>S: level u8 (0 unknown, 1..MAX_LEVEL) | title u8 (P.TITLE_IDS index)
+#                              S>C: player_id u16 | level u8 | title u8
+static func encode_player_info(level: int, title: int) -> PackedByteArray:
+	var w := _begin(P.MSG_PLAYER_INFO)
+	w.put_u8(clampi(level, 0, P.MAX_LEVEL))
+	w.put_u8(clampi(title, 0, P.TITLE_IDS.size() - 1))
+	return w.data_array
+
+
+static func decode_player_info_c2s(buf: PackedByteArray) -> Dictionary:
+	var r := _reader(buf)
+	var d := {"level": r.u8(), "title": r.u8()}
+	if int(d.level) > P.MAX_LEVEL or int(d.title) >= P.TITLE_IDS.size():
+		return {}
+	return _done(r, d)
+
+
+static func encode_player_info_relay(player_id: int, level: int, title: int) -> PackedByteArray:
+	var w := _begin(P.MSG_PLAYER_INFO)
+	w.put_u16(player_id)
+	w.put_u8(clampi(level, 0, P.MAX_LEVEL))
+	w.put_u8(clampi(title, 0, P.TITLE_IDS.size() - 1))
+	return w.data_array
+
+
+static func decode_player_info_s2c(buf: PackedByteArray) -> Dictionary:
+	var r := _reader(buf)
+	var d := {"id": r.u16(), "level": r.u8(), "title": r.u8()}
+	if int(d.level) > P.MAX_LEVEL or int(d.title) >= P.TITLE_IDS.size():
+		return {}
+	return _done(r, d)
+
+
+# PROGRESSION S>C (41 bytes): the server's ledger of the receiving player id.
+# flags u8 (bit 0 persisted: the id is not anonymous; bit 1 first visit) |
+# xp u32 | level u8 | cash u32 (cash earned in validated combos) | combos u32 |
+# best_combo u32 (XP) | mastery_xp 4 x u32 (street_balance, mx_air,
+# freestyle_leg, rail_spot) | flagship_xp u32 | titles u8 (bit i = P.TITLE_IDS[i] unlocked)
+# `p` keys: persisted, first_visit, xp, level, cash, combos, best_combo,
+# mastery (Array of 4 ints), flagship_xp, titles (bit mask).
+const PROGRESSION_SIZE := 41
+
+static func encode_progression(p: Dictionary) -> PackedByteArray:
+	var w := _begin(P.MSG_PROGRESSION)
+	w.put_u8((1 if bool(p.get("persisted", false)) else 0) | (2 if bool(p.get("first_visit", false)) else 0))
+	w.put_u32(clampi(int(p.get("xp", 0)), 0, 0xFFFFFFFF))
+	w.put_u8(clampi(int(p.get("level", 1)), 1, P.MAX_LEVEL))
+	w.put_u32(clampi(int(p.get("cash", 0)), 0, 0xFFFFFFFF))
+	w.put_u32(clampi(int(p.get("combos", 0)), 0, 0xFFFFFFFF))
+	w.put_u32(clampi(int(p.get("best_combo", 0)), 0, 0xFFFFFFFF))
+	var m: Array = p.get("mastery", [])
+	for i: int in P.MASTERY_TRACKS:
+		w.put_u32(clampi(int(m[i]) if i < m.size() else 0, 0, 0xFFFFFFFF))
+	w.put_u32(clampi(int(p.get("flagship_xp", 0)), 0, 0xFFFFFFFF))
+	w.put_u8(int(p.get("titles", 0)) & ((1 << P.TITLE_IDS.size()) - 2))
+	return w.data_array
+
+
+static func decode_progression(buf: PackedByteArray) -> Dictionary:
+	if buf.size() != PROGRESSION_SIZE:
+		return {}
+	var r := _reader(buf)
+	var flags := r.u8()
+	var d := {"persisted": (flags & 1) != 0, "first_visit": (flags & 2) != 0, "xp": r.u32(), "level": r.u8(),
+		"cash": r.u32(), "combos": r.u32(), "best_combo": r.u32()}
+	var m: Array[int] = []
+	for i: int in P.MASTERY_TRACKS:
+		m.append(r.u32())
+	d["mastery"] = m
+	d["flagship_xp"] = r.u32()
+	d["titles"] = r.u8()
+	if (flags & ~3) != 0 or int(d.level) < 1 or int(d.level) > P.MAX_LEVEL \
+			or (int(d.titles) & ~((1 << P.TITLE_IDS.size()) - 2)) != 0:
 		return {}
 	return _done(r, d)
 

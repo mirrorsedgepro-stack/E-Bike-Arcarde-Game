@@ -176,8 +176,17 @@ build_pack() {
     fi
     command -v "${GODOT_LOCAL}" >/dev/null 2>&1 || fail "local '${GODOT_LOCAL}' not found: needed to build the pack (or use --project-dir)"
     mkdir -p "${src}"
-    rsync -a --delete --exclude '.godot/' "${ROOT}/game/" "${src}/"
+    # Streamed map data never goes into the pack (1.5 GB behind symlinks; the
+    # server-side subset travels separately: scripts/server-sync.sh). Leaving
+    # it out of the scratch copy also keeps the import below short.
+    rm -rf "${src}/assets/map_data"
+    rsync -a --delete --exclude '.godot/' --exclude '/assets/map_data/' "${ROOT}/game/" "${src}/"
     cp "${HERE}/export_presets.server.cfg" "${src}/export_presets.cfg"
+    # Client-only autoload: GameSettings (graphics / audio / HUD toggles) pulls
+    # in RideControls and, through it, res://ui, which the server preset
+    # removes - in the pack it could only fail to parse at every start. The
+    # server never reads it (NetWorldView looks it up by node path, clients only).
+    sed -i '/^GameSettings="\*res:\/\/settings\/game_settings.gd"$/d' "${src}/project.godot"
     "${GODOT_LOCAL}" --headless --path "${src}" --import > "${ROOT}/build/server/pack-import.log" 2>&1 || true
     rm -f "${PCK}"
     "${GODOT_LOCAL}" --headless --path "${src}" --export-pack "Linux Server ${ARCH}" "${PCK}" > "${ROOT}/build/server/pack-export.log" 2>&1 \

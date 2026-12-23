@@ -1,7 +1,6 @@
 extends SceneTree
 ## Headless test: stunt catalog (exact table values, .tres vs. source table),
-## StuntScoringEngine (every multiplier of the formula), ComboBankValidator
-## and GrindRail sampling.
+## StuntScoringEngine (every multiplier of the formula) and ComboBankValidator.
 ##
 ##   godot --headless --path game -s res://tests/stunt_scoring_test.gd
 ##
@@ -44,7 +43,7 @@ func _run() -> void:
 	_cat = StuntCatalog.load_from_disk()
 	_tune = _cat.tuning
 	for c: String in ["catalog", "formula", "landing", "combo", "freshness", "mode", "bike", "risk",
-			"bonus_and_bail", "finisher", "validator", "grind_rail"]:
+			"bonus_and_bail", "finisher", "validator"]:
 		var before := _failures
 		call("_case_" + c)
 		print("%s  %s" % ["PASS" if _failures == before else "FAIL", c])
@@ -139,6 +138,23 @@ func _case_formula() -> void:
 	b = e.compute(_cat.get_def(&"wheelie"), 3.2, &"clean", 1.0, &"arcade", 2, 0, false, false, 1.0)
 	_near(b.xp, 80.0, 0.001, "3.2 s arcade wheelie XP")
 	_near(b.cash, 80.0, 0.001, "3.2 s arcade wheelie cash (x2.5)")
+	# M_style: low pay, balance seconds only, capped at the table's best.
+	_check(_tune.style_modifiers.size() == 5, "style_modifiers: %s" % [_tune.style_modifiers])
+	for id: StringName in [&"foot_drag", &"knee_knock", &"knee_to_knee_hop", &"side_saddle", &"seat_stander"]:
+		var m := _tune.style_multiplier(id)
+		_check(m > 1.0 and m <= 1.25, "style multiplier of %s is %.2f (low pay: 1.0 < m <= 1.25)" % [id, m])
+	_near(_tune.style_multiplier(&"no_such_stance"), 1.0, 0.0, "unknown stance style")
+	_near(_tune.style_multiplier_max(), 1.25, 0.0001, "largest style multiplier")
+	var es := _engine()
+	es.mode = &"arcade"
+	var styled_b := es.add_stunt(&"wheelie", 4.0, &"clean", false, 1.2)
+	_near(styled_b.xp, 25.0 * 4.0 * 1.2, 0.001, "4 s wheelie in a side saddle")
+	_near(styled_b.style, 1.2, 0.0001, "breakdown style")
+	_check(StuntScoringEngine.describe(styled_b).contains("x style 1.20"), "describe() with style: %s" % StuntScoringEngine.describe(styled_b))
+	_near(es.add_stunt(&"manual", 2.0, &"clean", false, 9.0).style, _tune.style_multiplier_max(), 0.0001, "style above the table is capped")
+	_near(es.add_stunt(&"grind_5050", 2.0, &"clean", false, 1.25).style, 1.0, 0.0001, "style on a grind")
+	_near(es.add_stunt(&"one_footer", 1.0, &"clean", false, 1.25).style, 1.0, 0.0001, "style on a one-shot stunt")
+	_check(not StuntScoringEngine.describe(b).contains("style"), "describe() mentions style without one")
 	# Under the minimum paid time nothing is added.
 	_check(e.add_stunt(&"wheelie", 0.2).is_empty() and e.is_empty(), "0.2 s wheelie entered the pot")
 	_check(e.add_stunt(&"not_a_stunt").is_empty(), "unknown event entered the pot")
@@ -417,42 +433,11 @@ func _case_validator() -> void:
 	_check(v.validate([&"wheelie", &"pursuit_escape"], 4.0, "[SIM]", 10, 900, {"bike_tier": 2, "bonus_cash": 800, "cash_payout_multiplier": 2.0}).ok, "server-granted purse refused")
 	_check(v.parse_mode(0) == &"realistic" and v.parse_mode(1) == &"arcade" and v.parse_mode("arcade") == &"arcade" and v.parse_mode(7) == &"", "parse_mode")
 	_check(v.max_xp_per_second(&"realistic", 5, 4) > v.max_xp_per_second(&"arcade", 0, 2), "max_xp_per_second ordering")
-	_near(v.max_xp_per_second(&"arcade", 0, 2), 120.0 * _tune.combo_multiplier_max() * 1.25, 0.01, "max XP/s, arcade tier 2 heat 0")
-
-
-# ------------------------------------------------------------- grind rail ---
-
-func _case_grind_rail() -> void:
-	# Flat 10 m heading -Z at 1 m height, then 10 m dropping 15 deg.
-	var drop := 10.0 * tan(deg_to_rad(15.0))
-	var rail := GrindRail.from_points(PackedVector3Array([Vector3(0, 1, 0), Vector3(0, 1, -10), Vector3(0, 1.0 - drop, -20)]))
-	rail.build_visual = false
-	root.add_child(rail)
-	_check(GrindRail.rail_count() == 1, "rail not registered")
-	var out := {}
-	var guard := Vector3(0.0, -0.3, 0.0)
-	var vel := Vector3(0, 0, -8)
-	var at := func(pos: Vector3, basis: Basis = Basis.IDENTITY) -> Transform3D: return Transform3D(basis, pos - basis * guard)
-	_check(GrindRail.sample_all(at.call(Vector3(0.02, 1.03, -4)), vel, guard, false, out), "guard on the rail: no lock")
-	_check(out[&"locked"] and out[&"pegs"] == 2, "level lock: %s" % [out])
-	_near(rad_to_deg(out[&"slope"]), 0.0, 0.5, "flat section slope")
-	_near(out[&"speed"], 8.0, 0.05, "speed along the rail")
-	_near(rad_to_deg(out[&"tilt"]), 0.0, 0.5, "tilt, upright")
-	# Riding it the other way gives the same slope sign convention (direction of travel).
-	_check(GrindRail.sample_all(at.call(Vector3(0, 1, -15 ) + Vector3(0, -5.0 * tan(deg_to_rad(15.0)), 0)), vel, guard, false, out), "no lock on the down section")
-	_near(rad_to_deg(out[&"slope"]), -15.0, 0.6, "down section slope")
-	_check(GrindRail.sample_all(at.call(Vector3(0, 1, -15) + Vector3(0, -5.0 * tan(deg_to_rad(15.0)), 0), Basis(Vector3.UP, PI)), -vel, guard, false, out), "no lock riding up")
-	_near(rad_to_deg(out[&"slope"]), 15.0, 0.6, "slope riding up the same section")
-	# Leaned 25 deg on the rail: one peg (feeble).
-	var lean := Basis(Vector3.FORWARD, deg_to_rad(25.0))
-	_check(GrindRail.sample_all(at.call(Vector3(0, 1, -4), lean), vel, guard, false, out), "no lock when leaned")
-	_near(absf(rad_to_deg(out[&"tilt"])), 25.0, 0.6, "tilt when leaned 25 deg")
-	_check(out[&"pegs"] == 1, "leaned grind reports both pegs")
-	# Near misses: wheels down, half a metre beside it, across it, too slow, past the end.
-	_check(not GrindRail.sample_all(at.call(Vector3(0, 1, -4)), vel, guard, true, out), "locked with a wheel on the ground")
-	_check(not GrindRail.sample_all(at.call(Vector3(0.5, 1, -4)), vel, guard, false, out) and not out[&"locked"], "locked 0.5 m beside the rail")
-	_check(not GrindRail.sample_all(at.call(Vector3(0, 1, -4), Basis(Vector3.UP, deg_to_rad(80.0))), Vector3(-8, 0, 0), guard, false, out), "locked riding across the rail")
-	_check(not GrindRail.sample_all(at.call(Vector3(0, 1, -4)), Vector3(0, 0, -0.2), guard, false, out), "locked at walking pace")
-	_check(not GrindRail.sample_all(at.call(Vector3(0, 1, 3)), vel, guard, false, out), "locked 3 m before the rail starts")
-	rail.free()
-	_check(GrindRail.rail_count() == 0, "rail not unregistered")
+	# Best per-second stunt: the 12 o'clock (120 XP/s) in the best-paying wheelie stance, wet.
+	_near(v.max_xp_per_second(&"arcade", 0, 2), 120.0 * _tune.style_multiplier_max() * _tune.combo_multiplier_max() * 1.25, 0.01, "max XP/s, arcade tier 2 heat 0")
+	# M_style: a wheelie ridden in a stance stays inside the bound, and not a point more than the table allows.
+	var styled := 25.0 * 4.0 * 1.5 * _tune.style_multiplier_max()      # 4 s realistic wheelie, dry
+	_check(v.validate([&"wheelie"], 4.0, "[SIM]", roundi(styled), 0, {"bike_tier": 2, "wet_possible": false}).ok, "styled wheelie refused")
+	var over := 25.0 * (4.0 + v.duration_slack) * 1.5 * _tune.style_multiplier_max() * (1.0 + v.tolerance) + 8.0
+	_check(v.validate([&"wheelie"], 4.0, "[SIM]", roundi(over), 0, {"bike_tier": 2, "wet_possible": false}).reason == ComboBankValidator.R_XP, "wheelie above the styled bound accepted")
+	_check(v.validate([&"grind_5050"], 4.0, "[SIM]", roundi(60.0 * 4.5 * 1.5 * 1.1), 0, {"bike_tier": 2, "wet_possible": false}).reason == ComboBankValidator.R_XP, "a grind was given the style allowance")

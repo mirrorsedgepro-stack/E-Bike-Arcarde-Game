@@ -113,6 +113,12 @@ struct GeometrySpec {
     double fork_flex = 0.0;          // 0 = rigid MX fork .. 1 = noodle
     double tail_x = 0.0, tail_y = 0.75, tail_z = 0.80;  // scrape point (body, +z = behind)
     double drag_area = 0.55;         // CdA m^2
+    // (addition, v3) 0..1 scrape bar fitted at the tail point (garage part
+    // flag `scrape_bar`): the point is a steel skid instead of bodywork. It
+    // carries load and slides (mu 0.30 instead of 0.55) also when the host
+    // owns chassis collisions, and a tail touch-down has to be twice as hard
+    // to count as a loop-out. Telemetry `tail_scrape_bar` reports it.
+    double scrape_bar = 0.0;
 };
 struct PowertrainSpec {
     DriveType drive = DriveType::MidDrive;
@@ -165,6 +171,13 @@ struct AssistSpec {
     // wings level) so it lands on its wheels. Body-stick input fades it out,
     // so flips and whips stay available. 0 = off (raw sim).
     double air_stability = 0.0;
+    // (addition, v3, arcade handling) 0..1 direct air rotation: with both
+    // wheels in the air the sticks command rotation RATES on top of the
+    // physics (body stick back / forward = back / front flip, bars = flat
+    // spin, body stick sideways = lay the bike over). NOT momentum
+    // conserving. 0 = off (raw sim: only what the lip gave, the wheels'
+    // angular momentum and the rider's body english rotate the bike).
+    double air_spin = 0.0;
 };
 struct BikeSpec {
     const char*    name = "unnamed";
@@ -201,6 +214,11 @@ struct BikeInput {
     double   feet_off = 0;       //  0..1  0 = both feet planted on the pegs, 1 = both fully off
     double   hands_off = 0;      //  0..1  same for the bars (1 = bars free: trail + gyro only)
     double   leg_out = 0;        // -1..1  inside leg extended for cornering (+ = right leg)
+    // (addition, v3: stances) extra body-frame CoM shift of the rider in metres
+    // (x = right, y = up, z = BACK), added to the body servo's target. The
+    // rider rig sends the shift that goes with the pose it shows (side saddle,
+    // seat stander ...). Clamped to +-0.15 m per axis.
+    Vec3     stance_offset;
 };
 
 // ------------------------------------------------------------------- state --
@@ -239,6 +257,7 @@ struct WheelTelemetry {
 enum class CrashReason : uint8_t {
     None = 0, LowSide, HighSide, LoopOut, Endo, Impact,
     TrickBail = 6,   // (v2) touched down mid-trick: feet and/or hands off the bike on a hard landing
+    Forced = 7,      // (v3) BikeSim::force_crash() without a better reason (hit by a car, scripted)
 };
 
 struct BikeTelemetry {
@@ -289,6 +308,25 @@ struct BikeTelemetry {
     Surface tail_surface = Surface::DryAsphalt;
     bool   crashed = false;
     CrashReason crash_reason = CrashReason::None;
+    // (additions, v3)
+    bool   tail_scrape_bar = false;  // tail_contact on a fitted scrape bar (GeometrySpec::scrape_bar)
+    // Rider body english in the air: the rider's rotation relative to the bike
+    // (rad; x = pitch, + = bike pulled nose-up under the rider; y = yaw, + =
+    // bike twisted right; z = roll, + = bike laid over to the right while the
+    // rider stays upright). Zero on the ground. Drives the rider visuals.
+    Vec3   rider_english;
+    double tuck = 0;             // 0..1 rider tucked in (crouch held in the air): lower pitch / yaw inertia
+    // Power-map front-lift control (see PowerMap notes below): fraction of the
+    // requested torque the controller is cutting right now, 0..1.
+    double lift_control = 0;
+    // Kerb strikes: a wheel's sidewall meeting a near-vertical step it is not
+    // rolling up (shallow approach). Monotonic counter + closing speed (m/s,
+    // across the kerb face) and side (-1 = kerb on the left, +1 = right) of the
+    // last one.
+    int    kerb_strike_count = 0;
+    double kerb_strike_speed = 0;
+    int    kerb_strike_side = 0;
+    bool   kerb_contact = false; // a sidewall is against a kerb face this tick
 };
 
 // --------------------------------------------------------------------- sim --
@@ -344,6 +382,13 @@ public:
     // to zero between 95 % and 98 % SoC: a full pack cannot absorb charge.
     void                 set_state_of_charge(double soc);
 
+    // --- additions (core v3) -------------------------------------------------
+    // Crash the bike from outside (hard NPC impact, scripted bail): sets
+    // `crashed` with `reason` (None is stored as Forced), counts it in
+    // crash_count, cuts the drive and the assists exactly like a detected
+    // crash. No-op while already crashed. Works with crash_detection off.
+    void                 force_crash(CrashReason reason = CrashReason::Forced);
+
 private:
     struct Impl;
     Impl* impl_;
@@ -355,5 +400,18 @@ private:
 // "front_susp_velocity", "rear_surface" as int). Enums are ints. Vec3 -> Vector3.
 // v2 keys: front_/rear_wheel_speed, front_/rear_brake_fade, ground_time,
 // landing_count, bottom_out_count, crash_count (ints), ctrl_temp_norm.
+// v3 keys: tail_scrape_bar, rider_english (Vector3), tuck, lift_control,
+// kerb_strike_count (int), kerb_strike_speed, kerb_strike_side (int), kerb_contact.
+//
+// Power maps and front-lift control (v3). Each map is a phase-current (torque)
+// fraction, a battery-power fraction, a throttle curve and a wheelie / launch
+// control window: the controller fades the torque as the bike's pitch above
+// the ground under the rear wheel (plus 0.2 s of pitch rate) goes through the
+// window. Leaning back (body_fore < 0) is the rider asking for the wheelie
+// and moves the window up.
+//   Eco    60 % torque, 35 % power, lift window  4..12 deg (lean back: 16..38 deg)
+//   Street 75 % torque, 60 % power, lift window  6..20 deg (lean back: 24..52 deg)
+//   Race   90 % torque, 85 % power, lift window 26..54 deg (lean back: off)
+//   Full  100 %,        100 %,      no lift control: a pinned throttle loops the bike
 
 }  // namespace ebike

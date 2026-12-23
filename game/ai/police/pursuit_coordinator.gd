@@ -54,6 +54,7 @@ var _search_rot := 0
 var _search_t := 0.0
 var _search_for := 0
 var _box_lock_t := 0.0
+var _stopped: Dictionary = {}      ## player id -> true while the stopped-rider slots are in use
 var _trim := false
 var _last_h := 0
 var _vis: Dictionary = {}
@@ -244,6 +245,11 @@ func _orders(g: PursuitState.Group, h: int) -> void:
 		var r := heat.get_rec(m)
 		if r == null or r.heat <= 0:
 			continue
+		var was_stopped: bool = _stopped.get(m, false)
+		var is_stopped := r.speed < (tuning.stopped_exit_speed if was_stopped else tuning.stopped_enter_speed)
+		if is_stopped != was_stopped:
+			_stopped[m] = is_stopped
+		var bike_k := 0
 		# Cars after this rider, nearest first.
 		_cars.clear()
 		for u: PoliceUnit in units:
@@ -258,7 +264,8 @@ func _orders(g: PursuitState.Group, h: int) -> void:
 					at -= 1
 				_cars[at] = u
 			elif u.kind == PoliceUnit.Kind.BIKE:
-				_order_bike(u, r)
+				_order_bike(u, r, bike_k if is_stopped else -1)
+				bike_k += 1
 		match r.status:
 			HeatSystem.Status.SEEN:
 				if r.known_off:
@@ -300,6 +307,9 @@ func _orders_seen(r: HeatSystem.PlayerRec, h: int) -> bool:
 	var n := _cars.size()
 	if n == 0:
 		return false
+	# Slow or stopped (a bust in the making): stop around the rider.
+	if r.car_edge >= 0 and _stopped.get(r.id, false):
+		return _orders_stopped(r)
 	var box := h >= 2 and n >= 2 and r.speed <= t.box_max_target_speed \
 			and _cars[1].dist_to(r.pos) < 70.0
 	if box:
@@ -345,6 +355,74 @@ func _orders_seen(r: HeatSystem.PlayerRec, h: int) -> bool:
 	for i: int in range(1, n):
 		_order_support(_cars[i], r, i - 1)
 	return false
+
+
+# Rider slow or stopped on the car network: the cars take distinct slots
+# around them and brake to a halt there - behind (rear_gap_m), in front
+# (stop_ahead_gap_m), then beside on whichever sides are car lanes. Slots are
+# sticky; a free car takes the free slot nearest to where it already is.
+# Further cars queue behind. Returns true when two or more slots are taken.
+func _orders_stopped(r: HeatSystem.PlayerRec) -> bool:
+	var t := tuning
+	var tdir := graph.sample_dir(r.car_edge, r.car_s)
+	tdir.y = 0.0
+	var rx := -tdir.z
+	var rz := tdir.x
+	# slot -> [ahead, lateral]
+	var slot_ahead := PackedFloat32Array([-t.rear_gap_m, t.stop_ahead_gap_m, 0.5, 0.5])
+	var slot_lat := PackedFloat32Array([0.0, 0.0, t.side_gap_m, -t.side_gap_m])
+	var usable: Array[bool] = [true, true, false, false]
+	for k: int in [2, 3]:
+		var p := Vector3(r.pos.x + tdir.x * slot_ahead[k] + rx * slot_lat[k], r.pos.y,
+				r.pos.z + tdir.z * slot_ahead[k] + rz * slot_lat[k])
+		if graph.nearest_edge_fast(p, RoadGraph.MASK_CAR, 6.0) and graph.is_car_lane(graph.near_edge) \
+				and graph.near_dist <= graph.edge_width(graph.near_edge) * 0.5 + t.slot_kerb_slack_m:
+			usable[k] = true
+	var holder: Array[PoliceUnit] = [null, null, null, null]
+	for u: PoliceUnit in _cars:
+		if u.order != PoliceUnit.Order.CHASE or u.target_id != r.id:
+			continue
+		var k := -1
+		if u.role == PoliceUnit.Role.CHASER and u.form_lateral == 0.0 and u.form_ahead == slot_ahead[0]:
+			k = 0
+		elif u.role == PoliceUnit.Role.BOX_AHEAD:
+			k = 1
+		elif u.role == PoliceUnit.Role.BOX_SIDE:
+			k = 2 if u.form_lateral > 0.0 else 3
+		if k >= 0 and usable[k] and holder[k] == null:
+			holder[k] = u
+	var queued := 0
+	var taken := 0
+	for u: PoliceUnit in _cars:
+		var k := holder.find(u)
+		if k < 0:
+			var relx := u.pos.x - r.pos.x
+			var relz := u.pos.z - r.pos.z
+			var lon := relx * tdir.x + relz * tdir.z
+			var lat := relx * rx + relz * rz
+			var best_d := 1e18
+			for j: int in 4:
+				if not usable[j] or holder[j] != null:
+					continue
+				var dl := lon - slot_ahead[j]
+				var dw := lat - slot_lat[j]
+				# Getting past the rider to a slot further on costs extra.
+				var d := dl * dl + dw * dw + (64.0 if lon < 0.0 and slot_ahead[j] > 0.0 and j == 1 else 0.0)
+				if d < best_d:
+					best_d = d
+					k = j
+			if k >= 0:
+				holder[k] = u
+		match k:
+			0: u.order_chase(r.id, PoliceUnit.Role.CHASER, slot_ahead[0], 0.0)
+			1: u.order_chase(r.id, PoliceUnit.Role.BOX_AHEAD, slot_ahead[1], 0.0, true)
+			2, 3: u.order_chase(r.id, PoliceUnit.Role.BOX_SIDE, slot_ahead[k], slot_lat[k])
+			_:
+				queued += 1
+				u.order_chase(r.id, PoliceUnit.Role.CHASER, -t.rear_gap_m - 6.5 * queued, 0.0)
+		if k >= 0:
+			taken += 1
+	return taken >= 2
 
 
 # Cars beyond the lead / box pair: interceptors flank, patrol cars queue up.
@@ -493,10 +571,19 @@ func _build_search(r: HeatSystem.PlayerRec) -> void:
 			_cand.remove_at(i)
 
 
-func _order_bike(u: PoliceUnit, r: HeatSystem.PlayerRec) -> void:
+# `stop_slot` >= 0: the rider is slow / stopped and this is the k-th bike on
+# them - it stops on its own diagonal (the cars take rear, front and sides).
+func _order_bike(u: PoliceUnit, r: HeatSystem.PlayerRec, stop_slot: int = -1) -> void:
 	match r.status:
 		HeatSystem.Status.SEEN:
-			u.order_chase(r.id, PoliceUnit.Role.CHASER, 0.0, 0.0)
+			if stop_slot >= 0:
+				# Behind on either side first, then ahead and wider (clear of the side cars).
+				var d := tuning.bike_slot_m + 1.6 * float(stop_slot / 4)
+				var front := (stop_slot & 2) != 0
+				var lat := (d + 1.4 if front else d) * (1.0 if (stop_slot & 1) == 0 else -1.0)
+				u.order_chase(r.id, PoliceUnit.Role.CHASER, d if front else -d - 1.0, lat)
+			else:
+				u.order_chase(r.id, PoliceUnit.Role.CHASER, 0.0, 0.0)
 		HeatSystem.Status.SEARCHING:
 			if r.known_edge >= 0 and not (u.order == PoliceUnit.Order.WANDER):
 				if u.order == PoliceUnit.Order.GOTO and u.arrived:

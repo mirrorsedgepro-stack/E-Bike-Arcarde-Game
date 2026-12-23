@@ -64,6 +64,27 @@ sudo ~/ebike-server/sudo-install.sh --uninstall        # remove both again
 * Clients must use **192.168.4.35**. The game refuses 100.x addresses.
 * Full step list: `docs/NETWORK.md` §14a.
 
+## 0.1 Map data and the code / data checker
+
+The pack carries the code and the sim bundles (`assets/sim/<map>.simmap.json`
++ `.rgc`). Streamed map data (Oran Park, 1.5 GB, git-ignored) is **not** in
+the pack. The server reads 770 small files of it (18.8 MiB: height fields,
+building footprints, the rail spot index) from a folder `map_data/` next to
+the pack, found without any configuration (`evt=map_data source=beside_pack`
+in the log; see `rail_dir` in `server.cfg.example` to keep it elsewhere).
+
+```sh
+scripts/server-sync.sh data     # what the server needs, with sizes (no SSH)
+scripts/server-sync.sh push     # pack + native library + map_data/ + both manifests
+scripts/server-sync.sh check    # code AND data: IN SYNC / DATA IN SYNC, or what differs
+deploy/pack-list.py build/server/ebike-server.pck --summary   # what is in the pack
+game/tests/server_pack_test.sh  # builds, lists, syncs to a local folder, boots the pack
+```
+
+`push` sends exactly the listed files (`rsync --files-from`), removes files
+in `map_data/` that are no longer listed, and never touches anything else in
+the server folder. Restart the server afterwards (Pterodactyl panel).
+
 ## 1. Quick start without exporting anything
 
 The server is plain GDScript. A stock headless-capable Godot 4.8 binary for

@@ -105,6 +105,11 @@ var _built := false
 
 func _ready() -> void:
 	add_to_group(GROUP_DIRECTOR)
+	add_to_group(&"quality_listener")
+	# The exported default is the MINI_PC budget: only another preset overrides it.
+	var quality := get_node_or_null(^"/root/Quality")
+	if quality != null and int(quality.get(&"current")) != 0 and auto_find_target:
+		apply_quality()
 	_build()
 
 
@@ -276,6 +281,16 @@ func place_ground_collider(point: Vector3, normal: Vector3) -> void:
 		return
 	var b := Basis(Quaternion(Vector3.UP, normal)) if normal.dot(Vector3.UP) < 0.999 else Basis.IDENTITY
 	ground_collider.global_transform = Transform3D(b, point - normal * (ground_collider.size.y * 0.5))
+
+
+## Quality ladder hook (group "quality_listener", settings/quality.gd): the
+## particle budget of the local rider's director. Directors of remote riders
+## (NetWorldView creates them with auto_find_target off) keep their own cap.
+func apply_quality(preset: int = -1) -> void:
+	var quality := get_node_or_null(^"/root/Quality")
+	if quality == null or not quality.has_method(&"settings") or not auto_find_target:
+		return
+	particle_cap = int((quality.call(&"settings", preset) as Dictionary).get("particles", particle_cap))
 
 
 # ----------------------------------------------------------------- private --

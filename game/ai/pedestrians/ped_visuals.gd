@@ -94,13 +94,49 @@ func _ready() -> void:
 		set_skins(default_skins())
 
 
-## Three builds of the placeholder figure sharing one shader.
+## Three builds of the smooth procedural figure sharing one shader: average,
+## slim (with the skirt / dress and long hair geometry) and stocky. Outfit,
+## hat and colours vary per instance inside each batch (see outfit_of()).
 static func default_skins() -> Array[PedSkin]:
 	var out: Array[PedSkin] = []
 	out.append(PedSkin.procedural(1.0, false, SHADER))
-	out.append(PedSkin.procedural(0.86, true, SHADER))
-	out.append(PedSkin.procedural(1.18, false, SHADER))
+	out.append(PedSkin.procedural(0.88, true, SHADER))
+	out.append(PedSkin.procedural(1.2, false, SHADER))
 	return out
+
+
+## The 168-triangle box figures the crowd used before (cheapest skins).
+static func box_skins() -> Array[PedSkin]:
+	var out: Array[PedSkin] = []
+	out.append(PedSkin.box(1.0, false, SHADER))
+	out.append(PedSkin.box(0.86, true, SHADER))
+	out.append(PedSkin.box(1.18, false, SHADER))
+	return out
+
+
+## Appearance seed (COLOR.a) of a look hash: one of 1024 steps, centred so the
+## shader's floor(seed * 1024) is exact.
+static func seed_of(hsh: int) -> float:
+	return (float((hsh >> 8) & 0x3FF) + 0.5) / 1024.0
+
+
+## What the shader derives from an appearance seed: { outfit: PedFigureMesh.OUTFIT_*,
+## hat: bool, long_hair: bool }. `has_skirt` = PedSkin.has_skirt of the skin
+## drawing it: without the geometry a dress becomes tee + trousers, a skirt
+## tee + shorts, and there is no long hair.
+static func outfit_of(seed_f: float, has_skirt: bool = true) -> Dictionary:
+	var look := int(floor(seed_f * 1024.0))
+	var outfit := PedFigureMesh.OUTFIT_TABLE[look & 15]
+	if not has_skirt:
+		if outfit == PedFigureMesh.OUTFIT_DRESS:
+			outfit = PedFigureMesh.OUTFIT_TEE_TROUSERS
+		elif outfit == PedFigureMesh.OUTFIT_SKIRT:
+			outfit = PedFigureMesh.OUTFIT_TEE_SHORTS
+	return {
+		"outfit": outfit,
+		"hat": outfit == PedFigureMesh.OUTFIT_HIVIS or ((look >> 4) & 3) == 3,
+		"long_hair": has_skirt and ((look >> 6) & 1) == 1,
+	}
 
 
 ## Replaces the looks. Every visible instance is dropped and re-created on the
@@ -427,9 +463,10 @@ func _alloc(id: int, state: int) -> int:
 	# Deterministic look from (id, variant): every client draws the same person.
 	var hsh := hash(id * 7919 + variant * 104729)
 	var shirt := SHIRTS[(hsh & 0x7FFFFFFF) % SHIRTS.size()]
-	var seed_f := float((hsh >> 8) & 0xFFFF) / 65535.0
-	# Height: variant sets the class (short .. tall), the id adds a few centimetres.
-	_h_scale[h] = skins[skin].scale * (0.9 + 0.024 * variant + 0.03 * float((hsh >> 24) & 0xFF) / 255.0)
+	var seed_f := seed_of(hsh)
+	# Height: variant sets the class (short .. tall), the id adds a few centimetres:
+	# 1.60 .. 1.85 m for the 1.75 m figure.
+	_h_scale[h] = skins[skin].scale * _height_scale(variant, hsh)
 	_h_pos[h] = Vector3(INF, INF, INF)
 	_h_yaw[h] = -100.0
 	_h_phase[h] = seed_f * TAU
@@ -455,14 +492,21 @@ func _release(id: int, h: int) -> void:
 
 
 ## Appearance of pedestrian `id` (for a rigged near-LOD character that should
-## match the crowd figure it replaces): { shirt: Color, seed: float, scale: float, skin: int }.
+## match the crowd figure it replaces): { shirt: Color, seed: float, scale: float, skin: int,
+## outfit: int, hat: bool, long_hair: bool }.
 func appearance_of(id: int, state: int) -> Dictionary:
 	var variant := (state >> 4) & 7
 	var hsh := hash(id * 7919 + variant * 104729)
 	var skin := _variant_skin[variant] if not _variant_skin.is_empty() else 0
-	return {
+	var out := {
 		"shirt": SHIRTS[(hsh & 0x7FFFFFFF) % SHIRTS.size()],
-		"seed": float((hsh >> 8) & 0xFFFF) / 65535.0,
-		"scale": 0.9 + 0.024 * variant + 0.03 * float((hsh >> 24) & 0xFF) / 255.0,
+		"seed": seed_of(hsh),
+		"scale": _height_scale(variant, hsh),
 		"skin": skin,
 	}
+	out.merge(outfit_of(out.seed, skin < skins.size() and skins[skin].has_skirt))
+	return out
+
+
+static func _height_scale(variant: int, hsh: int) -> float:
+	return 0.915 + 0.018 * variant + 0.016 * float((hsh >> 24) & 0xFF) / 255.0

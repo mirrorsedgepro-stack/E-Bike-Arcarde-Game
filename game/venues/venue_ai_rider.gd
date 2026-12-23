@@ -56,6 +56,8 @@ var _n := 0
 var _mu := 0.9
 var _prev_index := -1
 var _air_target := 0.0
+var _air_pitch := NAN            # pitch on the previous airborne tick (rate estimate)
+const AIR_RATE_LEAD := 0.22      # s of pitch rate the air controller looks ahead
 var _air := {}
 var _air_d := 0.0
 var _land_wait := 0
@@ -316,12 +318,18 @@ func _physics_process(_delta: float) -> void:
 	if bool(t.airborne):
 		var land := _wrap(index + int(round(v * 0.35 / _h)))
 		_air_target = clampf(atan(_slope[land]), deg_to_rad(-22.0), deg_to_rad(12.0)) - deg_to_rad(2.0)
-		var e := _air_target - pitch
+		# PD on pitch: the rate term stops the brake / body english from
+		# over-rotating the bike on short flights (air control is strong)
+		var rate := 0.0 if is_nan(_air_pitch) else (pitch - _air_pitch) / maxf(_delta, 1e-4)
+		_air_pitch = pitch
+		var e := _air_target - pitch - rate * AIR_RATE_LEAD
 		steer = 0.0
 		throttle = clampf(e * 6.0, 0.0, 1.0)
 		rear = clampf(-e * 5.0 - 0.15, 0.0, 1.0)
 		front = 0.0
-		fore = clampf(e * 5.0, -1.0, 1.0)
+		fore = clampf(-e * 5.0, -1.0, 1.0)   # stick back pulls the nose up (core v3 body english)
+	else:
+		_air_pitch = NAN
 	# flight log
 	var flying: bool = bool(t.airborne)
 	if flying and _air.is_empty():

@@ -41,6 +41,11 @@ class BodyBike:
 	var wheelbase := 1.26
 	var com_height := 0.62
 	var telemetry: Dictionary = {}
+	## The grind controller contract: get_grind_state().
+	var grind := {"grinding": false}
+
+	func get_grind_state() -> Dictionary:
+		return grind
 
 	func _init() -> void:
 		ride(0, 0.0)
@@ -518,6 +523,7 @@ func _test_frame_rate_independence() -> void:
 func _test_joint_sweep() -> void:
 	_case = "body: joint sweep"
 	var summary := ""
+	var stances_seen := {}
 	for geometry: Array in [[1.26, 0.62, "1.26 m wheelbase"], [1.52, 0.70, "1.52 m wheelbase"], [1.02, 0.50, "1.02 m wheelbase"]]:
 		var made := _make(geometry[0], geometry[1])
 		var bike: BodyBike = made[0]
@@ -538,6 +544,7 @@ func _test_joint_sweep() -> void:
 		var steps := roundi(40.0 / DT)
 		var trick_on := false
 		var trick_slot := -1
+		var stance_last := -1
 		var offset := Vector3.ZERO
 		var speed := 14.0
 		var mounts := rig.get_mounts()
@@ -597,6 +604,21 @@ func _test_joint_sweep() -> void:
 				rig.release_trick()
 				trick_on = false
 			rig.set_manual_leg_out(signf(lean) if fmod(t, 7.0) > 6.0 and not airborne else 0.0)
+			# Wheelie stances whenever the front wheel is up on the ground (every
+			# one, alternately mirrored); the wheelie ending, a jump or a stop
+			# takes them off again.
+			var front_up := not airborne and pitch > 0.30 and speed > 3.0
+			bike.telemetry["front_grounded"] = not airborne and not front_up
+			var stance_slot := int(t / 2.5)
+			if front_up and stance_slot != stance_last and rig.get_stance_state().id == &"" and fmod(t, 2.5) < 1.2:
+				if rig.request_stance(StanceLibrary.WHEELIE_IDS[stance_slot % StanceLibrary.WHEELIE_IDS.size()], stance_slot % 2 == 1):
+					stance_last = stance_slot
+					stances_seen[StanceLibrary.WHEELIE_IDS[stance_slot % StanceLibrary.WHEELIE_IDS.size()]] = true
+			elif rig.get_stance_state().phase == 2 and fmod(t, 2.5) > 1.9 and stance_slot % 3 != 2:
+				rig.release_stance()
+			# Grinds: a rail every 9 s, the three stances in turn, leaning either way.
+			var grinding := airborne and int(t / 5.0) % 2 == 1 and not trick_on
+			bike.grind = {"grinding": grinding, "stance": StanceLibrary.GRIND_IDS[int(t / 10.0) % 3], "roll_error_deg": 16.0 * sin(t * 1.9)}
 			rig._physics_process(DT)
 
 			stats.ticks += 1
@@ -606,7 +628,7 @@ func _test_joint_sweep() -> void:
 			var state := rig.get_trick_state()
 			if OS.has_environment("RIDER_DEBUG2") and ((t > 4.96 and t < 5.03) or (t > 9.96 and t < 10.03)):
 				print("    t=%.3f foot_r %s foot_l %s state %s legout %.3f dab %.3f air %s" % [t, rig.get_bone_position(B.FOOT_R), rig.get_bone_position(B.FOOT_L), state, rig.get_leg_out(), rig.get_leg_out_controller().dab, airborne])
-			var planted: bool = state.feet_on_pegs == 2 and state.hands_on_bars == 2 and state.phase == 0 \
+			var planted: bool = state.feet_on_pegs == 2 and state.hands_on_bars == 2 and state.phase == 0 and rig.get_stance_state().phase == 0 \
 					and absf(rig.get_leg_out()) < 0.01 and absf(rig.get_leg_out_controller().dab) < 0.01 and not rig.is_reseating()
 			for arm: int in [B.UPPER_ARM_L, B.UPPER_ARM_R]:
 				var angle := _joint_angle(rig, arm)
@@ -653,6 +675,7 @@ func _test_joint_sweep() -> void:
 			have_prev = true
 		var label: String = geometry[2]
 		_check(stats.nan == 0, "%s: %d ticks with a non-finite pose" % [label, stats.nan])
+		_check(stances_seen.size() == StanceLibrary.WHEELIE_IDS.size(), "%s: the sweep only reached the stances %s" % [label, stances_seen.keys()])
 		# Elbow / knee interior angle: 180 = dead straight (hyperextension
 		# beyond), small = folded flat. The limits are the rig's stretch / fold.
 		_check(stats.elbow_max < 172.0, "%s: an elbow straightened to %.1f deg" % [label, stats.elbow_max])
@@ -671,7 +694,7 @@ func _test_joint_sweep() -> void:
 		summary += "\n    %s: elbows %.0f..%.0f deg, knees %.0f..%.0f deg, largest joint step %.3f m/tick, largest change of step %.4f m, worst hand %.3f m, foot %.3f m (%d ticks)" % [
 			label, stats.elbow_min, stats.elbow_max, stats.knee_min, stats.knee_max, stats.pop, stats.kink, stats.hand, stats.foot, stats.ticks]
 		bike.free()
-	print("  sweep (lean, steer, pitch, weight, brake, throttle, air, 7 tricks, leg-out, stops):" + summary)
+	print("  sweep (lean, steer, pitch, weight, brake, throttle, air, 7 tricks, 5 wheelie stances, 3 grind stances, leg-out, stops):" + summary)
 
 
 func _test_fallback_controls() -> void:

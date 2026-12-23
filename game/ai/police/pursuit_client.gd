@@ -41,6 +41,7 @@ var tuning := PoliceTuning.new()
 var bike: Node3D
 
 var _heat_sys: HeatSystem
+var _mirror: HeatMirror
 var _view: Dictionary = {}
 var _scorer: Node
 var _wallet: Node
@@ -105,6 +106,22 @@ func bind_heat_system(heat: HeatSystem, player_id: int) -> void:
 	heat.busted.connect(_on_busted)
 
 
+## Single player with the sim on its own thread (WorldSimHost): `mirror` is a
+## HeatMirror - the same five signals, re-emitted on the main thread, and
+## `view`, the rider's get_view() snapshot of the last collected tick.
+func bind_heat_mirror(mirror: HeatMirror, player_id: int) -> void:
+	unbind()
+	_mirror = mirror
+	local_player_id = player_id
+	if mirror.tuning != null:
+		tuning = mirror.tuning
+	mirror.pursuit_started.connect(_on_started)
+	mirror.heat_changed.connect(_on_heat)
+	mirror.status_changed.connect(_on_status)
+	mirror.escaped.connect(_on_escaped)
+	mirror.busted.connect(_on_busted)
+
+
 ## Multiplayer client: NetClient.heat_changed(Dictionary) drives the view.
 func bind_net_client(client: Node) -> void:
 	unbind()
@@ -119,6 +136,13 @@ func unbind() -> void:
 		_heat_sys.escaped.disconnect(_on_escaped)
 		_heat_sys.busted.disconnect(_on_busted)
 	_heat_sys = null
+	if _mirror != null:
+		_mirror.pursuit_started.disconnect(_on_started)
+		_mirror.heat_changed.disconnect(_on_heat)
+		_mirror.status_changed.disconnect(_on_status)
+		_mirror.escaped.disconnect(_on_escaped)
+		_mirror.busted.disconnect(_on_busted)
+	_mirror = null
 
 
 func get_pursuit_view() -> Dictionary:
@@ -128,6 +152,8 @@ func get_pursuit_view() -> Dictionary:
 			var g := _heat_sys.pursuit.get_group(int(v[&"group"]))
 			v[&"shared"] = maxi(0, g.members.size() - 1) if g != null else 0
 			return v
+	if _mirror != null and not _mirror.view.is_empty():
+		return _mirror.view
 	return _view
 
 

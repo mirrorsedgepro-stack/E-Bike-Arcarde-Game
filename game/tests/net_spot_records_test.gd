@@ -101,9 +101,17 @@ func _state(peer: int, gx: float, gz: float) -> void:
 # One SPOT_RESULT; the clock moves 600 ms first so the rate limit never bites
 # unless a test wants it to (`advance_ms` = 0).
 func _spot(peer: int, spot: String, dist: float, dur: float, peak: float, xp: int = 0, mode: int = 0,
-		advance_ms: int = 600, entry: float = -1.0) -> void:
+		advance_ms: int = 600, entry: float = -1.0, grant_combo: bool = true) -> void:
 	now += advance_ms
 	core.now_ms = now
+	# An XP claim needs a combo the server validated (docs/NETWORK.md 12d): the
+	# session gets one worth exactly the claim, so these cases test the spot
+	# rules alone. `_test_combo_tie` covers the tie itself.
+	var sess: ServerCore.Session = core.sessions.get(peer)
+	if xp > 0 and sess != null and grant_combo:
+		sess.combo_ms = now
+		sess.combo_xp = xp
+		sess.combo_grind = true
 	core.packet(peer, NetMessages.encode_spot_result(spot, dist, xp, dur, peak * 0.9 if entry < 0.0 else entry, peak, mode))
 
 
@@ -365,7 +373,7 @@ func _test_persistence() -> void:
 	_spot(2, SPOT, 15.0, 1.6, 11.0, 0, 0)
 	_spot(2, SPOT, 8.0, 1.0, 10.0, 300, 1)
 	_spot(1, LEDGE, 5.5, 0.8, 9.0, 50, 0)
-	core.packet(1, NetMessages.encode_combo_banked(4200, 42, 2.5, 3))
+	core.packet(1, NetTestUtil.combo(4200, 42, 2.5))
 	var before := core.boards.spots.table(MAP)
 	t.check(core.boards.dirty, "dirty before the save")
 	t.check(core.boards.save_file(), "save_file()")
@@ -413,13 +421,13 @@ func _test_persistence() -> void:
 func _test_protocol_v2() -> void:
 	t.begin("a protocol 2 peer is refused at the handshake with REJECT_PROTOCOL")
 	_make()
-	t.eq(P.PROTOCOL_VERSION, 3, "this build speaks protocol 3")
+	t.eq(P.PROTOCOL_VERSION, 4, "this build speaks protocol 4")
 	core.peer_connected(1, "192.168.1.20")
 	_hello(1, "OldBuild", P.ROLE_PLAYER, 2)
 	var rj: Array = tr.of_type(1, P.MSG_REJECT)
 	if t.eq(rj.size(), 1, "one REJECT"):
 		var d := NetMessages.decode_reject(rj[0][1])
-		t.eq([d.get("reason"), d.get("server_proto")], [P.REJECT_PROTOCOL, 3], "reason and the server's version")
+		t.eq([d.get("reason"), d.get("server_proto")], [P.REJECT_PROTOCOL, P.PROTOCOL_VERSION], "reason and the server's version")
 	t.eq(tr.of_type(1, P.MSG_WELCOME).size() + tr.of_type(1, P.MSG_SPOT_RECORDS).size(), 0, "no WELCOME, no record table")
 	t.check(not core.sessions.has(1) and core.players.is_empty(), "no session, no player")
 	t.eq([tr.disconnects.size(), core.stat_rejected_handshake], [1, 1], "disconnected and counted")
@@ -432,7 +440,7 @@ func _test_protocol_v2() -> void:
 	core.packet(2, old)
 	t.eq([core.stat_malformed, core.stat_spot_results], [1, 0], "a version-2 packet from a joined peer is dropped")
 	# A v2 client decoding our table would see byte 0 = 3 and drop it too.
-	t.eq(NetMessages.encode_spot_records(0, [])[0], 3, "SPOT_RECORDS carries the new version byte")
+	t.eq(NetMessages.encode_spot_records(0, [])[0], P.PROTOCOL_VERSION, "SPOT_RECORDS carries the new version byte")
 
 
 func _write_rail_dir(dir: String, spots: int, rails: int) -> Dictionary:

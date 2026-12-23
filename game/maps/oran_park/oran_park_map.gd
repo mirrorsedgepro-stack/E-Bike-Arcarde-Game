@@ -43,7 +43,9 @@ const VENUE_BOUNDS := {
 	&"mx_track": Rect2(-176.0, -160.0, 357.0, 312.0),
 }
 ## [skyline radius, building LOD0 distance, terrain detail scale, shadow distance] per Quality preset.
-const QUALITY_TABLE := [[2, 220.0, 0.8, 80.0], [3, 300.0, 1.0, 110.0], [3, 400.0, 1.3, 150.0]]
+## Row 3 is MINI_PC_LOW (appended: preset values are stable). Building shadows and the
+## texture limit of the ladder are read by the streamer itself (settings/quality.gd).
+const QUALITY_TABLE := [[2, 220.0, 0.8, 80.0], [3, 300.0, 1.0, 110.0], [3, 400.0, 1.3, 150.0], [2, 150.0, 0.6, 50.0]]
 
 @export var environment_preset := "day"
 ## Map data directory; empty = WorldData.DEFAULT_MAP_DIR (res://assets/map_data).
@@ -136,6 +138,8 @@ func _build_world() -> void:
 		_build_venues()
 	HeroSpots.place_all(world, places)
 	ChunkRailLoader.install(world, streamer, data.map_dir)   # OSM rails follow chunk_loaded / chunk_unloaded
+	ChunkDressingLoader.install(world, streamer, data.map_dir)   # trees, lights, signs, fences (optional sidecar)
+	ChunkDressingLawn.soften(world)                              # venue lawns fade into the dry terrain
 	var t2 := Time.get_ticks_msec()
 	_build_bounds()
 	if not places.has(start_place):

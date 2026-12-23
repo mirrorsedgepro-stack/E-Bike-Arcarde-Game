@@ -8,12 +8,13 @@
 namespace ebike {
 
 PowerMapParams power_map_params(PowerMap m) {
+    const double d = 3.14159265358979323846 / 180.0;
     switch (m) {
-    case PowerMap::Eco:    return {0.35, 0.60, 1.6};
-    case PowerMap::Street: return {0.60, 0.75, 1.3};
-    case PowerMap::Race:   return {0.85, 0.90, 1.1};
+    case PowerMap::Eco:    return {0.35, 0.60, 1.6, 1.0, 4 * d, 12 * d, 16 * d, 38 * d};
+    case PowerMap::Street: return {0.60, 0.75, 1.3, 1.0, 6 * d, 20 * d, 24 * d, 52 * d};
+    case PowerMap::Race:   return {0.85, 0.90, 1.1, 1.0, 26 * d, 54 * d, 200 * d, 220 * d};
     case PowerMap::Full:
-    default:               return {1.00, 1.00, 1.0};
+    default:               return {1.00, 1.00, 1.0, 0.0, 0, 0, 0, 0};
     }
 }
 

@@ -70,7 +70,27 @@ func _init() -> void:
 	counts.resize(P.NPC_TYPE_COUNT)
 
 
+## Quality ladder hook (group "quality_listener", settings/quality.gd): draw
+## caps and distances of NPC vehicles and pedestrians.
+func apply_quality(preset: int = -1) -> void:
+	var q := get_node_or_null(^"/root/Quality")
+	if q == null or not q.has_method(&"settings"):
+		return
+	var s: Dictionary = q.call(&"settings", preset)
+	max_vehicle_visuals = int(s.get("npc_vehicles", max_vehicle_visuals))
+	vehicle_distance = float(s.get("npc_distance", vehicle_distance))
+	_radius = minf(_radius, vehicle_distance)
+	max_peds = int(s.get("peds", max_peds))
+	if crowd != null:
+		crowd.max_visible = max_peds
+
+
 func _ready() -> void:
+	add_to_group(&"quality_listener")
+	# The exported defaults are the MINI_PC row: only another preset overrides them.
+	var quality := get_node_or_null(^"/root/Quality")
+	if quality != null and int(quality.get(&"current")) != 0:
+		apply_quality()
 	crowd = PedCrowdRenderer.new()
 	crowd.name = "PedCrowd"
 	crowd.max_distance = ped_distance

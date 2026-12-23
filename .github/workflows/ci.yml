@@ -1,0 +1,110 @@
+# CI for the e-bike simulator. Every step is a call into scripts/ci.sh, so the
+# same commands run locally: `scripts/ci.sh all`, or `scripts/ci.sh local` for
+# a clean copy without git-ignored assets.
+#
+# No secrets, no deploy steps, read-only token. Actions are pinned to commit
+# SHAs (the tag is in the trailing comment).
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GODOT_VERSION: 4.8-stable
+  GODOTCPP_REF: 10.0.1-stable   # keep in step with EBIKE_GODOTCPP_REF in native/CMakeLists.txt
+
+jobs:
+  lint:
+    name: Lint (shellcheck, workflow YAML)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Lint tools
+        run: |
+          command -v shellcheck >/dev/null && python3 -c 'import yaml' && exit 0
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends shellcheck python3-yaml
+      - name: Lint
+        run: scripts/ci.sh lint
+
+  python:
+    name: Python unit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Python modules the asset scripts import (venv, no secrets)
+        run: |
+          python3 -m venv "${RUNNER_TEMP}/venv"
+          "${RUNNER_TEMP}/venv/bin/pip" install --disable-pip-version-check -r scripts/assets/requirements-ci.txt
+          echo "${RUNNER_TEMP}/venv/bin" >> "${GITHUB_PATH}"
+      - name: Python unit tests
+        run: scripts/ci.sh python
+
+  native:
+    name: Native core (build + ctest)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and test
+        run: scripts/ci.sh native
+
+  game:
+    name: GDExtension + headless Godot suites
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install ccache
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ccache
+
+      - name: Cache godot-cpp objects (ccache)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ccache
+          key: ccache-${{ runner.os }}-godotcpp-${{ env.GODOTCPP_REF }}-${{ hashFiles('native/**') }}
+          restore-keys: |
+            ccache-${{ runner.os }}-godotcpp-${{ env.GODOTCPP_REF }}-
+
+      - name: Cache Godot binary
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/godot
+          key: godot-${{ runner.os }}-${{ env.GODOT_VERSION }}-x86_64
+
+      - name: Godot ${{ env.GODOT_VERSION }} (SHA-512 verified download)
+        run: scripts/ci.sh godot
+
+      - name: Build GDExtension (godot-cpp ${{ env.GODOTCPP_REF }}) and import the project
+        run: scripts/ci.sh extension
+        env:
+          CMAKE_ARGS: -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          CCACHE_MAXSIZE: 1G
+
+      - name: Headless suites (no git-ignored assets, no GPU)
+        run: scripts/ci.sh tests
+
+      - name: Test logs
+        if: always()
+        run: |
+          ccache --show-stats || true
+          ls -l build/test_logs || true

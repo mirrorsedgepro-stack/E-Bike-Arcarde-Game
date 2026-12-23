@@ -48,8 +48,9 @@ needs the scene tree (server pack removes it).
 ## 2. Tick order
 
 Offline, per physics frame (120 Hz) `WorldSimHost._physics_process`
-(physics priority 10, i.e. after the bike) accumulates time and runs at most
-two 30 Hz sim ticks:
+(physics priority 10, i.e. after the bike) accumulates time and starts at most
+two 30 Hz sim ticks. In the rendered game the tick itself runs on a dedicated
+**sim thread** (section 2.1); headless it runs inline, in the same order:
 
 1. `_feed_player()`: bike position / velocity + state (below) -> `sim.set_player`
 2. `sim.tick(1/30, now_ms)`:
@@ -72,6 +73,39 @@ Colliders and contacts run in `NpcPresenter._physics_process`.
 
 On the server the same `pre_tick` runs inside `ServerCore.tick` at `npc_hz`,
 fed from the players' last snapshots.
+
+### 2.1 The sim thread (single-player, rendered)
+
+`WorldSim` is node-free, so `WorldSimHost` runs `sim.tick()` on its own
+`Thread` (`host.threaded`; default on with a display, off headless;
+`-- --sim-thread=on|off` overrides). The main thread never waits for a tick:
+
+```
+main, physics frame, tick due, sim thread idle  ("the window")
+    collect the finished tick   SimLoopback.publish_packed(), heat view -> host.mirror,
+                                recorded heat signals re-emitted on host.mirror
+    _feed_player()              the rider's state, a copy
+    posted calls                host.post(callable): everything that writes to the sim
+    go                          the next one or two ticks start on the sim thread
+sim thread                      WorldSim.tick(); pack due NPC records, gone ids, the
+                                rider's heat view and the counters into the back buffer
+```
+
+A tick that is still running when the next one is due delays it by one
+physics frame (`host.late_ticks`); the catch-up rule is unchanged. What the
+main thread may use:
+
+| need | use |
+|---|---|
+| NPC positions | `NetWorldView` / `NpcProxy` as before (fed by `publish_packed`) |
+| heat signals (`pursuit_started`, `heat_changed`, `status_changed`, `escaped`, `busted`) | `host.mirror` (`HeatMirror`, same signatures); `PursuitClient.bind_heat_mirror(host.mirror, id)` |
+| the rider's heat view for the HUD | `host.mirror.view` |
+| write to the sim (events, offences, crowd reactions, debug spawns) | `host.post(func(): ...)` or `host.report_event()`: runs in the next window |
+| read the sim directly (tools, tests) | `host.sync()` first (waits for the running tick), or `LivingWorld.sim()` which does that |
+| debug numbers | `host.stats`, `host.counts`, `host.awake_count`, `host.main_usec` |
+
+Never touch `host.sim` from a node callback without one of these. The
+dedicated server does not use the host and is unchanged.
 
 Player state handed to the sim (`WorldSim.set_player(id, pos, vel, state)`):
 
@@ -128,6 +162,63 @@ the riders: an NPC further than that from every rider is moved to a lane in
 the ring just outside drawing range (both ends out of sight, ids unchanged).
 
 A map id `grid` (or a server `map=grid`) gives the procedural test city.
+
+### 4.1 Oran Park (streamed map)
+
+`maps/oran_park/oran_park_sim_data.gd` (`OranParkSimData`, the map's
+`sim_builder`) builds the sim data of the 16 x 16 km map:
+
+* **Graph**: the traffic graph of docs/TRAFFIC.md, `RoadGraphOsm.load_dir(
+  "res://assets/map_data/chunks")` - 149,246 edges: 42,564 car lanes, 52,780
+  junction connectors (26,258 of them give way), 1,751 roundabout ring lanes,
+  115 signal controllers, footpaths and crossings, lane heights from the
+  terrain. Building it takes 6 - 10 s, so it is cached: the builder takes, in
+  this order, `res://assets/sim/oran_park.rgc` (the exported bundle),
+  `user://sim/oran_park.rgc`, `user://cache/oran_park_<key>_v<n>.rgc`, and only
+  then rebuilds and writes the last one. A cache is used when its
+  `meta["data_key"]` equals the md5 of the map's `index.json` +
+  `roads_index.json` (a reinstalled map rebuilds once). Without the chunk
+  JSON the exported bundle is used as it is. `road_graph.bin` (the streamer's
+  lane file) is not read by the sim.
+* **No occluder boxes.** Line of sight comes from `WorldCollision` (height
+  fields + building footprints, docs/WORLD_STREAMING.md 10), set as
+  `WorldContext.los_override`: on the server by `ServerCore` for its active
+  chunks, offline by `LivingWorld` in lazy mode (a chunk is read the first
+  time a sight line crosses it, on the sim thread).
+* **Config** (`OranParkSimData.sim_config()`): 6 cars + 1 van + 1 bus and 6
+  pedestrians per chunk, 6 police ids, `traffic_focus_m = 450`,
+  `ped_focus_m = 220`, `global_cap = 1040` (8 riders in 8 separate 3 x 3
+  bubbles: 9 x 14 x 8 = 1008). One rider has 126 chunk NPCs awake.
+* **Safehouses**: 21 in `OranParkSimData.SAFEHOUSES` (`[x, y, z, name]`,
+  radius 9 m, y from the server height field): the town centre yard, pump
+  track shed, circuit paddock, MX pit corner, estate reserve, warehouse yard
+  and one back lot / reserve per 4 km of suburbs. Each is at least 16 m from
+  a car lane, dry, outside buildings and outside the venue pads
+  (`tests/oran_sim_test.gd` checks that; `tests/oran_safehouse_pick.gd`
+  proposes spots when the map data changes).
+* **Sim-side rules that only matter on a map this size**: the focus moves an
+  NPC to the ring around the rider it is NEAREST to and never takes one that
+  is further than 3 chunks from every rider (riders kilometres apart keep
+  their own population; a lingering chunk's agents hibernate with it), and a
+  pedestrian's stroll search is bounded to 1,500 A* expansions (an
+  unreachable footpath island cost a 100 ms search of the whole network).
+* **After a bust** on a streamed map the rider is let go on the spot
+  (`session.upright_here()`), not at `spawn_transform`.
+
+Server bundle (commit both files; the server pack takes `*.json` + `*.rgc`):
+
+```
+godot --headless --path game -s res://sim/export_sim_bundle.gd -- --map=oran_park
+  -> game/assets/sim/oran_park.simmap.json   1.8 KiB  (config, safehouses)
+     game/assets/sim/oran_park.rgc          22.4 MiB  (graph; loads in 0.7 - 1.3 s, +50 MiB RSS)
+```
+
+At run time the server also reads, under cfg `rail_dir` (the map data
+directory, default `res://assets/map_data`): `server/heightfields/index.json`
++ 256 `.h16` + 256 `.s8` (3.3 MiB), `chunks/collision/chunk_XX_YY_bld.json`
+(256 files, 15.6 MiB) and `chunks/rails/index.json` (48 KiB). Without the
+first the server logs `world_collision_missing` and the police see through
+hills and houses; everything else still works.
 
 ## 5. Run it
 
@@ -271,6 +362,11 @@ sees. On disconnect the local sim starts again (fresh world).
 | `tests/handling_ride_test.tscn` (`--fixed-fps 120`) | Realistic vs Arcade with digital (keyboard-like) inputs: launch, kicker, slalom, wheelie; switching mid-ride does not move the bike; the mode survives a garage refit |
 | `tests/join_ui_shots.sh` | rendered, not pass/fail on looks: real server + game, pad-driven through both pickers, screenshots into `build/integration_shots/` |
 | `tests/sim_tokyo_play_test.tscn` (`--fixed-fps 120`) | the real Tokyo map with bike physics: lane heights against collision, an 80 s ride, head-on into a car, wheelie in front of a patrol car, HUD, safehouse escape, bust and reset |
+| `tests/oran_sim_test.gd` | the Oran Park bundle headless: lane / signal / roundabout counts, load time, safehouses off the street and out of buildings, one rider's 3 x 3 bubble, police line of sight through `WorldCollision`, eight riders in eight bubbles with tick cost |
+| `tests/oran_net_loopback.sh` (`bench` for 8 riders) | real server + sockets on loopback, `map_select=first_player`: the picker chooses `oran_park`, two riders 6 chunks apart each get traffic and pedestrians of their own chunks and none of the other's, `world_collision_ready` |
+| `tests/oran_play_test.tscn` (`--fixed-fps 120`) | single-player Oran Park with chunk streaming + LivingWorld: NPCs drawn around the bike and standing on the streamed ground, signal heads, safehouse markers, bust released on the spot, population follows a 6 km quick-travel |
+| `tests/sim_tokyo_play_test.tscn -- --sim-thread=on` | the same ride with the tick on the sim thread (bust, escape, HUD and events through `HeatMirror` / `post()`) |
+| `tests/perf_bench.tscn`, `scripts/perf_bench.sh` | frame-time benchmark: four scripted scenarios, rendered ×3 into `build/perf/latest.json`, `--ci` headless with thresholds (docs/PERFORMANCE.md) |
 | `tests/sim_tokyo_shots.tscn` | rendered, not a pass/fail test: screenshots and frame times (needs a display; `-- --out=DIR [--env=dusk] [--pursuit] [--no-sim]`) |
 
 ## 8. Measured (Radeon 680M, 1920 x 1080, vsync off, rider parked at the spawn)

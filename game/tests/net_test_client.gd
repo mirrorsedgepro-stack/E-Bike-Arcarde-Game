@@ -283,7 +283,7 @@ func _script_events() -> void:
 		_sent_chat = true
 		client.send_chat("hello from A")
 		client.send_chat("/heat 3")                       # debug command (enabled by the test server)
-		client.send_combo_banked(4200, 42, 2.5, 3)
+		client.send_combo_banked(4200, 42, 2.5, NetTestUtil.stunts_for(4200, 2.5, 42))
 		client.send_loadout("apex_test", client.spec)
 	if records != null and args.has("spot_grind") and not _spot_sent and since > float(args.get("spot_at", 4.0)):
 		_spot_sent = true
@@ -292,11 +292,14 @@ func _script_events() -> void:
 		var dur := g[1].to_float()
 		records.submit_grind(StringName(_spot_id), dist, dur, dist / dur, dist / dur * 1.1, client.handling_mode)
 		if g.size() > 2 and g[2].to_int() > 0:
+			# The XP board only takes what the server validated as a combo with a
+			# grind in it (the game sends combo_summary first, in this order).
+			client.send_combo_banked(g[2].to_int(), 0, dur, NetTestUtil.stunts_for(g[2].to_int(), dur))
 			records.submit_xp(StringName(_spot_id), dist, g[2].to_int())
 	if me == "B" and not _sent_events and since > 5.0:
 		_sent_events = true
 		client.send_chat("/weather 3")
-		client.send_combo_banked(999999999, 1, 2.0, 1)   # must be refused by the server
+		client.send_combo_banked(999999999, 1, 2.0, [&"wheelie"])   # must be refused by the server
 
 
 func _span(times: Variant) -> String:

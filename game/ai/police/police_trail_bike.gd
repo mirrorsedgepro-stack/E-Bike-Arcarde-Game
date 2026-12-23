@@ -56,7 +56,21 @@ func _tick_chase(dt: float) -> void:
 			direct = true
 			edge = -1
 			_xfer_dest = -1
-			_drive_direct(dt, r.pos, r.vel, tuning.bike_standoff_m)
+			if form_ahead != 0.0 or form_lateral != 0.0:
+				# Slow / stopped rider: pull up on this bike's own diagonal
+				# (lane frame when the rider is on a street, else world axes).
+				var fx := 0.0
+				var fz := -1.0
+				if r.car_edge >= 0:
+					var tdir := graph.sample_dir(r.car_edge, r.car_s)
+					var tl := sqrt(tdir.x * tdir.x + tdir.z * tdir.z)
+					if tl > 0.001:
+						fx = tdir.x / tl
+						fz = tdir.z / tl
+				_drive_direct(dt, Vector3(r.pos.x + fx * form_ahead - fz * form_lateral, r.pos.y,
+						r.pos.z + fz * form_ahead + fx * form_lateral), r.vel, 0.0)
+			else:
+				_drive_direct(dt, r.pos, r.vel, tuning.bike_standoff_m)
 			pos.y = move_toward(pos.y, r.pos.y, 4.0 * dt)
 			return
 	if not _on_graph(dt):
@@ -197,6 +211,8 @@ func _drive_direct(dt: float, goal: Vector3, goal_vel: Vector3, standoff: float)
 			v_des = maxf(0.0, minf(max_speed, sqrt(2.0 * brake * 0.6 * room)) + away * 1.5) * align
 		if d < standoff + 1.0:
 			v_des = minf(v_des, maxf(0.0, away - 1.0 - (standoff + 1.0 - d) * 2.0))
+	if v_des > 0.0:
+		v_des = _rider_envelope(v_des)
 	if v_des > v:
 		v = minf(v_des, v + accel * dt)
 	else:

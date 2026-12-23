@@ -110,6 +110,28 @@ Escape bonus = base(peak heat) × (1 + min(pursuit seconds, 300) / 120). `max_un
 * **Air Wing**: arrives from 900 m out, orbits at 45 m radius / 60 m altitude (35 m at heat 5), sets `NF_SPOTLIGHT`
   while it has the rider, keeps the pursuit "seen" on open ground, loses riders under cover, leaves after 150 s
   on station (90 s before another may come).
+* **Slow or stopped rider (a bust in the making)**: nobody arrives at speed. Every ground unit that does not
+  already have the rider behind it obeys a speed envelope around each rider,
+  `v <= rider speed + 2 x max(0, rider speed - 3) + sqrt(creep^2 + 2 x 0.6 x brake x max(0, d - 7 m))`
+  (d = centre distance; `approach_radius_m` 7, trail bikes 5): 2.5 m/s (`approach_creep`) inside the radius for
+  pursuing units, 6 m/s (`pass_speed`) for units merely driving by with the rider clear of their swept path
+  (ambient patrols, released cars). It applies to route following, formation driving and the trail bikes' free
+  steering, on top of the older yield rule (stop 3 m short of a rider in the lane). A rider at speed is unaffected
+  (at 16 m/s the term allows 44 m/s beside them, at 5 m/s 11.5 m/s). Once the rider is below 3 m/s (until above 6 m/s:
+  `stopped_enter_speed` / `stopped_exit_speed`) the coordinator hands out stopping slots in the rider's lane frame
+  instead of the rolling box: rear (5.5 m behind, `rear_gap_m`), front (6.5 m ahead, `stop_ahead_gap_m`, inside
+  `box_range_m`), then left and right (`side_gap_m`) where that point lies on a car lane (within half the lane
+  width + `slot_kerb_slack_m`); slots are sticky, a free car takes the free slot nearest to where it is, further
+  cars queue behind the rear car. Trail bikes stop on the diagonals outside the cars' slots (`bike_slot_m`).
+  Units released by the bust (or an escape) within 14 m of a slow rider stay put for 4 s with their lights on
+  (`release_hold_s`, `release_hold_range_m`) and then pull away under the same envelope. The bust rules and
+  timers are unchanged. Measured (`police_pursuit_test.gd`, 30 cases: heat 2 / 3 / 5, rider stopping on the lane,
+  beside it, on the centre line, by the kerb, mid-block and in a junction, pursuit arriving at full speed, 15 s
+  beyond the bust): before, a unit was inside the rider's outline while moving on 71 ticks, fastest 10.1 m/s, and
+  units passed within 7 m at up to 30 m/s; now no contact, pursuing units within 7 m of a rider who has been
+  stopped for 2 s do at most 2.9 m/s (up to 5.6 m/s during the 2 s after the rider's own emergency stop from
+  16 m/s: the car behind is brake limited and still halts 5.5 m short), released units driving by 6.1 m/s, every
+  case ends in a bust.
 * **U-turns**: a chasing unit whose last sighting is 25 m or more behind it on a two-way street slows to 6 m/s and
   swaps to the opposite lane instead of lapping the block.
 
@@ -127,6 +149,8 @@ The ones that move the balance most:
 | `units_patrol/hwp/bike/heli`, `roadblocks`, `max_units`, `dispatch_interval_s` | see table, 24, 2 s | force size |
 | `specs` | per kind: max speed, accel, brake, lateral accel, length, width | who can catch which bike tier |
 | `follow_gap_m`, `ahead_gap_m`, `side_gap_m`, `box_decel`, `box_max_target_speed`, `box_kerb_side` | 7, 9, 2.6, 2, 26, true | box-in feel |
+| `approach_radius_m`, `approach_creep`, `pass_speed`, `bike_approach_radius_m` | 7 m, 2.5 m/s, 6 m/s, 5 m | how units close on a slow rider (no ramming) |
+| `stopped_enter_speed` / `_exit_speed`, `stop_ahead_gap_m`, `slot_kerb_slack_m`, `bike_slot_m`, `release_hold_s` / `_range_m` | 3 / 6 m/s, 6.5 m, 0.6 m, 3.4 m, 4 s / 14 m | stopping slots around a stopped rider, hold after the bust |
 | `bust_*`, `box_*`, `crash_bust_range_m` | 1.4 m/s · 6 m · 2 s; 3 m/s · 8 m · 3 s; 10 m | how easy a bust is |
 | `roadblock_*` | 300-800 m ahead, 1.6 m gap, max 4 cars | roadblocks |
 | `heli_*` | 150 s fuel, 45 m orbit | helicopter |
@@ -142,11 +166,11 @@ at the start. Six seeds per cell; "running at cap" = neither escaped nor busted 
 
 | archetype                  | start heat | escaped | busted | running at cap | time to escape | time to bust | mean peak heat | mean bonus |
 |---|---|---|---|---|---|---|---|---|
-| arterial sprinter T1 12 m/s | 1 |  33 % |  50 % |  17 % |  57 s | 160 s | 3.0 |   $433 |
-| arterial sprinter T1 12 m/s | 2 |   0 % |  50 % |  50 % |     - |  88 s | 3.8 |      - |
-| arterial sprinter T1 12 m/s | 3 |   0 % |  83 % |  17 % |     - | 172 s | 4.7 |      - |
-| arterial sprinter T1 12 m/s | 4 |   0 % |  50 % |  50 % |     - |  83 s | 4.7 |      - |
-| arterial sprinter T1 12 m/s | 5 |   0 % |  67 % |  33 % |     - | 141 s | 5.0 |      - |
+| arterial sprinter T1 12 m/s | 1 |  33 % |  33 % |  33 % |  57 s | 113 s | 3.2 |   $433 |
+| arterial sprinter T1 12 m/s | 2 |   0 % |  67 % |  33 % |     - | 100 s | 3.7 |      - |
+| arterial sprinter T1 12 m/s | 3 |   0 % |  17 % |  83 % |     - | 146 s | 4.8 |      - |
+| arterial sprinter T1 12 m/s | 4 |   0 % |  50 % |  50 % |     - | 103 s | 4.7 |      - |
+| arterial sprinter T1 12 m/s | 5 |   0 % |  33 % |  67 % |     - | 120 s | 5.0 |      - |
 | arterial sprinter T2 19 m/s | 1 |  67 % |   0 % |  33 % |  49 s |     - | 2.8 |   $492 |
 | arterial sprinter T2 19 m/s | 2 |  50 % |   0 % |  50 % |  77 s |     - | 3.5 |   $658 |
 | arterial sprinter T2 19 m/s | 3 |   0 % |   0 % | 100 % |     - |     - | 5.0 |      - |
@@ -166,7 +190,7 @@ at the start. Six seeds per cell; "running at cap" = neither escaped nor busted 
 | arterial T1, no filtering  | 2 |   0 % | 100 % |   0 % |     - |  40 s | 2.0 |      - |
 | arterial T1, no filtering  | 3 |   0 % | 100 % |   0 % |     - |  33 s | 3.0 |      - |
 | arterial T1, no filtering  | 4 |   0 % | 100 % |   0 % |     - |  37 s | 4.0 |      - |
-| arterial T1, no filtering  | 5 |   0 % | 100 % |   0 % |     - |  37 s | 5.0 |      - |
+| arterial T1, no filtering  | 5 |   0 % | 100 % |   0 % |     - |  39 s | 5.0 |      - |
 | laneway dodger 11 m/s      | 1 | 100 % |   0 % |   0 % |  48 s |     - | 1.0 |   $560 |
 | laneway dodger 11 m/s      | 2 |  67 % |   0 % |  33 % |  49 s |     - | 3.0 |   $565 |
 | laneway dodger 11 m/s      | 3 |   0 % |  33 % |  67 % |     - |  94 s | 4.3 |      - |
@@ -174,9 +198,9 @@ at the start. Six seeds per cell; "running at cap" = neither escaped nor busted 
 | laneway dodger 11 m/s      | 5 |   0 % |   0 % | 100 % |     - |     - | 5.0 |      - |
 | park / trail cutter 10 m/s | 1 |  67 % |   0 % |  33 % |  50 s |     - | 2.7 |   $567 |
 | park / trail cutter 10 m/s | 2 |  33 % |  17 % |  50 % |  56 s | 162 s | 3.8 |   $588 |
-| park / trail cutter 10 m/s | 3 |  17 % |   0 % |  83 % |  47 s |     - | 4.7 |  $1256 |
+| park / trail cutter 10 m/s | 3 |  17 % |  33 % |  50 % |  47 s | 163 s | 4.5 |  $1256 |
 | park / trail cutter 10 m/s | 4 |   0 % |  17 % |  83 % |     - | 222 s | 5.0 |      - |
-| park / trail cutter 10 m/s | 5 |   0 % |  50 % |  50 % |     - | 138 s | 5.0 |      - |
+| park / trail cutter 10 m/s | 5 |   0 % |  33 % |  67 % |     - | 126 s | 5.0 |      - |
 
 (210 pursuits simulated in 276 s)
 
@@ -186,7 +210,10 @@ Reading it:
   from breaking line of sight (corners far enough ahead, laneways, the park), and they come early (heat 1-2) or not
   at all for a rider who keeps to the open road.
 * A slow rider (12.5 m/s) is boxed in and busted in about 40 s if they brake behind the blocking car, and in
-  50-83 % of runs within 240 s if they filter past it on whichever side is free. Faster riders (19 m/s and up) were
+  17-67 % of runs within 240 s if they filter past it on whichever side is free (50-83 % before units were made
+  to brake for a slow rider; mean bust rate over the five T1 rows 60 % -> 40 %. The likely cause, not traced: box
+  cars no longer charge past a rider who has been slowed to a crawl, so a rider who keeps swerving out gets clear
+  more often. Other archetypes: park cutter heat 3 0 -> 33 % busted, heat 5 50 -> 33 %, the rest unchanged). Faster riders (19 m/s and up) were
   never boxed by the scripts: busts for them come from stopping or crashing near a unit.
 * Laneway and park loops are reliable escapes at heat 1-2 and become unreliable from heat 3 (trail bikes at 4+,
   more cars on every exit).
@@ -316,7 +343,7 @@ the client; a server-authoritative wallet would apply them where `escaped` / `bu
 | Script (`godot --headless --path game -s res://tests/…`) | Covers |
 |---|---|
 | `police_logic_test.gd` (21 cases) | every offence and its witness rule, escalation, timers, cover, safehouse, bust rules, shared pursuit, rewards |
-| `police_pursuit_test.gd` (14) | ambient patrols, unit ladder by heat, pacing, laneway stuck / far-end cover / re-acquire, laneway escape, box-in bust, roadblock, trail bikes, helicopter, shared pursuit, no teleport / minimum approach, determinism |
+| `police_pursuit_test.gd` (16) | ambient patrols, unit ladder by heat, pacing, laneway stuck / far-end cover / re-acquire, laneway escape, box-in bust, roadblock, trail bikes, helicopter, shared pursuit, stationary rider (no contact with a moving unit, crawl speed inside 7 m, bust in every case; stopping slots on different sides, no units inside each other), no teleport / minimum approach, determinism |
 | `police_world_test.gd` (4) | NpcWorld ids and records, re-homing across a chunk border, hibernation, re-staffing |
 | `police_hud_test.gd` (3) | PursuitClient + HeatHud in single-player and from MSG_HEAT, scorer / wallet side effects |
 | `police_perf_test.gd` (4) | tick cost, line-of-sight rate, path searches, allocations |
@@ -345,6 +372,11 @@ other jobs were running). No worker thread is used, so the 0.3 ms worker allowan
 * **Path searches are on the main thread**: at most one per tick for the whole force, typically 0.3-2 ms, up to
   5 ms across the 12-block grid. On a full city graph this needs `find_path` on a worker (or a `max_expansions`
   argument) to keep the p99 down.
+* **The stopping slots assume a street.** They are laid out in the lane frame of the rider's car lane; a side slot
+  is only checked against the lane graph (no kerbs, parked cars or props), and a rider stopped off the car network
+  gets the older behaviour (cars hold the mouths, trail bikes pull up 3.5 m short). Units still do not collide
+  with each other: slots keep them apart, but two cars heading for the same stretch of lane can overlap on the way.
+  The front car of a stopped box may stay half a lane to the side (it does not shuffle sideways at standstill).
 * **Units do not avoid civilian traffic or pedestrians.** They yield to riders and queue behind each other; they
   drive through traffic agents. Box-in side cars use the oncoming lane and, with `box_kerb_side`, the kerb edge.
 * **Filtering riders are hard to box**: side cars hang back near junctions so a turning rider passes in front of

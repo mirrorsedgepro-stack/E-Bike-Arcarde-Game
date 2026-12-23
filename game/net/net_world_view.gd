@@ -35,6 +35,13 @@ const NPC_STALE_MS := 4500.0
 @export_range(0, 6) var max_vfx_directors := 2
 @export var remote_vfx_particle_cap := 1500
 @export var remote_vfx_range_scale := 0.6
+## Name tags over remote players: "Name [R|A] Lv N  TITLE". The player's
+## switch is GameSettings key `hud_name_tags` (default on); this export is the
+## scene's own switch (both must be on).
+@export var name_tags := true
+@export var name_tag_full_m := 45.0        ## fully opaque up to here
+@export var name_tag_end_m := 70.0         ## gone from here on
+@export var name_tag_height := 2.15        ## m above the bike origin
 
 var client: NetClient
 ## What drives the view: `client`, or a loopback source (see class comment).
@@ -55,6 +62,9 @@ var _rider_script: GDScript
 var _vfx_script: GDScript
 var _riders: Dictionary = {}           ## id -> rig node
 var _rider_trick: Dictionary = {}      ## id -> last requested trick
+var _tags: Dictionary = {}             ## id -> Label3D
+var _tag_timer := 0.0
+var _tags_on := true
 
 
 func _ready() -> void:
@@ -63,6 +73,10 @@ func _ready() -> void:
 		_rider_script = load(RIDER_SCRIPT) as GDScript
 	if max_vfx_directors > 0 and not _headless and ResourceLoader.exists(VFX_SCRIPT):
 		_vfx_script = load(VFX_SCRIPT) as GDScript
+	var settings := get_node_or_null(^"/root/GameSettings")
+	if settings != null and settings.has_signal(&"changed"):
+		settings.connect(&"changed", _on_setting_changed)
+	_read_tag_setting()
 
 
 func set_client(c: NetClient) -> void:
@@ -72,6 +86,8 @@ func set_client(c: NetClient) -> void:
 		client.npc_snapshot.disconnect(_on_npc_snapshot)
 		client.entities_left.disconnect(_on_entities_left)
 		client.player_loadout.disconnect(_on_player_loadout)
+		client.player_info_changed.disconnect(_on_player_info)
+		client.player_mode_changed.disconnect(_on_player_info)
 		client.radar.disconnect(_on_radar)
 		client.disconnected.disconnect(_on_disconnected)
 	client = c
@@ -81,6 +97,8 @@ func set_client(c: NetClient) -> void:
 		client.npc_snapshot.connect(_on_npc_snapshot)
 		client.entities_left.connect(_on_entities_left)
 		client.player_loadout.connect(_on_player_loadout)
+		client.player_info_changed.connect(_on_player_info)
+		client.player_mode_changed.connect(_on_player_info)
 		client.radar.connect(_on_radar)
 		client.disconnected.connect(_on_disconnected)
 
@@ -142,6 +160,11 @@ func _process(delta: float) -> void:
 		_stale_timer = 0.5
 		_drop_stale(now)
 	frame_advanced.emit(delta)
+	if not _tags.is_empty():
+		_tag_timer -= delta
+		if _tag_timer <= 0.0:
+			_tag_timer = 0.1
+			_fade_tags()
 	if _vfx_script != null:
 		_vfx_timer -= delta
 		if _vfx_timer <= 0.0:
@@ -167,6 +190,7 @@ func _on_bike_snapshot(id: int, snap: NetBikeSnapshot) -> void:
 		bikes[id] = p
 		far_players.erase(id)
 		_attach_rider(p)
+		_attach_tag(p)
 		remote_bike_spawned.emit(p)
 	p.push_snapshot(snap, client.server_time_ms(), client.origin)
 
@@ -229,6 +253,7 @@ func _remove(id: int) -> void:
 			if d.call(&"get_target") == node:
 				d.call(&"set_target", null)
 		bikes.erase(id)
+		_tags.erase(id)
 		_riders.erase(id)
 		_rider_trick.erase(id)
 	else:
@@ -274,7 +299,7 @@ func _drive_riders() -> void:
 		if p == null or not is_instance_valid(rig):
 			continue
 		if rig.has_method(&"apply_remote_state"):
-			rig.call(&"apply_remote_state", p.get_trick_state())    # preferred hook if the rig grows one
+			rig.call(&"apply_remote_state", p.get_remote_state())
 			continue
 		var want: StringName = p.trick if (p.trick_phase == 1 or p.trick_phase == 2) else &""
 		if want != _rider_trick.get(id, &""):
@@ -318,3 +343,97 @@ func _assign_vfx() -> void:
 		var target: Node3D = ranked[i][1] if i < ranked.size() else null
 		if _vfx[i].call(&"get_target") != target:
 			_vfx[i].call(&"set_target", target)
+
+
+# ------------------------------------------------------------- name tags ----
+# One Label3D per remote player (billboard, depth tested, no shadows): the
+# text is built when the roster entry changes, the fade is a quantised alpha
+# at 10 Hz, so a tag costs one small quad and nothing per frame.
+
+## The tag text of a roster entry ("Mia [A] Lv 12  WHEELIE KING"). Level 0 and
+## title 0 (unknown / none) are left out.
+static func name_tag_text(entry: Dictionary) -> String:
+	var text := str(entry.get("name", ""))
+	text += " [%s]" % ("A" if int(entry.get("mode", 0)) == P.MODE_ARCADE else "R")
+	var level := int(entry.get("level", 0))
+	if level > 0:
+		text += " Lv %d" % level
+	var title := P.title_text(int(entry.get("title", 0)))
+	if not title.is_empty():
+		text += "\n" + title.to_upper()
+	return text
+
+
+func get_name_tag(id: int) -> Label3D:
+	return _tags.get(id)
+
+
+func _attach_tag(p: RemoteBikeProxy) -> void:
+	if p.is_npc or client == null:
+		return
+	var tag := Label3D.new()
+	tag.name = "NameTag"
+	tag.billboard = BaseMaterial3D.BILLBOARD_ENABLED
+	tag.shaded = false
+	tag.double_sided = false
+	tag.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	tag.gi_mode = GeometryInstance3D.GI_MODE_DISABLED
+	tag.font_size = 40
+	tag.outline_size = 10
+	tag.pixel_size = 0.0045
+	tag.line_spacing = -6.0
+	tag.texture_filter = BaseMaterial3D.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS
+	tag.position = Vector3(0.0, name_tag_height, 0.0)
+	tag.visible = false
+	tag.text = name_tag_text(client.roster.get(p.entity_id, {}))
+	p.add_child(tag)
+	_tags[p.entity_id] = tag
+
+
+func _refresh_tags() -> void:
+	if client == null:
+		return
+	for id: int in _tags:
+		var tag: Label3D = _tags[id]
+		var text := name_tag_text(client.roster.get(id, {}))
+		if tag.text != text:
+			tag.text = text
+		var p: RemoteBikeProxy = bikes.get(id)
+		if p != null:
+			p.player_name = str((client.roster.get(id, {}) as Dictionary).get("name", p.player_name))
+
+
+func _on_player_info(_id: int = 0, _level: int = 0, _title: int = 0) -> void:
+	_refresh_tags()
+
+
+func _read_tag_setting() -> void:
+	var settings := get_node_or_null(^"/root/GameSettings")
+	var v: Variant = settings.call(&"get_value", "hud_name_tags") if settings != null and settings.has_method(&"get_value") else null
+	_tags_on = v if v is bool else true
+
+
+func _on_setting_changed(key: String) -> void:
+	if key == "hud_name_tags":
+		_read_tag_setting()
+		_fade_tags()
+
+
+func _fade_tags() -> void:
+	var cam := get_viewport().get_camera_3d() if is_inside_tree() else null
+	var on := name_tags and _tags_on and cam != null
+	var eye := cam.global_position if cam != null else Vector3.ZERO
+	var span := maxf(name_tag_end_m - name_tag_full_m, 0.1)
+	for id: int in _tags:
+		var tag: Label3D = _tags[id]
+		var p: RemoteBikeProxy = bikes.get(id)
+		if not on or p == null or not p.visible:
+			tag.visible = false
+			continue
+		var d := eye.distance_to(p.global_position)
+		# 8 alpha steps: the label mesh is rebuilt only when the step changes.
+		var a := snappedf(clampf((name_tag_end_m - d) / span, 0.0, 1.0), 0.125)
+		tag.visible = a > 0.0
+		if a > 0.0 and not is_equal_approx(tag.modulate.a, a):
+			tag.modulate.a = a
+			tag.outline_modulate.a = a

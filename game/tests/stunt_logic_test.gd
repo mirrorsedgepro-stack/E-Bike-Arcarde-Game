@@ -72,6 +72,18 @@ class FakeRider:
 	func get_trick_state() -> Dictionary:
 		return state
 
+	## RiderRig.get_stance_state(): the wheelie stance being held.
+	var stance := {"id": &"", "mirror": false, "phase": 0, "extension": 0.0, "hold_time": 0.0, "time": 0.0}
+
+	func get_stance_state() -> Dictionary:
+		return stance
+
+	func hold_stance(id: StringName, held: float = 1.0) -> void:
+		stance.id = id
+		stance.phase = 2 if id != &"" else 0
+		stance.extension = 1.0 if id != &"" else 0.0
+		stance.hold_time = held if id != &"" else 0.0
+
 	func pose(trick: StringName, phase: int, extension: float, hold: float = 0.0) -> void:
 		var was: StringName = state.trick
 		state.trick = trick
@@ -142,7 +154,7 @@ func _main() -> void:
 		"frontflip_double", "whip", "spin_360", "scrub", "landing_sketchy", "flicker",
 		"flicker_in_wheelie", "trick_completed", "trick_bail", "rider_bail_signal",
 		"slides", "near_miss", "twelve_oclock", "leg_tricks", "grinds", "combo_finisher",
-		"combo_variety_and_staleness", "bank_cash", "crash_forfeits",
+		"style_stances", "combo_variety_and_staleness", "bank_cash", "crash_forfeits",
 		"phase3_hooks", "stats_persist", "hud_smoke",
 	]:
 		_fresh()
@@ -375,6 +387,76 @@ func _case_contract() -> void:
 			and s.active is Array and s.last_banked is int, "get_state() value types")
 	_check(s.combo_score == 0 and is_equal_approx(s.multiplier, 1.0), "idle state is not zero / x1")
 	_check(_rider == null, "case expects no rider")   # scorer ran _fresh() without one
+
+
+## Wheelie stances are low-pay style on the wheelie seconds (M_style).
+func _case_style_stances() -> void:
+	var tune := _scorer.catalog.tuning
+	_add_rider()
+	_step(2)
+	_check(tune.style_modifiers.size() == 5 and is_equal_approx(tune.style_multiplier_max(), 1.25), "style table: %s" % [tune.style_modifiers])
+	# The whole wheelie in a seat stander: 4 s x 25 XP/s x 1.5 (realistic) x 1.25.
+	_rider.hold_stance(&"seat_stander")
+	_wheelie(4.0, 10.0, 60.0)
+	_rider.hold_stance(&"")
+	var xp := _xp(&"wheelie")
+	_check(xp > 150.0 * 1.22 and xp <= 150.0 * 1.25 + 0.5, "seat-stander wheelie paid %.1f XP (plain 150, x1.25 = 187.5)" % xp)
+	var detail: Dictionary = _scored[0][2] if not _scored.is_empty() else {}
+	_check(detail.get("style_id", &"") == &"seat_stander" and float(detail.get("style", 1.0)) > 1.22 and float(detail.get("style_seconds", 0.0)) > 3.5,
+			"style detail: %s / %s / %s" % [detail.get("style_id"), detail.get("style"), detail.get("style_seconds")])
+	_check(float((detail.get("breakdown", {}) as Dictionary).get("style", 1.0)) > 1.22, "breakdown has no style factor")
+	_check(_scorer.get_state().style == 1.0 and _scorer.get_state().style_id == &"", "live style after the wheelie: %s" % _scorer.get_state().style)
+
+	# Half of it in a foot drag: time-weighted, 1 + 0.10 x 2 / 4.
+	_fresh()
+	_add_rider()
+	_step(2)
+	var t := _bike.telemetry
+	_bike.linear_velocity = Vector3(0.0, 0.0, -10.0)
+	t.speed = 10.0
+	t.forward_speed = 10.0
+	t.front_grounded = false
+	t.pitch_angle = deg_to_rad(60.0)
+	_seconds(2.0)
+	_rider.hold_stance(&"foot_drag")
+	_seconds(1.0)
+	_check(is_equal_approx(_scorer.get_state().style, 1.10) and _scorer.get_state().style_id == &"foot_drag", "live style while dragging a foot: %s" % _scorer.get_state().style)
+	_seconds(1.0)
+	_rider.hold_stance(&"")
+	t.front_grounded = true
+	t.pitch_angle = 0.0
+	_seconds(0.3)
+	_near(_xp(&"wheelie"), 150.0 * 1.05, 1.0, "half a wheelie in a foot drag")
+
+	# A stance that was only just taken (below style_min_hold_s) pays nothing.
+	_fresh()
+	_add_rider()
+	_step(2)
+	_rider.hold_stance(&"side_saddle", tune.style_min_hold_s * 0.5)
+	_wheelie(4.0, 10.0, 60.0)
+	_rider.hold_stance(&"")
+	_near(_xp(&"wheelie"), 150.0, 1.0, "wheelie under a stance not yet held")
+	# An unknown stance id is no style.
+	_fresh()
+	_add_rider()
+	_step(2)
+	_rider.hold_stance(&"handstand")
+	_wheelie(4.0, 10.0, 60.0)
+	_rider.hold_stance(&"")
+	_near(_xp(&"wheelie"), 150.0, 1.0, "wheelie under an unknown stance")
+	# Style left over from a wheelie never reaches another kind of stunt.
+	_fresh()
+	_add_rider()
+	_step(2)
+	_rider.hold_stance(&"seat_stander")
+	_rail(true)
+	_grind_for(2.0)
+	_rail(false)
+	_seconds(1.0)
+	_rider.hold_stance(&"")
+	for e: Array in _scored:
+		_check(not (e[2] as Dictionary).has("style"), "%s took a style multiplier" % e[0])
+	_check(_scored_count(&"grind_5050") == 1, "the 50-50 of the style case was not scored (%s)" % [_scored])
 
 
 func _case_wheelie() -> void:

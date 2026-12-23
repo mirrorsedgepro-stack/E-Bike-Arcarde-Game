@@ -24,6 +24,10 @@ const PARTS: PackedStringArray = ["Frame", "Fork", "ForkLower", "FrontWheel", "R
 @export var hide_placeholder := true
 ## Multiplied into materials the model's json flags as tintable. White = as authored.
 @export var tint := Color.WHITE: set = set_tint
+## Hand-tuned rider mounts in the model frame ({grip_left: [x, y, z], ...,
+## seat, tail, peg_left, peg_right}); they replace the measured ones in the
+## model's json (BikeData.MODEL_BIKES carries them per roster bike).
+var mounts_override: Dictionary = {}
 
 var info: Dictionary = {}
 
@@ -37,6 +41,8 @@ var _steer_point := Vector3.ZERO
 var _steer_axis := Vector3.UP
 var _swing_pivot := Vector3.ZERO
 var _tint_materials: Array[BaseMaterial3D] = []
+var _mounts: RiderMounts
+var _mount_timer := 0.0
 
 
 static func model_dir(id: String) -> String:
@@ -111,8 +117,12 @@ func get_triangle_count(lod := 0) -> int:
 func get_rider_mounts() -> RiderMounts:
 	if not _loaded:
 		return null
+	if _mounts != null:
+		return _mounts      # one instance, so a RiderRig can tell it already has it
 	var m := RiderMounts.new()
-	var src: Dictionary = info.get("mounts", {})
+	var src: Dictionary = (info.get("mounts", {}) as Dictionary).duplicate()
+	for key: Variant in mounts_override:
+		src[str(key)] = mounts_override[key]
 	m.grip_left = _frame_offset + _v3(src.get("grip_left"))
 	m.grip_right = _frame_offset + _v3(src.get("grip_right"))
 	m.peg_left = _frame_offset + _v3(src.get("peg_left"))
@@ -122,7 +132,23 @@ func get_rider_mounts() -> RiderMounts:
 	m.steer_pivot = _frame_offset + _steer_point
 	m.steer_axis = _steer_axis
 	m.grips_follow_front_axle = not _parts.has("ForkLower")
+	_mounts = m
 	return m
+
+
+## Re-seats the model on the bike after its spec changed (wheel rest
+## positions moved) and re-derives the rider mounts.
+func refit() -> void:
+	if not _loaded:
+		return
+	var old := _mounts
+	_mounts = null
+	_place_frame()
+	if _bike != null:
+		BikeVisuals.release_mounts(_bike, old)
+		BikeVisuals.push_mounts(_bike, get_rider_mounts())
+		if _bike.has_method(&"get_wheel_transform"):
+			apply_pose(_bike.get_wheel_transform(0), _bike.get_wheel_transform(1), _bike.get_steer_angle())
 
 
 func set_tint(value: Color) -> void:
@@ -158,11 +184,16 @@ func apply_pose(front: Transform3D, rear: Transform3D, steer: float) -> void:
 		(_parts["Swingarm"] as Node3D).transform = Transform3D(Basis(Vector3.RIGHT, -angle), pivot)
 
 
-func _process(_delta: float) -> void:
+func _process(delta: float) -> void:
 	if _loaded and _bike != null and _bike.has_method(&"get_wheel_transform"):
 		apply_pose(_bike.get_wheel_transform(0), _bike.get_wheel_transform(1), _bike.get_steer_angle())
 		if hide_placeholder:
 			_hide_placeholder()
+		_mount_timer -= delta
+		if _mount_timer <= 0.0 and (_mounts != null or not mounts_override.is_empty()):
+			# Roster bike: keep the RiderRig on the tuned mounts (it may be added after us).
+			_mount_timer = 0.25
+			BikeVisuals.push_mounts(_bike, get_rider_mounts())
 
 
 func _load() -> void:
@@ -218,6 +249,8 @@ func _load() -> void:
 		_apply_spec()
 	_place_frame()
 	set_tint(tint)
+	if _bike != null and not has_meta(BikeVisuals.MANAGED):
+		BikeVisuals.refresh(_bike)      # added by hand: the procedural bike steps aside
 	if _bike != null and _bike.has_method(&"get_wheel_transform"):
 		apply_pose(_bike.get_wheel_transform(0), _bike.get_wheel_transform(1), _bike.get_steer_angle())
 
@@ -266,8 +299,13 @@ func _hide_placeholder() -> void:
 
 
 func _exit_tree() -> void:
+	if _loaded and _bike != null and is_instance_valid(_bike):
+		BikeVisuals.release_mounts(_bike, _mounts)
 	if _loaded and hide_placeholder and _bike != null:
 		_set_placeholder_visible(true)
+	if _loaded and _bike != null and is_instance_valid(_bike) and not has_meta(BikeVisuals.MANAGED) and _bike.is_inside_tree():
+		_loaded = false
+		BikeVisuals.refresh.call_deferred(_bike)
 
 
 # PlayerBike names its placeholder root "Visual"; after a rebuild() the new one

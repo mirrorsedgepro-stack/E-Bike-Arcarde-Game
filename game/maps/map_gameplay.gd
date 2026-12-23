@@ -90,6 +90,7 @@ func _ready() -> void:
 	ride_controls.setup(bike, session.rider_input, session.chase_camera, session.world,
 			String(session.map_def.id) if session.map_def != null else "map", handling,
 			func() -> bool: return living != null and living.is_online())
+	ShellRide.attach(session, self)    # settings / garage / map rows of the pause menu, ride map, HUD toggles
 
 
 # The living city (docs/INTEGRATION.md). Maps without sim data stay as they were.

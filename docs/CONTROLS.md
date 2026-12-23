@@ -34,7 +34,7 @@ player's remaps on top. Controller bindings are fixed.
 | Jump / bunny hop / rail pop-off | Alt, middle click | the bike's `crouch` input: hold to preload, release to hop. On press it also calls `request_pop_off()` on nodes in group `grind_controller` (if any) |
 | Stunt modifier (hold) | F, left click | |
 | Air tricks (modifier +, airborne) | 1 One-Footer · 2 No-Footer · 3 Nac-Nac · 4 Superman · 5 Can-Can · 6 Seat-Grab · 7 Heel Clicker | steering left = mirrored variant |
-| Wheelie stances (modifier +, front wheel up) | 1 Foot Drag · 2 Knee Knock (second tap within 0.6 s: Knee-to-Knee Hop) · 3 Side Saddle · 4 Seat Stander | inputs only, see below |
+| Wheelie stances (modifier +, front wheel up) | 1 Foot Drag · 2 Knee Knock (second tap within 0.6 s: Knee-to-Knee Hop) · 3 Side Saddle · 4 Seat Stander | `RiderRig.request_stance(id, mirror)`; held while the key is down, see below |
 | Leg out (modifier +, on the ground) | Q / E | |
 | Power map up / down / cycle | X / Z / Tab | Eco, Street, Race, Full |
 | Regen | ] / [ | |
@@ -43,6 +43,7 @@ player's remaps on top. Controller bindings are fixed.
 | Look back | V | |
 | Photo / drone camera | P | W A S D fly, Q / E down / up, Shift ×4, wheel FOV |
 | Spot Builder | B | see below |
+| Map | M | minimap bottom right, M for the full map (maps with roads) |
 | Reset / back to spawn | R / Backspace | |
 | Garage / next bike | G / N | |
 | Handling toggle, LAN browser, debug overlay | H, F2, F3 | |
@@ -66,19 +67,53 @@ and wheelie stances (1–4), rider weight and modifier actions (Q / E), riding a
 builder keys (G, Tab, Z / X, mouse buttons). The remap screen refuses anything else
 until you pick Replace or Cancel.
 
-### Stunts with nothing behind the input yet
+### Wheelie stances, peg snap and pop-off
 
 The rider trick library has seven air tricks (one_footer, no_footer, can_can,
-nac_nac, heel_clicker, superman, seat_grab); those work. Registered and routed but
-**not implemented by the rider today**:
+nac_nac, heel_clicker, superman, seat_grab) and five wheelie stances.
 
-* wheelie stances `foot_drag`, `knee_knock`, `knee_to_knee_hop`, `side_saddle`, `seat_stander`
-  (actions `stance_*`). They go through one hook, `RiderInput.request_stance(rider, id, mirror)`,
-  which calls `rider.request_stance(id, mirror)` if the rig has it, else
-  `rider.request_trick(id, mirror)` if its library knows the id, else nothing;
-  `RiderInput.stance_requested(id, mirror, handled)` always fires.
-* "auto peg snap in Arcade" for air tricks: nothing in the rider API to drive.
-* rail pop-off: only the duck-typed `request_pop_off()` call above.
+* Wheelie stances `foot_drag`, `knee_knock`, `knee_to_knee_hop`, `side_saddle`, `seat_stander`
+  (actions `stance_*`) go through one hook, `RiderInput.request_stance(rider, id, mirror)`,
+  which calls `RiderRig.request_stance(id, mirror)`; `RiderInput.stance_requested(id, mirror, handled)`
+  always fires. The rig takes a stance only while the front wheel is up and the rear wheel is on the
+  ground. Hold the key to hold the pose (a tap shows it for its minimum hold); it also lets go by itself
+  when the front wheel comes down, on a jump or a crash. Steering left when pressing gives the mirrored
+  side. A stance moves the rider's weight a few centimetres (so the balance point shifts a little) and
+  adds a small style multiplier to the wheelie seconds ridden in it. Poses, numbers and API:
+  `game/rider/README.md`, "Wheelie stances".
+* Auto peg snap: in **Arcade** an air trick still held about 0.3 s before the wheels touch down is put
+  away automatically - feet and hands are back in time, the trick counts, no bail. In **Realistic**
+  nothing snaps: let go before the landing or be thrown off.
+* Rail pop-off: the jump key calls the duck-typed `request_pop_off()` on the grind controller (above).
+  On a rail the rider takes the 50-50 / feeble / smith posture of the grind by itself; there is no
+  input for it.
+
+### Bike feel: launch, stoppie, air control, kerbs (native core v3)
+
+* **Power maps and the front wheel.** Eco, Street and Race hold the front wheel down by themselves:
+  torque fades as the bike's pitch above the ground under the rear wheel goes through a window (Eco
+  4..12 deg, Street 6..20, Race 26..54). On the tier 4 bike a pinned throttle in Street now tops out
+  at about 11 deg of lift (it looped out in 0.66 s before). Leaning back asks for the wheelie and
+  moves the window up (Street 24..52 deg: it holds about 44 deg), Race with the weight back and Full
+  in any posture still loop out if you keep it pinned. Telemetry `lift_control` (0..1) says how much
+  torque the map is taking away; nothing shows it on the HUD yet.
+* **Stoppie.** The front brake alone is not enough below about 0.85 of the lever (the keyboard's
+  virtual lever stops at 0.72): lean forward first, then brake. Weight forward + 0.72..0.80 lever
+  lifts the rear a few degrees at 50 km/h on the tier 4 bike; weight forward + more than 0.85, or the
+  full lever without it, goes over the bars. Brake force and weight transfer were checked and left
+  alone (about 1 g peak, rear wheel light from 0.9 g).
+* **In the air (Realistic).** The body stick turns the bike against the rider (momentum is conserved:
+  let go and it comes back): back / forward up to 35 deg of pitch between the two, side up to 90 deg
+  of roll, the bars 45 deg of yaw. Throttle spins the rear wheel up and lifts the nose, the rear
+  brake drops it. Crouch tucks the rider: a rotation already there gets about 20 % faster. Feet or
+  hands off the bike cut the authority. Flips come from the lip (weight back / forward before it),
+  not from the stick in the air.
+* **In the air (Arcade).** Stick back / forward flips the bike (6.2 rad/s), the bars spin it flat
+  (5.6 rad/s), the side stick lays it over (80 deg); let go and it levels out along the flight path.
+* **Kerbs.** A kerb up to 0.6 of the wheel radius is rolled over from 20 deg of approach angle and
+  more. Shallower than that the tyre's sidewall rides along the face: the bike is pushed away, the
+  bars get a kick, the pad knocks (`kerb_strike_count` / `kerb_strike_speed` / `kerb_strike_side` /
+  `kerb_contact` in the telemetry) and it either deflects or climbs. Anything taller stays a wall.
 
 ## Virtual analog layer
 
@@ -148,6 +183,9 @@ the head and helmet shell are clipped; nothing on the rider is hidden or re-laye
 and the helmet peak can show at the top edge. Free look: mouse, or hold R3 and point
 the right stick (rider weight is cut while R3 is held - the one change on the pad).
 
+All riding views get a short shake on hard touchdowns, kerb strikes and crashes and up to 4 deg of
+extra field of view in the air (`ChaseCamera.shake_gain`, `shake_max_deg`, `air_fov`; 0 turns it off).
+
 Drone camera (P): free flight, no collision. Offline it pauses the scene tree;
 online nothing pauses and the rider's inputs are zeroed instead.
 
@@ -171,14 +209,13 @@ restored when the map starts (not in headless runs or with `--no-spots`). Solids
 a `StaticBody3D` on the world layer with the `surface` meta and a trimesh of the
 drawn triangles.
 
-Rails: `game/grind/grind_rail.gd` did not exist when this was written, so rails are
-created by `SpotCatalog.make_rail()`, which picks at run time, in order:
-`res://grind/grind_rail.gd`, `res://stunts/grind_rail.gd` (today's `GrindRail`, so the
-scorer detects grinds on them now), plain `Path3D`. In every case the node is in group
-`grind_rail`, carries the `Curve3D`, and gets `rail_id`, `spot_id`, `material_type`,
-`kind`, `difficulty_tier` as properties where the class has them and as node metadata
-where it does not. The tube, posts and static collision are built by the catalogue;
-no rail physics here.
+Rails: `SpotCatalog.make_rail()` creates a `GrindRail3D` (`game/grind/grind_rail_3d.gd`)
+for every rail piece and for both top edges of the ledge. It is in group `grind_rail`,
+carries `rail_id`, `spot_id`, `material_type`, `kind`, `difficulty_tier`, and registers
+itself in `GrindRailIndex` when the piece enters the world, so the bike's
+`GrindController` can grind it at once. The kinked rail is fed as points every 0.5 m
+along its curve (kinks kept). The tube, posts and static collision are built by the
+catalogue (the body is in group `grind_solid`); the grind physics is `game/grind`'s.
 
 ### Not replicated
 

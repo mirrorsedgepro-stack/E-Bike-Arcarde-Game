@@ -127,6 +127,7 @@ func _run() -> void:
 	await _ticks(5)
 	await _case_flat_bar()
 	await _case_friction()
+	await _case_waxed_pegs()
 	await _case_down_rail()
 	await _case_kinked()
 	await _case_balance()
@@ -201,6 +202,45 @@ func _case_friction() -> void:
 			"friction ordering wrong: %s" % [dist])
 	_report.append("friction, entry 8.0 m/s on a level rail, slide to stall: stainless %.1f m, painted steel %.1f m, waxed concrete %.1f m"
 			% [dist[&"stainless"], dist[&"painted_steel"], dist[&"waxed_concrete"]])
+
+
+## Waxed stunt pegs: the one friction hook, set by the garage's part application.
+func _case_waxed_pegs() -> void:
+	print("waxed pegs")
+	_check(is_equal_approx(_ctl.get_part_friction_multiplier(), 1.0), "stock multiplier is %.2f" % _ctl.get_part_friction_multiplier())
+	var dist := {}
+	for waxed: bool in [false, true]:
+		_clear_rails()
+		_ctl.mode_override = 1
+		_ctl.reseed(7)
+		# What Garage.apply_to_bike() does with the build's flags.
+		var garage := Garage.new()
+		garage.apply_part_flags(_bike, {&"waxed_pegs": waxed, &"stunt_pegs": true})
+		garage.free()
+		_check(is_equal_approx(_ctl.get_part_friction_multiplier(), PartData.WAXED_PEG_GRIND_FRICTION if waxed else 1.0),
+				"waxed %s: controller multiplier %.2f" % [waxed, _ctl.get_part_friction_multiplier()])
+		_rail([Vector3(0, RAIL_Y, -5), Vector3(0, RAIL_Y, -125)], &"waxed_concrete")
+		await _launch(Vector3(0.1, RAIL_Y + 0.1, -5.5), Vector3(0, 0, -1), Vector3(0.0, -0.2, -8.0))
+		await _wait_end(25.0)
+		_check(_ended.size() == 1 and _ended[0][1] == &"stall", "waxed %s: expected a stall, got %s" % [waxed, _ended])
+		dist[waxed] = float(_ended[0][0].distance_m) if _ended.size() == 1 else 0.0
+	# mu 0.22 -> 0.132: the slide is roughly 1 / 0.6 as long (drag takes a little off).
+	var ratio: float = dist[true] / maxf(dist[false], 0.01)
+	_check(ratio > 1.4 and ratio < 1.75, "waxed pegs slid %.1f m vs %.1f m (x%.2f, expected about x1.6)" % [dist[true], dist[false], ratio])
+	# A controller added after the build was applied reads the flags the garage left on the bike.
+	_bike.set_meta(&"garage_flags", {&"waxed_pegs": true})
+	var late := GrindController.new()
+	late.enabled = false
+	_bike.add_child(late)
+	_check(is_equal_approx(late.get_part_friction_multiplier(), PartData.WAXED_PEG_GRIND_FRICTION), "late controller multiplier %.2f" % late.get_part_friction_multiplier())
+	late.free()
+	_bike.remove_meta(&"garage_flags")
+	_ctl.set_part_friction_multiplier(1.0)
+	_ctl.set_part_friction_multiplier(99.0)
+	_check(_ctl.get_part_friction_multiplier() <= 2.0, "multiplier not clamped")
+	_ctl.set_part_friction_multiplier(1.0)
+	_report.append("waxed pegs (x%.2f friction) on waxed concrete, entry 8.0 m/s: %.1f m stock -> %.1f m" % [
+			PartData.WAXED_PEG_GRIND_FRICTION, dist[false], dist[true]])
 
 
 func _case_down_rail() -> void:

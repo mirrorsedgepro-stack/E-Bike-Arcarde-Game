@@ -83,6 +83,36 @@ class FakeBike:
 		telemetry["rear_grounded"] = true
 
 
+## FakeBike with the stance / grind / handling hooks of the real bike:
+## set_stance_offset(), get_grind_state(), a spec with an `assist` section.
+class FeelBike:
+	extends FakeBike
+	var stance_offset := Vector3.ZERO
+	var stance_calls := 0
+	var grind := {"grinding": false, "stance": &"fifty_fifty", "roll_error_deg": 0.0}
+	var handling := HandlingMode.REALISTIC
+
+	func set_stance_offset(offset: Vector3) -> void:
+		stance_offset = offset
+		stance_calls += 1
+
+	func get_grind_state() -> Dictionary:
+		return grind
+
+	func get_spec() -> Dictionary:
+		return { "name": "fake", "rider": { "mass": 78.0 }, "geo": { "wheelbase": 1.26, "com_height": 0.62 },
+			"assist": HandlingMode.assist(handling) }
+
+	## Front wheel up at `pitch` rad, rear wheel on the ground.
+	func wheelie(pitch: float, speed := 8.0) -> void:
+		ride(0, speed)
+		telemetry["pitch_angle"] = pitch
+		telemetry["front_grounded"] = false
+		telemetry["rider_offset"] = Vector3(0.0, 0.0, 0.12)
+		# The bike node sits at the centre of mass, 0.62 m above the ground.
+		telemetry["rear_contact_point"] = global_transform * Vector3(0.0, -0.62, 0.58)
+
+
 ## The bike as it is before the core stream lands: no feet_off / hands_off /
 ## leg_out, no steering or wheel queries, no crashed signal.
 class BareBike:
@@ -161,6 +191,11 @@ func _run() -> void:
 	_test_rig_trick_and_landing()
 	_test_rig_leg_out()
 	_test_rig_bare_bike()
+	_test_stance_controller()
+	_test_rig_stances()
+	_test_rig_limb_state()
+	await _test_rig_peg_snap()
+	_test_rig_grind_stance()
 	_test_input()
 	await _test_ragdoll()
 	_test_performance()
@@ -1181,6 +1216,545 @@ func _test_performance() -> void:
 		per_tick, per_tick_trick, per_tick * 2.0 / 16667.0 * 100.0])
 	_check(per_tick < 400.0, "rig tick costs %.0f us" % per_tick)
 	bike.queue_free()
+
+
+# ----------------------------------------------------------------- stances --
+
+class StanceLog:
+	extends RefCounted
+	var started: Array = []
+	var ended: Array = []
+	var snaps: Array = []
+
+	func on_started(id: StringName, mirror: bool) -> void:
+		started.append([id, mirror])
+
+	func on_ended(id: StringName, hold: float, reason: StringName) -> void:
+		ended.append([id, hold, reason])
+
+	func on_snapped(id: StringName, ttg: float) -> void:
+		snaps.append([id, ttg])
+
+
+func _step_stance(sc: StanceController, seconds: float, in_wheelie: bool, airborne := false) -> void:
+	for i in maxi(roundi(seconds / DT), 1):
+		sc.update(DT, in_wheelie, airborne)
+
+
+func _test_stance_controller() -> void:
+	_case = "stance controller"
+	var lib := StanceLibrary.new()
+	_check(StanceLibrary.WHEELIE_IDS.size() == 5 and StanceLibrary.GRIND_IDS.size() == 3, "stance id lists")
+	for id: StringName in StanceLibrary.WHEELIE_IDS:
+		var def := lib.get_stance(id)
+		_check(def != null and lib.has_stance(id) and not lib.has_grind_stance(id), "%s missing from the library" % id)
+		if def == null:
+			continue
+		var off := def.com_offset
+		_check(off.length() >= 0.02 and absf(off.x) <= 0.08 and absf(off.y) <= 0.08 and absf(off.z) <= 0.08,
+				"%s: com_offset %s is not a small shift (2-8 cm)" % [id, off])
+		_check(def.bike_feet_off > 0.0 and def.bike_feet_off <= 1.0 and def.bike_hands_off == 0.0, "%s: bike feet_off %.2f" % [id, def.bike_feet_off])
+		_check(def.feet_off_count() >= 1 and def.hands_off_count() == 0, "%s: limbs off %d feet %d hands" % [id, def.feet_off_count(), def.hands_off_count()])
+		var m := lib.get_stance(id, true)
+		_check(is_equal_approx(m.com_offset.x, -off.x) and is_equal_approx(m.com_offset.y, off.y), "%s mirrored com_offset %s" % [id, m.com_offset])
+		_check(m.limb_off[TrickDef.Limb.FOOT_L] == def.limb_off[TrickDef.Limb.FOOT_R], "%s mirrored limbs" % id)
+	# Consistent with the pose: side saddle shifts sideways, the stander up and
+	# back, the dragging foot down and back.
+	_check(lib.get_stance(&"side_saddle").com_offset.x > 0.03, "side_saddle is not a lateral shift")
+	_check(lib.get_stance(&"seat_stander").com_offset.y > 0.03 and lib.get_stance(&"seat_stander").com_offset.z > 0.0, "seat_stander is not up / back")
+	_check(lib.get_stance(&"foot_drag").com_offset.y < 0.0 and lib.get_stance(&"foot_drag").com_offset.z > 0.0, "foot_drag is not down / back")
+	_check(lib.get_stance(&"foot_drag").feet_off_count() == 1 and is_equal_approx(lib.get_stance(&"foot_drag").bike_feet_off, 0.5), "foot_drag = one foot off")
+	for id: StringName in StanceLibrary.GRIND_IDS:
+		var def := lib.get_stance(id)
+		_check(def != null and def.grind and lib.has_grind_stance(id) and not lib.has_stance(id), "grind stance %s" % id)
+		_check(def != null and def.feet_off_count() + def.hands_off_count() == 0, "grind stance %s takes a limb off" % id)
+
+	var sc := StanceController.new(lib)
+	var log := StanceLog.new()
+	sc.stance_started.connect(log.on_started)
+	sc.stance_ended.connect(log.on_ended)
+	_check(not sc.request(&"backflip", false, true), "unknown stance accepted")
+	_check(not sc.request(&"feeble", false, true), "a grind stance was accepted as a wheelie stance")
+	_check(not sc.request(&"foot_drag", false, false), "stance accepted without a wheelie")
+	_step_stance(sc, 0.2, true)
+	_check(sc.phase == StanceController.Phase.IDLE and log.started.is_empty(), "refused stance started anyway")
+
+	# Enter, hold, release.
+	var def := lib.get_stance(&"foot_drag")
+	_check(sc.request(&"foot_drag", false, true), "foot_drag refused in a wheelie")
+	_step_stance(sc, DT, true)
+	_check(sc.phase == StanceController.Phase.ENTERING and log.started == [[&"foot_drag", false]], "did not start: %s" % [log.started])
+	_step_stance(sc, def.extend_time + 0.02, true)
+	_check(sc.phase == StanceController.Phase.HELD and is_equal_approx(sc.extension, 1.0), "not held after extend_time (phase %d)" % sc.phase)
+	_check(is_equal_approx(sc.feet_off(), 0.5) and sc.com_offset().is_equal_approx(def.com_offset), "held outputs: feet_off %.2f offset %s" % [sc.feet_off(), sc.com_offset()])
+	_step_stance(sc, 1.0, true)
+	var st := sc.get_state()
+	_check(st.id == &"foot_drag" and st.phase == 2 and st.hold_time > 0.95 and st.time > st.hold_time and not st.mirror, "state while held: %s" % st)
+	sc.release()
+	_step_stance(sc, def.return_time + 0.05, true)
+	_check(sc.phase == StanceController.Phase.IDLE and sc.get_state().id == &"", "did not return after release")
+	_check(log.ended.size() == 1 and log.ended[0][0] == &"foot_drag" and log.ended[0][2] == &"released" and log.ended[0][1] > 0.95, "stance_ended: %s" % [log.ended])
+	_check(sc.com_offset() == Vector3.ZERO and sc.feet_off() == 0.0, "outputs not zero when idle")
+
+	# A tap still shows the stance for min_hold.
+	log.ended.clear()
+	sc.request(&"seat_stander", false, true)
+	sc.release()
+	def = lib.get_stance(&"seat_stander")
+	_step_stance(sc, def.extend_time + def.min_hold * 0.5, true)
+	_check(sc.phase == StanceController.Phase.HELD, "tap: not held through min_hold (phase %d)" % sc.phase)
+	_step_stance(sc, def.min_hold * 0.5 + def.return_time + 0.06, true)
+	_check(sc.phase == StanceController.Phase.IDLE and log.ended.size() == 1, "tap: did not finish")
+	if log.ended.size() == 1:
+		_check(absf(float(log.ended[0][1]) - def.min_hold) < 0.03, "tap: held %.2f s, min_hold %.2f" % [log.ended[0][1], def.min_hold])
+
+	# The wheelie ends: a short bounce is forgiven, a real touchdown lets go.
+	log.ended.clear()
+	sc.request(&"side_saddle", false, true)
+	_step_stance(sc, 0.8, true)
+	_step_stance(sc, sc.wheelie_grace * 0.6, false)
+	_check(sc.phase == StanceController.Phase.HELD, "a bounce shorter than the grace ended the stance")
+	_step_stance(sc, 0.1, true)
+	_step_stance(sc, sc.wheelie_grace + 0.03, false)
+	_check(sc.phase == StanceController.Phase.EXITING, "front wheel down: phase %d" % sc.phase)
+	_step_stance(sc, 0.6, false)
+	_check(sc.phase == StanceController.Phase.IDLE and log.ended.size() == 1 and log.ended[0][2] == &"wheelie_ended", "wheelie end: %s" % [log.ended])
+	# Leaving the ground lets go at once, twice as fast.
+	log.ended.clear()
+	sc.request(&"side_saddle", false, true)
+	_step_stance(sc, 0.8, true)
+	_step_stance(sc, DT, false, true)
+	_check(sc.phase == StanceController.Phase.EXITING, "airborne: no immediate exit")
+	_step_stance(sc, lib.get_stance(&"side_saddle").return_time * 0.5 + 0.03, false, true)
+	_check(sc.phase == StanceController.Phase.IDLE, "airborne: the limbs were not back in half the return time")
+
+	# Second request of the held stance releases it; another id replaces it.
+	log.started.clear()
+	log.ended.clear()
+	sc.request(&"knee_knock", false, true)
+	_step_stance(sc, 0.8, true)
+	_check(sc.request(&"knee_knock", false, true), "second request refused")
+	_step_stance(sc, 0.6, true)
+	_check(sc.phase == StanceController.Phase.IDLE and log.ended.size() == 1 and log.ended[0][2] == &"released", "second request did not release: %s" % [log.ended])
+	log.started.clear()
+	log.ended.clear()
+	sc.request(&"foot_drag", false, true)
+	_step_stance(sc, 0.8, true)
+	sc.request(&"seat_stander", true, true)
+	_step_stance(sc, DT, true)
+	_check(sc.phase == StanceController.Phase.EXITING and sc.get_stance_id() == &"foot_drag", "switch: the first stance did not start to exit")
+	_step_stance(sc, 1.0, true)
+	_check(sc.get_stance_id() == &"seat_stander" and sc.mirrored and sc.phase == StanceController.Phase.HELD, "switch: now %s phase %d" % [sc.get_stance_id(), sc.phase])
+	_check(log.ended.size() == 1 and log.ended[0][0] == &"foot_drag" and log.ended[0][2] == &"switched", "switch: ended %s" % [log.ended])
+	_check(log.started == [[&"foot_drag", false], [&"seat_stander", true]], "switch: started %s" % [log.started])
+	# Crash.
+	sc.reset()
+	_check(sc.phase == StanceController.Phase.IDLE and log.ended.size() == 2 and log.ended[1][2] == &"reset", "reset: %s" % [log.ended])
+
+	# Knee knock tapped twice (what RiderInput sends): knock, release, hop, release.
+	log.started.clear()
+	log.ended.clear()
+	sc.request(&"knee_knock", false, true)
+	_step_stance(sc, 0.08, true)
+	sc.release()
+	_step_stance(sc, 0.2, true)
+	_check(sc.request(&"knee_to_knee_hop", false, true), "hop refused")
+	_step_stance(sc, 0.06, true)
+	sc.release()
+	var hop_seen := 0.0
+	var hop_peak := 0.0
+	for i in 360:
+		sc.update(DT, true)
+		if sc.get_stance_id() == &"knee_to_knee_hop":
+			hop_peak = maxf(hop_peak, sc.hop())
+			if sc.phase == StanceController.Phase.HELD:
+				hop_seen += DT
+	_check(log.started == [[&"knee_knock", false], [&"knee_to_knee_hop", false]], "tap-tap: started %s" % [log.started])
+	_check(hop_seen >= lib.get_stance(&"knee_to_knee_hop").min_hold - 0.02, "tap-tap: the hop was held only %.2f s" % hop_seen)
+	_check(hop_peak > 0.05 and hop_peak <= lib.get_stance(&"knee_to_knee_hop").hop_height + 1e-6, "hop height peak %.3f" % hop_peak)
+	_check(sc.phase == StanceController.Phase.IDLE and log.ended.size() == 2, "tap-tap: did not finish (%s)" % [log.ended])
+
+	# TrickController.snap_back: back on the bike within the time given.
+	var tc := TrickController.new()
+	tc.request(&"superman")
+	_step(tc, 0.7, true, 1.0)
+	_check(tc.phase == TrickController.Phase.HELD, "snap_back setup")
+	_check(tc.snap_back(0.10), "snap_back refused")
+	_step(tc, 0.05, true, 1.0)
+	_check(tc.phase == TrickController.Phase.RETURNING and tc.extension > 0.3, "snap_back: half-way state")
+	_step(tc, 0.06, true, 1.0)
+	_check(tc.phase == TrickController.Phase.IDLE, "snap_back: not back after 0.11 s (extension %.2f)" % tc.extension)
+	_check(not tc.snap_back(0.1), "snap_back with nothing active")
+
+
+func _make_feel_rig(bike: FeelBike) -> RiderRig:
+	root.add_child(bike)
+	bike.position = Vector3(0.0, 0.62, 0.0)
+	bike.ride(DRY_ASPHALT, 8.0)
+	var rig := RiderRig.new()
+	rig.ragdoll_enabled = false
+	rig.foot_down_when_stopped = false
+	rig.auto_leg_out = false
+	bike.add_child(rig)
+	rig.set_physics_process(false)
+	return rig
+
+
+func _test_rig_stances() -> void:
+	_case = "rig: stances"
+	var bike := FeelBike.new()
+	var rig := _make_feel_rig(bike)
+	var log := StanceLog.new()
+	rig.stance_started.connect(log.on_started)
+	rig.stance_ended.connect(log.on_ended)
+	var mounts := rig.get_mounts()
+	var lib := rig.get_stance_library()
+	var B := RiderRig.B
+
+	# Level ground: refused. Idle state.
+	_tick(rig, 0.3)
+	_check(not rig.request_stance(&"foot_drag"), "stance accepted with both wheels down")
+	_check(not rig.request_stance(&"superman"), "an air trick id was accepted as a stance")
+	var st := rig.get_stance_state()
+	_check(st.id == &"" and st.phase == 0 and st.com_offset == Vector3.ZERO, "idle stance state: %s" % st)
+	_check(bike.stance_calls == 0, "set_stance_offset called with nothing to say (%d)" % bike.stance_calls)
+	# Too little pitch: refused as well.
+	bike.wheelie(rig.stance_min_pitch * 0.5)
+	_check(not rig.request_stance(&"foot_drag"), "stance accepted below stance_min_pitch")
+
+	for id: StringName in StanceLibrary.WHEELIE_IDS:
+		for mirror: bool in [false, true]:
+			var def := lib.get_stance(id, mirror)
+			bike.wheelie(0.6)
+			_tick(rig, 0.4)
+			log.started.clear()
+			log.ended.clear()
+			var tag := "%s%s" % [id, " (mirrored)" if mirror else ""]
+			_check(rig.request_stance(id, mirror), "%s refused in a wheelie" % tag)
+			_tick(rig, 0.1)
+			_check(log.started == [[id, mirror]], "%s: stance_started %s" % [tag, log.started])
+			_check(bike.feet_off > 0.0 and bike.feet_off < def.bike_feet_off, "%s: feet_off %.2f while entering" % [tag, bike.feet_off])
+			_tick(rig, 0.9)
+			st = rig.get_stance_state()
+			_check(st.id == id and st.mirror == mirror and st.phase == 2 and st.hold_time > 0.3, "%s: state %s" % [tag, st])
+			_check(is_equal_approx(bike.feet_off, def.bike_feet_off) and bike.hands_off == 0.0, "%s: bike told feet_off %.2f hands_off %.2f" % [tag, bike.feet_off, bike.hands_off])
+			_check(bike.stance_offset.is_equal_approx(def.com_offset), "%s: stance offset sent %s, expected %s" % [tag, bike.stance_offset, def.com_offset])
+			_check((st.com_offset as Vector3).is_equal_approx(def.com_offset), "%s: state com_offset %s" % [tag, st.com_offset])
+			_check(_pose_finite(rig.get_skeleton()), "%s: non-finite pose" % tag)
+			# The limb state follows the pose.
+			var limbs := rig.get_limb_state()
+			_check(limbs.hands_on == 2 and limbs.left_hand_on and limbs.right_hand_on, "%s: a hand left the bars (%s)" % [tag, limbs])
+			_check(limbs.left_foot_on == (def.limb_off[TrickDef.Limb.FOOT_L] == 0) and limbs.right_foot_on == (def.limb_off[TrickDef.Limb.FOOT_R] == 0),
+					"%s: feet on pegs L %s R %s" % [tag, limbs.left_foot_on, limbs.right_foot_on])
+			_check(limbs.feet_on == 2 - def.feet_off_count(), "%s: feet_on %d" % [tag, limbs.feet_on])
+			# The air-trick contract is not touched by a stance.
+			_check(rig.get_trick_state().trick == &"" and rig.get_trick_state().phase == 0, "%s: trick state %s" % [tag, rig.get_trick_state()])
+			var side := -1.0 if mirror else 1.0
+			var foot := rig.get_bone_position(B.FOOT_L if mirror else B.FOOT_R)
+			var other := rig.get_bone_position(B.FOOT_R if mirror else B.FOOT_L)
+			var peg := mounts.peg_left if mirror else mounts.peg_right
+			match id:
+				&"foot_drag":
+					# Ground plane in the fake bike's frame: y = -0.62. The sole is on it.
+					_check(foot.y < peg.y - 0.08 and absf(foot.y - (-0.62 + 0.10)) < 0.06, "%s: dragging ankle at y %.2f (ground -0.62, peg %.2f)" % [tag, foot.y, peg.y])
+					_check(foot.z > peg.z + 0.15 and foot.x * side > absf(peg.x), "%s: dragging foot at %s" % [tag, foot])
+				&"knee_knock":
+					_check(foot.y > mounts.seat.y - 0.02 and foot.z > mounts.seat.z, "%s: the kneeling foot is at %s (seat %s)" % [tag, foot, mounts.seat])
+					_check(rig.get_bone_position(B.LOWER_LEG_L if mirror else B.LOWER_LEG_R).y > mounts.seat.y - 0.12, "%s: the knee is under the seat" % tag)
+				&"knee_to_knee_hop":
+					_check(foot.y > mounts.seat.y - 0.02 and other.y > mounts.seat.y - 0.02, "%s: feet at %.2f / %.2f, seat %.2f" % [tag, foot.y, other.y, mounts.seat.y])
+				&"side_saddle":
+					_check(foot.x * side > 0.12 and other.x * side > 0.12, "%s: both feet should be on one side (%.2f, %.2f)" % [tag, foot.x, other.x])
+					_check(rig.get_bone_position(B.PELVIS).x * side > 0.03, "%s: hips not shifted to that side" % tag)
+				&"seat_stander":
+					_check(foot.y > mounts.seat.y + 0.04 and other.y > mounts.seat.y + 0.04, "%s: feet at %.2f / %.2f, seat %.2f" % [tag, foot.y, other.y, mounts.seat.y])
+					_check(rig.get_bone_position(B.PELVIS).y > mounts.seat.y + 0.25, "%s: hips only %.2f above the seat" % [tag, rig.get_bone_position(B.PELVIS).y - mounts.seat.y])
+			# Elbows and knees inside their range.
+			for limb: Array in [[B.UPPER_ARM_L, 0.57], [B.UPPER_ARM_R, 0.57], [B.UPPER_LEG_L, 0.86], [B.UPPER_LEG_R, 0.86]]:
+				var reach := rig.get_bone_position(int(limb[0]) + 2).distance_to(rig.get_bone_position(int(limb[0])))
+				_check(reach <= float(limb[1]) * 0.99 and reach >= float(limb[1]) * 0.28, "%s: limb %d reach %.2f of %.2f" % [tag, limb[0], reach, limb[1]])
+			# Released: back on the pegs, the bike told so.
+			rig.release_stance()
+			_tick(rig, 1.0)
+			st = rig.get_stance_state()
+			_check(st.id == &"" and st.phase == 0, "%s did not return (%s)" % [tag, st])
+			_check(log.ended.size() == 1 and log.ended[0][0] == id and log.ended[0][2] == &"released", "%s: stance_ended %s" % [tag, log.ended])
+			_check(bike.feet_off == 0.0 and bike.stance_offset == Vector3.ZERO, "%s: after release feet_off %.2f offset %s" % [tag, bike.feet_off, bike.stance_offset])
+			limbs = rig.get_limb_state()
+			_check(limbs.feet_on == 2 and limbs.hands_on == 2 and float(limbs.right_foot_dist) < 0.004 and float(limbs.left_foot_dist) < 0.004,
+					"%s: limbs after release %s" % [tag, limbs])
+
+	# The wheelie ends under a held stance: it lets go by itself.
+	log.ended.clear()
+	bike.wheelie(0.6)
+	_tick(rig, 0.3)
+	rig.request_stance(&"seat_stander")
+	_tick(rig, 1.0)
+	bike.ride(DRY_ASPHALT, 8.0)
+	_tick(rig, 0.05)
+	_check(rig.get_stance_state().phase == 2, "stance dropped inside the grace time")
+	_tick(rig, 1.0)
+	_check(rig.get_stance_state().id == &"" and log.ended.size() == 1 and log.ended[0][2] == &"wheelie_ended", "front wheel down: %s" % [log.ended])
+	_check(bike.feet_off == 0.0 and bike.stance_offset == Vector3.ZERO and rig.get_limb_state().feet_on == 2, "front wheel down: bike still told feet_off %.2f" % bike.feet_off)
+
+	# Second request of the same stance releases it.
+	log.ended.clear()
+	bike.wheelie(0.6)
+	_tick(rig, 0.3)
+	rig.request_stance(&"side_saddle")
+	_tick(rig, 1.0)
+	_check(rig.request_stance(&"side_saddle"), "second request refused")
+	_tick(rig, 1.0)
+	_check(rig.get_stance_state().id == &"" and log.ended.size() == 1, "second request did not release (%s)" % [log.ended])
+
+	# A stance holds the limbs: an air trick requested meanwhile waits.
+	var sig := SignalLog.new()
+	_connect_rig(rig, sig)
+	bike.wheelie(0.6)
+	_tick(rig, 0.3)
+	_check(not rig.get_trick_state().phase != 0, "setup")
+	rig.request_stance(&"foot_drag")
+	_tick(rig, 0.8)
+	rig.request_trick(&"no_footer")
+	bike.fly(0.3)
+	_tick(rig, DT)
+	_check(sig.started.is_empty() and rig.get_stance_state().phase == 3, "trick started on top of a stance (%s)" % [sig.started])
+	_tick(rig, 0.4)
+	_check(sig.started == [&"no_footer"] and rig.get_stance_state().id == &"", "trick did not start once the stance was gone: %s" % [sig.started])
+	_check(not rig.request_stance(&"foot_drag"), "stance accepted in the air")
+	rig.release_trick()
+	_tick(rig, 1.0)
+	bike.land()
+	_tick(rig, 0.2)
+	_check(sig.bails.is_empty(), "bailed: %s" % [sig.bails])
+
+	# Crash: gone at once, offset cleared.
+	log.ended.clear()
+	bike.wheelie(0.6)
+	_tick(rig, 0.3)
+	rig.request_stance(&"knee_knock")
+	_tick(rig, 0.8)
+	_check(bike.stance_offset != Vector3.ZERO, "crash setup: no offset sent")
+	bike.telemetry["crashed"] = true
+	_tick(rig, DT)
+	_check(rig.get_stance_state().id == &"" and log.ended.size() == 1 and log.ended[0][2] == &"reset", "crash: %s / %s" % [rig.get_stance_state(), log.ended])
+	_check(bike.stance_offset == Vector3.ZERO, "crash: stance offset still %s" % bike.stance_offset)
+	bike.telemetry["crashed"] = false
+	_tick(rig, 0.3)
+
+	# A bike without set_stance_offset() (the native method not built yet): works, nothing is called.
+	var plain := FakeBike.new()
+	root.add_child(plain)
+	plain.ride(DRY_ASPHALT, 8.0)
+	plain.telemetry["pitch_angle"] = 0.6
+	plain.telemetry["front_grounded"] = false
+	var rig2 := RiderRig.new()
+	rig2.ragdoll_enabled = false
+	plain.add_child(rig2)
+	rig2.set_physics_process(false)
+	_tick(rig2, 0.2)
+	_check(rig2.request_stance(&"seat_stander"), "plain bike: stance refused")
+	_tick(rig2, 1.0)
+	_check(rig2.get_stance_state().phase == 2 and is_equal_approx(plain.feet_off, 0.7), "plain bike: stance state %s feet_off %.2f" % [rig2.get_stance_state(), plain.feet_off])
+	plain.free()
+	bike.free()
+
+
+func _test_rig_limb_state() -> void:
+	_case = "rig: limb state"
+	var bike := FeelBike.new()
+	var rig := _make_feel_rig(bike)
+	rig.peg_snap_mode = 0
+	_tick(rig, 0.3)
+	var limbs := rig.get_limb_state()
+	_check(limbs.left_foot_on and limbs.right_foot_on and limbs.left_hand_on and limbs.right_hand_on and limbs.feet_on == 2 and limbs.hands_on == 2,
+			"riding: %s" % limbs)
+	_check(float(limbs.left_foot_dist) < 0.004 and float(limbs.right_hand_dist) < 0.004, "riding distances: %s" % limbs)
+	_check(is_same(rig.get_limb_state(), limbs), "get_limb_state() should reuse its Dictionary")
+
+	# One-footer vs no-footer, told apart from the limbs (not from the id).
+	for mirror: bool in [false, true]:
+		bike.ride(DRY_ASPHALT, 8.0)
+		_tick(rig, 0.3)
+		bike.fly(0.4)
+		rig.request_trick(&"one_footer", mirror)
+		_tick(rig, 0.6)
+		limbs = rig.get_limb_state()
+		_check(limbs.feet_on == 1 and limbs.hands_on == 2, "one_footer: feet_on %d hands_on %d" % [limbs.feet_on, limbs.hands_on])
+		_check(limbs.left_foot_on == (not mirror) and limbs.right_foot_on == mirror, "one_footer%s: L %s R %s" % [" mirrored" if mirror else "", limbs.left_foot_on, limbs.right_foot_on])
+		_check(float(limbs.left_foot_dist if mirror else limbs.right_foot_dist) > 0.3, "one_footer: the free foot is only %.2f m off its peg" % float(limbs.right_foot_dist))
+		rig.release_trick()
+		# Half-way back the foot is still off; back on the peg it is on.
+		_tick(rig, 0.10)
+		_check(rig.get_limb_state().feet_on == 1, "one_footer: foot counted on its peg while returning")
+		_tick(rig, 0.8)
+		_check(rig.get_limb_state().feet_on == 2, "one_footer: foot not back")
+	bike.fly(0.4)
+	rig.request_trick(&"no_footer")
+	_tick(rig, 0.7)
+	limbs = rig.get_limb_state()
+	_check(limbs.feet_on == 0 and not limbs.left_foot_on and not limbs.right_foot_on and limbs.hands_on == 2, "no_footer: %s" % limbs)
+	_check(rig.get_trick_state().feet_on_pegs == 0, "no_footer: contract says %d feet on" % rig.get_trick_state().feet_on_pegs)
+	rig.release_trick()
+	_tick(rig, 1.0)
+	rig.request_trick(&"seat_grab")
+	_tick(rig, 1.0)
+	limbs = rig.get_limb_state()
+	_check(limbs.feet_on == 0 and limbs.hands_on == 1 and limbs.left_hand_on and not limbs.right_hand_on, "seat_grab: %s" % limbs)
+	rig.release_trick()
+	_tick(rig, 1.2)
+	limbs = rig.get_limb_state()
+	_check(limbs.feet_on == 2 and limbs.hands_on == 2, "after the tricks: %s" % limbs)
+	bike.land()
+	_tick(rig, 0.3)
+
+	# A leg out in a corner is a foot off its peg too.
+	rig.set_manual_leg_out(1.0)
+	bike.ride(GRAVEL, 9.0)
+	_tick(rig, 0.8)
+	limbs = rig.get_limb_state()
+	_check(not limbs.right_foot_on and limbs.left_foot_on and limbs.feet_on == 1, "leg out: %s" % limbs)
+	rig.set_manual_leg_out(0.0)
+	_tick(rig, 1.0)
+	_check(rig.get_limb_state().feet_on == 2, "leg back in: %s" % rig.get_limb_state())
+	bike.free()
+
+
+func _test_rig_peg_snap() -> void:
+	_case = "rig: arcade peg snap"
+	# [peg_snap_mode, the bike's handling preset, expect a snap]
+	for row: Array in [[1, HandlingMode.REALISTIC, true], [0, HandlingMode.ARCADE, false],
+			[-1, HandlingMode.ARCADE, true], [-1, HandlingMode.REALISTIC, false]]:
+		var bike := FeelBike.new()
+		bike.handling = row[1]
+		var rig := _make_feel_rig(bike)
+		rig.peg_snap_mode = row[0]
+		var expect: bool = row[2]
+		var tag := "mode %d / %s" % [row[0], HandlingMode.IDS[int(row[1])]]
+		_check(rig.is_peg_snap_enabled() == expect, "%s: is_peg_snap_enabled() %s" % [tag, rig.is_peg_snap_enabled()])
+		var ttg := [INF]
+		rig.touchdown_probe = func() -> float: return ttg[0]
+		var sig := SignalLog.new()
+		_connect_rig(rig, sig)
+		var log := StanceLog.new()
+		rig.peg_snapped.connect(log.on_snapped)
+		_tick(rig, 0.3)
+		bike.fly(0.4)
+		rig.request_trick(&"superman")      # held, never released
+		_tick(rig, 0.8)
+		_check(rig.get_trick_state().phase == 2 and log.snaps.is_empty() and rig.get_limb_state().feet_on == 0, "%s: superman not held in clear air" % tag)
+		# The ground comes into sight further away than the lead: nothing yet.
+		ttg[0] = rig.peg_snap_lead + 0.1
+		_tick(rig, 0.05)
+		_check(log.snaps.is_empty() and rig.get_trick_state().phase == 2, "%s: snapped beyond the lead" % tag)
+		# 0.25 s to touchdown.
+		ttg[0] = 0.25
+		_tick(rig, DT)
+		if expect:
+			_check(log.snaps.size() == 1 and log.snaps[0][0] == &"superman" and is_equal_approx(log.snaps[0][1], 0.25), "%s: peg_snapped %s" % [tag, log.snaps])
+			_check(rig.get_trick_state().phase == 3, "%s: not returning after the snap" % tag)
+			# Back on the bike `peg_snap_margin` before the touchdown.
+			_tick(rig, 0.25 - rig.peg_snap_margin + DT)
+			var limbs := rig.get_limb_state()
+			_check(rig.get_trick_state().phase == 0 and limbs.feet_on == 2 and limbs.hands_on == 2, "%s: limbs not back %.2f s before touchdown (%s)" % [tag, rig.peg_snap_margin, limbs])
+			_check(sig.completed.size() == 1 and sig.completed[0][0] == &"superman", "%s: trick_completed %s" % [tag, sig.completed])
+			_check(bike.feet_off == 0.0, "%s: bike still told feet_off %.2f" % [tag, bike.feet_off])
+			_tick(rig, rig.peg_snap_margin)
+			bike.land()
+			_tick(rig, 0.1)
+			_check(sig.bails.is_empty() and sig.sketchy.is_empty(), "%s: bails %s sketchy %s" % [tag, sig.bails, sig.sketchy])
+			_check(log.snaps.size() == 1, "%s: snapped %d times" % [tag, log.snaps.size()])
+		else:
+			_check(log.snaps.is_empty() and rig.get_trick_state().phase == 2, "%s: snapped (%s)" % [tag, log.snaps])
+			_tick(rig, 0.25)
+			bike.land()
+			_tick(rig, DT)
+			_check(sig.bails == [&"landed_mid_trick"] and log.snaps.is_empty(), "%s: bails %s snaps %s" % [tag, sig.bails, log.snaps])
+		bike.free()
+
+	# The real predictor: a ray per wheel along the ballistic chord.
+	var bike := FeelBike.new()
+	var rig := _make_feel_rig(bike)
+	var floor_body := StaticBody3D.new()
+	var shape := CollisionShape3D.new()
+	var box := BoxShape3D.new()
+	box.size = Vector3(40.0, 1.0, 40.0)
+	shape.shape = box
+	floor_body.add_child(shape)
+	floor_body.position = Vector3(0.0, -0.5, 0.0)
+	root.add_child(floor_body)
+	bike.fly(0.5)
+	# The physics space has to see the floor first.
+	await physics_frame
+	await physics_frame
+	_case = "rig: touchdown prediction"
+	# Wheel bottoms are at y - 0.28 - 0.34 below the bike origin.
+	bike.global_position = Vector3(0.0, 0.62 + 5.0, 0.0)
+	bike.linear_velocity = Vector3(0.0, -2.0, -8.0)
+	_check(rig.predict_touchdown() == INF, "5 m up: touchdown predicted in %.2f s" % rig.predict_touchdown())
+	# 0.6 m of air under the tyres, falling at 3 m/s: 0.6 = 3 t + 4.9 t^2 -> t = 0.16 s.
+	bike.global_position = Vector3(0.0, 0.62 + 0.6, 0.0)
+	bike.linear_velocity = Vector3(0.0, -3.0, -8.0)
+	var ttg := rig.predict_touchdown()
+	_check(ttg > 0.10 and ttg < 0.24, "0.6 m up at -3 m/s: predicted %.3f s (ballistic 0.16)" % ttg)
+	# Climbing: nothing in sight.
+	bike.linear_velocity = Vector3(0.0, 4.0, -8.0)
+	_check(rig.predict_touchdown() == INF, "climbing: touchdown predicted")
+	floor_body.free()
+	bike.free()
+
+
+func _test_rig_grind_stance() -> void:
+	_case = "rig: grind stances"
+	var bike := FeelBike.new()
+	var rig := _make_feel_rig(bike)
+	var B := RiderRig.B
+	bike.fly(0.6)                   # a bike on a rail is in the air as far as the sim knows
+	_tick(rig, 0.8)
+	var g := rig.get_grind_pose_state()
+	_check(not g.grinding and g.weight == 0.0, "idle grind pose state: %s" % g)
+	var base_pelvis := rig.get_bone_position(B.PELVIS)
+	var base_roll := rig.get_torso_roll()
+	var base_pitch := rig.get_torso_pitch()
+	var poses := {}
+	for row: Array in [[&"fifty_fifty", 3.0], [&"feeble", 17.0], [&"smith", 17.0], [&"feeble", -17.0]]:
+		var id: StringName = row[0]
+		bike.grind = {"grinding": true, "stance": id, "roll_error_deg": float(row[1])}
+		_tick(rig, 0.8)
+		g = rig.get_grind_pose_state()
+		_check(g.grinding and g.stance == id and is_equal_approx(g.weight, 1.0), "%s: grind pose state %s" % [id, g])
+		_check(is_equal_approx(g.side, signf(row[1])), "%s: side %.1f for a roll of %.0f deg" % [id, g.side, row[1]])
+		var limbs := rig.get_limb_state()
+		_check(limbs.feet_on == 2 and limbs.hands_on == 2, "%s: a limb left the bike (%s)" % [id, limbs])
+		_check(_pose_finite(rig.get_skeleton()), "%s: non-finite pose" % id)
+		poses["%s%+d" % [id, int(signf(row[1]))]] = [rig.get_bone_position(B.PELVIS), rig.get_torso_roll(), rig.get_torso_pitch()]
+	var fifty: Array = poses["fifty_fifty+1"]
+	var feeble: Array = poses["feeble+1"]
+	var smith: Array = poses["smith+1"]
+	var feeble_left: Array = poses["feeble-1"]
+	_check((fifty[0] as Vector3).y < base_pelvis.y - 0.02 and absf((fifty[0] as Vector3).x - base_pelvis.x) < 0.02, "50-50: crouched and centred (pelvis %s, riding %s)" % [fifty[0], base_pelvis])
+	_check((feeble[0] as Vector3).x < base_pelvis.x - 0.05 and float(feeble[1]) < base_roll - 0.15, "feeble (bike leaning right): hips %.2f, torso roll %.2f" % [(feeble[0] as Vector3).x, feeble[1]])
+	_check((feeble[0] as Vector3).y < (fifty[0] as Vector3).y - 0.02, "feeble is not lower than the 50-50")
+	_check((smith[0] as Vector3).y > (feeble[0] as Vector3).y + 0.08 and float(smith[2]) < float(feeble[2]) - 0.08, "smith is not taller / more upright than feeble (y %.2f vs %.2f, pitch %.2f vs %.2f)" % [
+			(smith[0] as Vector3).y, (feeble[0] as Vector3).y, smith[2], feeble[2]])
+	_check((feeble_left[0] as Vector3).x > base_pelvis.x + 0.05 and float(feeble_left[1]) > base_roll + 0.15, "feeble mirrored: hips %.2f roll %.2f" % [(feeble_left[0] as Vector3).x, feeble_left[1]])
+	# A change of stance is a blend, not a step.
+	bike.grind = {"grinding": true, "stance": &"smith", "roll_error_deg": -17.0}
+	var before := rig.get_bone_position(B.PELVIS)
+	_tick(rig, DT)
+	_check(rig.get_bone_position(B.PELVIS).distance_to(before) < 0.01, "stance change stepped the pelvis %.3f m in a tick" % rig.get_bone_position(B.PELVIS).distance_to(before))
+	# Off the rail: back to the riding pose.
+	bike.grind = {"grinding": false, "stance": &"fifty_fifty", "roll_error_deg": 0.0}
+	_tick(rig, 1.0)
+	g = rig.get_grind_pose_state()
+	_check(not g.grinding and g.weight == 0.0, "after the rail: %s" % g)
+	_check(rig.get_bone_position(B.PELVIS).distance_to(base_pelvis) < 0.01 and absf(rig.get_torso_pitch() - base_pitch) < 0.02, "pose did not return after the rail")
+	# Switched off: no posture.
+	rig.grind_stances = false
+	bike.grind = {"grinding": true, "stance": &"feeble", "roll_error_deg": 17.0}
+	_tick(rig, 0.6)
+	_check(rig.get_grind_pose_state().weight == 0.0, "grind_stances = false still poses")
+	bike.free()
 
 
 # ---------------------------------------------------------------- helpers --

@@ -77,6 +77,12 @@ const FALL_DEG: Array[float] = [42.0, 62.0]
 ## Releasing the crouch input while grinding pops off.
 @export var pop_on_crouch_release := true
 @export var enabled := true
+## THE part hook: every rail's friction coefficient is multiplied by this
+## (1.0 = stock pegs). The garage sets it through
+## set_part_friction_multiplier() when it applies a build - waxed stunt pegs
+## give PartData.WAXED_PEG_GRIND_FRICTION (0.6). It scales mu wherever mu is
+## used: the speed lost along the rail and the friction share of the wobble.
+@export_range(0.1, 2.0) var friction_multiplier := 1.0
 
 var bike: RigidBody3D
 ## Counters for tests and the report.
@@ -137,6 +143,12 @@ func _ready() -> void:
 			and bike.has_method(&"get_crouch")
 	GrindRailIndex.sync_group(get_tree())
 	_refresh_geometry()
+	# A build applied before this node existed (Garage.apply_to_bike leaves
+	# the flags on the bike).
+	if bike != null and bike.has_meta(&"garage_flags"):
+		var flags: Variant = bike.get_meta(&"garage_flags")
+		if flags is Dictionary:
+			set_part_friction_multiplier(PartData.grind_friction_multiplier(flags))
 
 
 func _exit_tree() -> void:
@@ -154,6 +166,15 @@ func get_grind_state() -> Dictionary:
 
 func is_grinding() -> bool:
 	return _rail != null
+
+
+## Friction multiplier of the fitted pegs (see `friction_multiplier`).
+func set_part_friction_multiplier(multiplier: float) -> void:
+	friction_multiplier = clampf(multiplier, 0.1, 2.0)
+
+
+func get_part_friction_multiplier() -> float:
+	return friction_multiplier
 
 
 ## Hop off the rail at the next physics tick.
@@ -384,7 +405,7 @@ func _grind_step(dt: float, wheel_down: bool, crashed: bool) -> void:
 	_time += dt
 	# --- speed along the rail
 	var t := d.tangent(_seg) * _dir
-	var mu := GrindMaterials.friction(d.material)
+	var mu := GrindMaterials.friction(d.material) * friction_multiplier
 	var cosa := sqrt(maxf(1.0 - t.y * t.y, 0.0))
 	_v += (-G * t.y - mu * G * cosa - 0.0026 * _v * _v) * dt
 	if _v < stall_speed:

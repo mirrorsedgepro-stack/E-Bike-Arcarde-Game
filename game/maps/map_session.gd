@@ -118,6 +118,11 @@ func _assemble_player() -> void:
 		feedback = ClassDB.instantiate(&"EBikeFeedback")
 		feedback.name = "Feedback"
 		add_child(feedback)
+		# Landing verdict, grind and rail-kink haptics (res://feedback/feel_events.gd).
+		var feel := FeelEvents.new()
+		feel.name = "FeelEvents"
+		add_child(feel)
+	GameAudio.install(self)   # sound director (res://audio); null and silent when headless / on a server
 	bike.crashed.connect(_on_bike_crashed)
 
 

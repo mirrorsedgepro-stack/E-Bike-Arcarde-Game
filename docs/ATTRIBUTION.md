@@ -133,4 +133,5 @@ its acceptance for a shipped game is the project owner's call.
 | Item | Licence | Note |
 |---|---|---|
 | [Terrain3D](https://github.com/TokisanGames/Terrain3D) | MIT | Godot terrain add-on (not bundled yet; see docs/ARCHITECTURE.md §6.10) |
-| Godot Engine | MIT | |
+| [Godot Engine](https://github.com/godotengine/godot/releases) 4.8 | MIT | Editor binary and Linux export templates are downloaded from the official GitHub release with SHA-512 verification (`deploy/fetch-godot.sh`, `scripts/fetch_export_templates.sh`), never committed; a packaged build ships the release template with its licence texts in `licenses/` |
+| [godot-cpp](https://github.com/godotengine/godot-cpp) 10.0.1-stable | MIT | Fetched by CMake at build time, linked into the GDExtension |

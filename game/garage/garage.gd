@@ -45,6 +45,9 @@ var last_refusal := ""
 
 var _bikes: Dictionary = {}        # StringName -> {"parts": Array[StringName], "loadout": Dictionary}
 var _active: StringName = &""
+## Owned bikes this install cannot show (optional user-model bikes whose asset
+## is absent): kept verbatim and written back, so the save survives.
+var _dormant: Dictionary = {}
 var _stats_cache: Dictionary = {}
 
 
@@ -378,13 +381,19 @@ func apply_to_bike(bike: Node, bike_id: StringName = &"") -> void:
 	var current: Variant = bike.call(&"get_spec")
 	if current is Dictionary and current.get("assist") is Dictionary:
 		spec["assist"] = (current.assist as Dictionary).duplicate()
+	var flags := get_flags(id)
+	# Scrape bar: the tail scrape point becomes a skid (native geo.scrape_bar,
+	# 0..1). Only written when this build of the native library knows the key.
+	if current is Dictionary and current.get("geo") is Dictionary and (current.geo as Dictionary).has("scrape_bar") \
+			and spec.get("geo") is Dictionary:
+		(spec.geo as Dictionary)["scrape_bar"] = PartData.scrape_bar_value(flags)
 	bike.set(&"preset", int(def.preset))      # fresh sim on the right preset
 	bike.call(&"set_spec", spec)
-	var flags := get_flags(id)
 	var cosmetics := get_cosmetics(id)
 	bike.set_meta(&"garage_bike_id", id)
 	bike.set_meta(&"garage_flags", flags)
 	bike.set_meta(&"garage_cosmetics", cosmetics)
+	bike.set_meta(&"garage_loadout", get_loadout(id))
 	if &"frame_color" in bike:
 		bike.set(&"frame_color", cosmetics.frame)
 	if &"rider_color" in bike:
@@ -395,6 +404,24 @@ func apply_to_bike(bike: Node, bike_id: StringName = &"") -> void:
 		bike.set(&"power_map", int(maps[maps.size() - 1]))
 	if bike.has_method(&"rebuild"):
 		bike.call(&"rebuild")                 # PlayerBike: colliders + visuals
+	apply_part_flags(bike, flags)
+
+
+## Part flags that act outside the spec. Waxed pegs: the bike's grind
+## controller (a child with set_part_friction_multiplier(), or one of group
+## "grind_controller" bound to this bike) slides with less friction. A
+## controller added later reads the same flags from the bike's
+## `garage_flags` meta by itself.
+func apply_part_flags(bike: Node, flags: Dictionary) -> void:
+	var friction := PartData.grind_friction_multiplier(flags)
+	for node in bike.get_children():
+		if node.has_method(&"set_part_friction_multiplier"):
+			node.call(&"set_part_friction_multiplier", friction)
+	if bike.is_inside_tree():
+		for node in bike.get_tree().get_nodes_in_group(&"grind_controller"):
+			if node.get_parent() != bike and node.has_method(&"set_part_friction_multiplier") and node.get(&"bike") == bike:
+				node.call(&"set_part_friction_multiplier", friction)
+	BikeVisuals.refresh(bike)                 # procedural / model bike + rider mounts (game/vehicles)
 
 
 ## Display-ready numbers for the bike as currently fitted (GarageStats.DISPLAY
@@ -538,6 +565,8 @@ func _store() -> void:
 		for slot: StringName in _bikes[id].loadout:
 			loadout_out[String(slot)] = String(_bikes[id].loadout[slot])
 		bikes_out[String(id)] = {"parts": parts_out, "loadout": loadout_out}
+	for id: StringName in _dormant:
+		bikes_out[String(id)] = _dormant[id]
 	var section: Dictionary = save.call(&"get_section", SECTION)
 	section.clear()
 	section["version"] = SAVE_VERSION
@@ -552,6 +581,7 @@ func _store() -> void:
 func _load() -> void:
 	var old_active := _active
 	_bikes = {}
+	_dormant = {}
 	_stats_cache.clear()
 	var repaired := false
 	var save := _save_game()
@@ -563,6 +593,9 @@ func _load() -> void:
 		for key: Variant in bikes_in:
 			var id := StringName(str(key))
 			var entry: Variant = bikes_in[key]
+			if not catalog.has_bike(id) and entry is Dictionary and GarageCatalog.is_optional_bike(id):
+				_dormant[id] = (entry as Dictionary).duplicate(true)   # model not installed here
+				continue
 			if not catalog.has_bike(id) or not (entry is Dictionary):
 				push_warning("Garage: dropping unknown bike '%s' from the save" % id)
 				repaired = true

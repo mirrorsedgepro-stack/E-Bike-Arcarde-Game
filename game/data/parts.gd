@@ -55,6 +55,11 @@ const KNOWN_FLAGS: Array[StringName] = [
 	&"power_maps", &"regen_adjustable", &"left_hand_rear_brake", &"stunt_pegs",
 	&"scrape_bar", &"waxed_pegs",
 ]
+## Flag `waxed_pegs`: rail friction is multiplied by this
+## (GrindController.set_part_friction_multiplier, docs/GRIND_RAILS.md).
+const WAXED_PEG_GRIND_FRICTION := 0.6
+## Flag `scrape_bar`: native spec key geo.scrape_bar (0 = none, 1 = bar fitted).
+const SCRAPE_BAR_SPEC_VALUE := 1.0
 const KNOWN_TAGS: Array[String] = ["bicycle", "moto", "hub", "hardtail", "cruiser", "hv"]
 
 ## Sanity clamps applied to the finished spec ("section.field" -> [min, max]).
@@ -517,3 +522,13 @@ const PARTS: Array[Dictionary] = [
 	{"id": &"wrap_circuit_club", "slot": &"wrap", "name": "Circuit Club", "price": 1200, "tiers": [4],
 		"desc": "Members-only circuit livery: deep green with gold numbers.", "cosmetic": {"frame": "#0f3d2e", "accent": "#d4a938", "pattern": "two_tone"}},
 ]
+
+
+## Rail-friction multiplier of a build's capability flags (Garage.get_flags()).
+static func grind_friction_multiplier(flags: Dictionary) -> float:
+	return WAXED_PEG_GRIND_FRICTION if bool(flags.get(&"waxed_pegs", false)) else 1.0
+
+
+## geo.scrape_bar of a build's capability flags.
+static func scrape_bar_value(flags: Dictionary) -> float:
+	return SCRAPE_BAR_SPEC_VALUE if bool(flags.get(&"scrape_bar", false)) else 0.0

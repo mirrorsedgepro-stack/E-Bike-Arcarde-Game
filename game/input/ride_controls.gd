@@ -17,10 +17,14 @@ extends Node
 ## this node leaves Esc and its other keys alone.
 
 signal mode_changed(mode: int)
+## The pause menu's Garage / Map rows (the pause is already closed): the scene
+## that owns a garage menu / ride map connects and opens it.
+signal garage_requested
+signal map_requested
 
 enum { RIDE, PAUSED, DRONE, BUILDER }
 
-const MENU_SCENE := "res://maps/map_launcher.tscn"
+const MENU_SCENE := "res://shell/main_menu.tscn"
 ## Gameplay actions swallowed while the drone / builder / pause menu is up.
 const BLOCKED: Array[StringName] = [
 	&"open_garage", &"next_bike", &"reset_bike", &"reset_to_spawn", &"toggle_handling", &"net_menu",
@@ -46,6 +50,7 @@ var handling: HandlingControl
 var is_online: Callable
 var pause_menu: PauseMenu
 var controls_menu: ControlsMenu
+var settings_menu: SettingsScreen
 var builder: SpotBuilder
 var prompts: InputPromptBar
 ## Seconds the riding prompts stay up after the scene starts / the device changes.
@@ -101,12 +106,26 @@ func setup(p_bike: Node3D, p_input: RiderInput, p_camera: ChaseCamera, world: No
 	pause_menu.resumed.connect(resume)
 	pause_menu.controls_requested.connect(_open_controls)
 	pause_menu.handling_toggled.connect(_toggle_handling)
+	pause_menu.settings_requested.connect(_open_settings)
+	pause_menu.garage_requested.connect(func() -> void:
+		resume()
+		garage_requested.emit())
+	pause_menu.map_requested.connect(func() -> void:
+		resume()
+		map_requested.emit())
 	pause_menu.quit_to_menu.connect(_quit_to_menu)
 	pause_menu.quit_to_desktop.connect(func() -> void: get_tree().quit())
 	controls_menu = ControlsMenu.new()
 	controls_menu.name = "ControlsMenu"
 	add_child(controls_menu)
-	controls_menu.closed.connect(func() -> void: pause_menu.set_covered(false))
+	controls_menu.closed.connect(func() -> void:
+		if settings_menu == null or not settings_menu.is_open():
+			pause_menu.set_covered(false))
+	settings_menu = SettingsScreen.in_layer(self)
+	settings_menu.closed.connect(func() -> void: pause_menu.set_covered(false))
+	settings_menu.controls_requested.connect(func() -> void:
+		settings_menu.cover_with(controls_menu)
+		controls_menu.open())
 
 	builder = SpotBuilder.new()
 	builder.name = "SpotBuilder"
@@ -197,6 +216,8 @@ func resume() -> void:
 		return
 	if controls_menu.is_open():
 		controls_menu.close()
+	if settings_menu != null and settings_menu.is_open():
+		settings_menu.close()
 	pause_menu.close()
 	_leave_mode()
 
@@ -257,6 +278,11 @@ func _open_controls() -> void:
 	controls_menu.open()
 
 
+func _open_settings() -> void:
+	pause_menu.set_covered(true)
+	settings_menu.open()
+
+
 func _toggle_handling() -> void:
 	if handling != null:
 		handling.set_mode((handling.mode + 1) % HandlingMode.COUNT, false)
@@ -264,7 +290,7 @@ func _toggle_handling() -> void:
 
 func _quit_to_menu() -> void:
 	resume()
-	get_tree().change_scene_to_file(MENU_SCENE)
+	Shell.return_to_menu(get_tree())
 
 
 # -------------------------------------------------------------------- input ---
@@ -272,7 +298,7 @@ func _quit_to_menu() -> void:
 ## True while a screen this node does not own has the pointer (garage, LAN
 ## browser, pickers): their Esc is theirs.
 func _foreign_menu_open() -> bool:
-	if pause_menu.is_open() or controls_menu.is_open():
+	if pause_menu.is_open() or controls_menu.is_open() or (settings_menu != null and settings_menu.is_open()):
 		return false
 	var mouse := MouseCapture.instance()
 	return mouse != null and mouse.menu_open()

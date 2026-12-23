@@ -176,7 +176,10 @@ func _test_model_bikes() -> void:
 	await process_frame
 	_check(not bool(none.call(&"is_model_loaded")), "unknown bike id falls back")
 	var placeholder := bike.get_node_or_null(^"Visual") as Node3D
-	_check(placeholder != null and placeholder.visible and (placeholder.get_child(0) as Node3D).visible, "placeholder stays visible on fallback")
+	# (the procedural bike of BikeVisuals stands in for the placeholder boxes when it is active)
+	var procedural := bike.get_node_or_null(^"ProcBike") as Node3D
+	_check(placeholder != null and placeholder.visible and ((placeholder.get_child(0) as Node3D).visible or (procedural != null and procedural.visible)),
+			"placeholder / procedural bike stays visible on fallback")
 	none.queue_free()
 	await process_frame
 

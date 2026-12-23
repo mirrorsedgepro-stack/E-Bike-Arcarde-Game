@@ -94,6 +94,9 @@ const ACTIONS: Array[Dictionary] = [
 	{"id": &"toggle_handling", "label": "Handling: Realistic / Arcade", "group": "Camera & tools", "ctx": CTX_GLOBAL, "keys": ["key:H"], "pad": []},
 	{"id": &"net_menu", "label": "LAN servers", "group": "Camera & tools", "ctx": CTX_GLOBAL, "keys": ["key:F2"], "pad": []},
 	{"id": &"debug_overlay", "label": "Debug overlay", "group": "Camera & tools", "ctx": CTX_GLOBAL, "keys": ["key:F3"]},
+	{"id": &"toggle_map", "label": "Map", "group": "Camera & tools", "ctx": CTX_GLOBAL, "keys": ["key:M"], "pad": []},
+	{"id": &"venue_next_layout", "label": "Venue: next layout", "group": "Camera & tools", "ctx": CTX_RIDE, "keys": ["key:L"], "pad": []},
+	{"id": &"venue_next_spawn", "label": "Venue: next start point", "group": "Camera & tools", "ctx": CTX_RIDE, "keys": ["key:O"], "pad": []},
 	{"id": &"pause", "label": "Pause", "group": "Camera & tools", "ctx": CTX_GLOBAL, "keys": ["key:Escape"]},
 
 	{"id": &"builder_place", "label": "Builder: place", "group": "Spot Builder", "ctx": CTX_BUILDER, "keys": ["mouse:1"], "pad": [["b", JOY_BUTTON_A]]},

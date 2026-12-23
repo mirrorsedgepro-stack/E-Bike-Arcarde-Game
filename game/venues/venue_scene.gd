@@ -8,7 +8,9 @@ extends MapSession
 ##   godot --path game res://venues/pump_track_scene.tscn
 ##   godot --path game res://maps/map_launcher.tscn -- --map=pump_track   (once registered)
 ##
-## Extra keys: L = next layout, P = next spawn point.
+## Extra keys (remappable actions, InputBindings): `venue_next_layout` (L) and
+## `venue_next_spawn` (O). With `with_extras` the scene also carries
+## RideControls: pause menu, controls screen, drone camera (P), Spot Builder.
 
 @export var venue_id: StringName = &"pump_track"
 @export var layout_id: StringName = &""
@@ -29,6 +31,8 @@ var rider: RiderRig
 var handling: HandlingControl
 var timer: VenueTimer
 var venue_hud: VenueHud
+## Pause menu, controls screen, drone camera, Spot Builder (with_extras only).
+var ride_controls: RideControls
 
 var _garage_dirty := false
 var _spawn_index := 0
@@ -104,6 +108,13 @@ func _assemble_player() -> void:
 	venue_hud.name = "VenueHud"
 	layer.add_child(venue_hud)
 	venue_hud.set_timer(timer)
+	if with_extras:
+		# Last child: its _input runs before everything above (Esc, drone, builder).
+		ride_controls = RideControls.new()
+		ride_controls.name = "RideControls"
+		add_child(ride_controls)
+		ride_controls.setup(bike, rider_input, chase_camera, world, String(venue_id), handling)
+		ShellRide.attach(self, self)
 
 
 ## Switch the timed layout and put the bike on its grid spot.
@@ -126,6 +137,8 @@ func place_on(on_surface: Transform3D) -> void:
 func _unhandled_input(event: InputEvent) -> void:
 	if bike == null:
 		return
+	if ride_controls != null and ride_controls.mode != RideControls.RIDE:
+		return                                  # pause menu, drone camera or builder has the keys
 	if with_extras and _pressed(event, &"next_bike"):
 		var owned := garage.get_owned_bikes()
 		if owned.size() > 1:
@@ -134,11 +147,11 @@ func _unhandled_input(event: InputEvent) -> void:
 	elif with_extras and _pressed(event, &"open_garage") and not garage_menu.is_open():
 		get_tree().paused = true
 		garage_menu.open()
-	elif event is InputEventKey and event.pressed and not event.echo and event.keycode == KEY_L and info.layouts.size() > 1:
+	elif _pressed(event, &"venue_next_layout") and info.layouts.size() > 1:
 		var keys: Array = info.layouts.keys()
 		set_layout(keys[(keys.find(layout_id) + 1) % keys.size()])
 		hud.message = info.layout(layout_id).title
-	elif event is InputEventKey and event.pressed and not event.echo and event.keycode == KEY_P and info.spawn_points.size() > 1:
+	elif _pressed(event, &"venue_next_spawn") and info.spawn_points.size() > 1:
 		_spawn_index = (_spawn_index + 1) % info.spawn_points.size()
 		place_on(info.spawn_points[_spawn_index])
 	else:

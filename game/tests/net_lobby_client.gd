@@ -151,18 +151,18 @@ func _process(delta: float) -> void:
 			if _once("pick", 1.4, _other_at):
 				client.send_map_select(want_map)
 			if _once("combo", 2.0, _loaded_at):
-				client.send_combo_banked(12000, 120, 3.0, 4, 8.5)
+				client.send_combo_banked(12000, 120, 8.5, NetTestUtil.stunts_for(12000, 8.5, 120))
 			if _once("low", 3.0, _loaded_at):
-				client.send_combo_banked(900, 9, 1.5, 1, 1.0)
+				client.send_combo_banked(900, 9, 1.5, NetTestUtil.stunts_for(900, 1.5, 9))
 			if _once("mode", 5.0, _loaded_at):
 				client.handling_mode = P.MODE_ARCADE
 				client.send_mode(P.MODE_ARCADE)
 		"waiter":
 			if _once("combo", 3.5, _loaded_at):
-				client.send_combo_banked(30000, 300, 5.0, 9, 20.0)
+				client.send_combo_banked(30000, 300, 40.0, NetTestUtil.stunts_for(30000, 40.0, 300, client.handling_mode))
 		"again":
 			if _once("lobby_combo", 0.5, 0.0):
-				client.send_combo_banked(700, 7, 2.0, 1, 1.0)
+				client.send_combo_banked(700, 7, 2.0, NetTestUtil.stunts_for(700, 2.0, 7))
 			if _once("pick", 1.5, 0.0):
 				client.send_map_select(want_map)
 

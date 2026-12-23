@@ -1,28 +1,43 @@
-// Crowd figure for PedCrowdRenderer: the box pedestrian of PedFigureMesh,
-// animated entirely in the vertex stage. No skeleton, no textures.
+// Crowd figure for PedCrowdRenderer: the pedestrian of PedFigureMesh (smooth
+// or box build), animated entirely in the vertex stage. No skeleton, no textures.
 //
 // Per-instance inputs (MultiMesh):
 //   COLOR.rgb          shirt colour
-//   COLOR.a            appearance seed 0..1 (skin tone, trousers, hair, time offsets)
+//   COLOR.a            appearance seed 0..1 (skin tone, trousers, hair, time offsets);
+//                      floor(seed * 1024) also picks outfit / hat / hair length
 //   INSTANCE_CUSTOM.x  walk phase offset, radians: phase = x + rate * u_time
 //   INSTANCE_CUSTOM.y  walk rate, rad/s (speed / stride * TAU; ~6 walking, ~15 running),
 //                      + 100 when the figure was moving before the last change
 //   INSTANCE_CUSTOM.z  pose: floor = target pose, fract * 32 = previous pose
 //   INSTANCE_CUSTOM.w  u_time of the last pose / start / stop change (blend over blend_s)
 // The CPU only rewrites these when the pose or the speed changes, not per frame.
-// Per-vertex: UV.x = body part, UV2.x = material class (see PedFigureMesh).
+// Per-vertex: UV.x = body part, UV2.x = material class, UV2.y = optional
+// geometry group (see PedFigureMesh).
 shader_type spatial;
 render_mode cull_back, diffuse_lambert, specular_disabled;
 
 uniform float u_time = 0.0;
 uniform float blend_s = 0.25;
 uniform float roughness = 0.9;
+// The mesh has the skirt geometry (PedSkin.has_skirt): dress / skirt outfits
+// are worn; without it they become trousers / shorts.
+uniform bool has_skirt = false;
 
 const vec3 SHOULDER = vec3(0.2, 1.43, 0.0);
 const float ELBOW_Y = 1.14;
 const vec3 HIP = vec3(0.09, 0.92, 0.0);
 const float KNEE_Y = 0.5;
 const float NECK_Y = 1.5;
+const float ANKLE_Y = 0.08;
+
+// Outfits (PedFigureMesh.OUTFIT_*), picked by seed index & 15.
+const int O_TEE_TROUSERS = 0;
+const int O_TEE_SHORTS = 1;
+const int O_HOODIE = 2;
+const int O_HIVIS = 3;
+const int O_DRESS = 4;
+const int O_SKIRT = 5;
+const int OUTFIT_TABLE[16] = int[16](0, 1, 2, 4, 0, 2, 5, 1, 2, 0, 3, 4, 1, 2, 5, 0);
 
 const int P_NONE = 0;      // locomotion only
 const int P_PHONE = 1;     // one hand at the ear
@@ -42,6 +57,8 @@ const int P_CLAP = 14;     // calm spectator
 const int P_JUMP = 15;     // cheering hard
 
 varying vec3 v_albedo;
+varying vec2 v_band;       // x: 1 on a hi-vis top, y: rest height (reflective bands)
+varying vec3 v_face;       // rest position on the head skin (z = 1 elsewhere): eyes
 
 struct Pose {
 	vec4 arm;      // l swing, r swing, l raise (outwards), r raise
@@ -140,6 +157,12 @@ Pose mix_pose(Pose a, Pose b, float k) {
 	return p;
 }
 
+// How far the sole of a leg is above its standing height: thigh angle a
+// (forward +), knee flex b.
+float foot_rise(float a, float b) {
+	return (HIP.y - ANKLE_Y) - ((HIP.y - KNEE_Y) * cos(a) + (KNEE_Y - ANKLE_Y) * cos(a - b));
+}
+
 // Rotation about +X through `pivot` (positive swings a hanging limb forward, -Z).
 void rot_x(inout vec3 v, inout vec3 n, vec3 pivot, float a) {
 	float c = cos(a);
@@ -161,7 +184,17 @@ void rot_z(inout vec3 v, inout vec3 n, vec3 pivot, float a) {
 void vertex() {
 	int part = int(UV.x * 16.0);
 	int cls = int(UV2.x * 8.0);
+	int group = int(UV2.y * 8.0);
 	float seed = COLOR.a;
+	// --- outfit: what this instance wears --------------------------------------
+	int look = int(floor(seed * 1024.0));
+	int outfit = OUTFIT_TABLE[look & 15];
+	if (!has_skirt) {
+		outfit = (outfit == O_DRESS) ? O_TEE_TROUSERS : ((outfit == O_SKIRT) ? O_TEE_SHORTS : outfit);
+	}
+	bool wears_skirt = outfit == O_DRESS || outfit == O_SKIRT;
+	bool wears_hat = outfit == O_HIVIS || ((look >> 4) & 3) == 3;
+	bool long_hair = ((look >> 6) & 1) == 1;
 	bool was_moving = INSTANCE_CUSTOM.y >= 50.0;
 	float rate = INSTANCE_CUSTOM.y - (was_moving ? 100.0 : 0.0);
 	float phase = INSTANCE_CUSTOM.x + rate * u_time;
@@ -174,8 +207,10 @@ void vertex() {
 	float walk_to = clamp(rate / 5.0, 0.0, 1.0);
 	float walk = mix(was_moving ? max(walk_to, 0.8) : 0.0, walk_to, k);
 	float run = clamp((rate - 9.5) / 5.0, 0.0, 1.0) * walk;
-	float sw = sin(phase);
-	float amp = walk * (0.48 + 0.35 * run);
+	float base_rise = min(foot_rise(p.leg.x, p.leg.z), foot_rise(p.leg.y, p.leg.w));
+	// Rounded triangle wave: the stance foot moves back at constant speed (no sliding).
+	float sw = asin(0.93 * sin(phase)) / 1.1944;
+	float amp = walk * (0.43 + 0.35 * run);
 	p.leg.x += sw * amp;
 	p.leg.y -= sw * amp;
 	// the knee folds while its leg swings forward
@@ -186,12 +221,31 @@ void vertex() {
 	p.arm.y += sw * arm_amp;
 	p.elbow += vec2(run * 1.2 * walk);
 	p.body.x += 0.04 * walk + 0.16 * run;
-	p.body.z += abs(cos(phase)) * 0.025 * walk;
+	// The lower foot carries the body: the hips drop by what the swing took off the leg.
+	p.body.z -= min(foot_rise(p.leg.x, p.leg.z), foot_rise(p.leg.y, p.leg.w)) - base_rise;
 
 	vec3 v = VERTEX;
 	vec3 n = NORMAL;
-	bool left = (part == 2 || part == 3 || part == 6 || part == 7);
+	float rest_y = v.y;
+	v_face = (part == 1 && cls == 0) ? v : vec3(0.0, 0.0, 1.0);
+	bool left = (part == 2 || part == 3 || part == 6 || part == 7 || part == 10);
 	float side = left ? -1.0 : 1.0;
+	// --- optional geometry ----------------------------------------------------
+	if (group == 0 && !wears_hat) {
+		v = vec3(0.0, 1.66, 0.0);
+	} else if (group == 2 && !long_hair) {
+		v = vec3(0.0, 1.62, 0.02);
+	} else if (group == 1) {
+		if (!wears_skirt) {
+			v = vec3(0.0, 0.92, 0.0);
+		} else {
+			// the hem follows the thighs: front with the leg that is forward, back with the other
+			float fwd = max(max(p.leg.x, p.leg.y), 0.0);
+			float back = min(min(p.leg.x, p.leg.y), 0.0);
+			float a = mix(back, fwd, smoothstep(-0.06, 0.06, -v.z)) * smoothstep(1.0, 0.6, v.y);
+			rot_x(v, n, vec3(0.0, HIP.y, 0.0), a);
+		}
+	}
 	// --- limbs --------------------------------------------------------------
 	if (part >= 2 && part <= 5) {
 		vec3 sh = vec3(SHOULDER.x * side, SHOULDER.y, 0.0);
@@ -204,10 +258,16 @@ void vertex() {
 		rot_x(v, n, sh, swing);
 	} else if (part >= 6) {
 		vec3 hp = vec3(HIP.x * side, HIP.y, 0.0);
-		if (part == 7 || part == 9) {
-			rot_x(v, n, vec3(hp.x, KNEE_Y, 0.0), -(left ? p.leg.z : p.leg.w));
+		float thigh = left ? p.leg.x : p.leg.y;
+		float knee = left ? p.leg.z : p.leg.w;
+		if (part >= 10) {
+			// the shoe stays (mostly) level whatever the shin does
+			rot_x(v, n, vec3(hp.x, ANKLE_Y, 0.0), -(thigh - knee) * 0.85);
 		}
-		rot_x(v, n, hp, left ? p.leg.x : p.leg.y);
+		if (part != 6 && part != 8) {
+			rot_x(v, n, vec3(hp.x, KNEE_Y, 0.0), -knee);
+		}
+		rot_x(v, n, hp, thigh);
 	} else if (part == 1) {
 		rot_x(v, n, vec3(0.0, NECK_Y, 0.0), p.head);
 	}
@@ -233,20 +293,54 @@ void vertex() {
 			vec3(0.45, 0.40, 0.32), vec3(0.30, 0.30, 0.32), vec3(0.55, 0.52, 0.45));
 	const vec3 hair[5] = vec3[5](vec3(0.08, 0.06, 0.05), vec3(0.25, 0.15, 0.08), vec3(0.50, 0.35, 0.15),
 			vec3(0.75, 0.72, 0.68), vec3(0.15, 0.12, 0.10));
-	vec3 col = COLOR.rgb;
+	const vec3 skirts[4] = vec3[4](vec3(0.10, 0.10, 0.12), vec3(0.55, 0.12, 0.16), vec3(0.16, 0.22, 0.40),
+			vec3(0.62, 0.55, 0.42));
+	const vec3 caps[4] = vec3[4](vec3(0.10, 0.12, 0.20), vec3(0.65, 0.10, 0.10), vec3(0.85, 0.84, 0.80),
+			vec3(0.18, 0.30, 0.20));
+	vec3 skin_col = skin[int(hash11(seed * 3.1) * 5.99)];
+	vec3 pants_col = pants[int(hash11(seed * 7.7 + 0.3) * 5.99)];
+	vec3 shirt_col = COLOR.rgb;
+	vec3 shoe_col = mix(vec3(0.08), vec3(0.85, 0.85, 0.82), step(0.6, hash11(seed * 5.3 + 0.9)));
+	bool orange = ((look >> 7) & 1) == 1;
+	if (outfit == O_HIVIS) {
+		shirt_col = orange ? vec3(1.0, 0.42, 0.04) : vec3(0.80, 0.95, 0.08);
+		pants_col = vec3(0.09, 0.11, 0.19);
+		shoe_col = vec3(0.16, 0.11, 0.07);
+	}
+	vec3 col = shirt_col;
 	if (cls == 0) {
-		col = skin[int(hash11(seed * 3.1) * 5.99)];
+		col = skin_col;
 	} else if (cls == 2) {
-		col = pants[int(hash11(seed * 7.7 + 0.3) * 5.99)];
+		col = (wears_skirt && part >= 6) ? skin_col : pants_col;      // bare legs under a skirt
+		if (group == 1) {
+			col = (outfit == O_DRESS) ? shirt_col : skirts[int(hash11(seed * 4.3 + 0.5) * 3.99)];
+		}
 	} else if (cls == 3) {
-		col = mix(vec3(0.08), vec3(0.85, 0.85, 0.82), step(0.6, hash11(seed * 5.3 + 0.9)));
+		col = shoe_col;
 	} else if (cls == 4) {
 		col = hair[int(hash11(seed * 9.4 + 0.6) * 4.99)];
+	} else if (cls == 5) {
+		col = (outfit == O_HOODIE || outfit == O_HIVIS) ? shirt_col : skin_col;
+	} else if (cls == 6) {
+		col = (outfit == O_TEE_SHORTS || wears_skirt) ? skin_col : pants_col;
+	} else if (cls == 7) {
+		col = (outfit == O_HIVIS) ? (orange ? vec3(0.92, 0.92, 0.88) : vec3(0.95, 0.80, 0.10))
+				: caps[int(hash11(seed * 6.1 + 0.2) * 3.99)];
 	}
 	v_albedo = col;
+	v_band = vec2((outfit == O_HIVIS && cls == 1 && part == 0) ? 1.0 : 0.0, rest_y);
 }
 
 void fragment() {
-	ALBEDO = v_albedo;
+	vec3 albedo = v_albedo;
+	if (v_band.x > 0.5) {
+		// two reflective bands round the chest of a hi-vis top
+		float band = max(step(abs(v_band.y - 1.07), 0.02), step(abs(v_band.y - 1.19), 0.02));
+		albedo = mix(albedo, vec3(0.78, 0.80, 0.80), band);
+	}
+	// eyes: two dark dots on the front of the head
+	float eye = length(vec2(abs(v_face.x) - 0.031, v_face.y - 1.652));
+	albedo = mix(albedo, vec3(0.06, 0.05, 0.05), step(v_face.z, -0.06) * (1.0 - smoothstep(0.008, 0.012, eye)));
+	ALBEDO = albedo;
 	ROUGHNESS = roughness;
 }

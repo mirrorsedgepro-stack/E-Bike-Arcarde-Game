@@ -126,6 +126,29 @@ var uturn_cooldown_s := 8.0
 var box_kerb_side := true               ## a third car closes the kerb side of a box-in (may ride the footpath edge on narrow streets)
 var box_decel := 2.0                    ## front car slows this gently (m/s^2): no brake checks
 var box_max_target_speed := 26.0        ## no box-in attempt above this rider speed
+# Slow / stopped rider (a bust in progress): no unit arrives at speed.
+## Every ground unit that is not already past a rider obeys
+##   v <= rider speed + 2 x max(0, rider speed - stopped_enter_speed) + sqrt(creep^2 + 2 x 0.6 x brake x max(0, d - approach_radius_m))
+## (d = centre distance), so next to a stopped rider it crawls and a fast
+## rider's escort is not affected. Pursuit units use `approach_creep`; units
+## merely driving by (ambient patrols, released cars) use `pass_speed` while
+## the rider is clear of their swept path (half width + 2 m).
+var approach_radius_m := 7.0
+var approach_creep := 2.5               ## m/s (9 km/h) inside the radius
+var pass_speed := 6.0
+var bike_approach_radius_m := 5.0       ## trail bikes (standoff 3.5 m)
+var bike_slot_m := 3.4                  ## trail bikes stop on the diagonals, outside the cars' slots
+## Box-in slots around a rider slower than `stopped_enter_speed` (until faster
+## than `stopped_exit_speed`): rear (rear_gap_m), front (stop_ahead_gap_m,
+## inside box_range_m), then the sides that are on a car lane.
+var stopped_enter_speed := 3.0
+var stopped_exit_speed := 6.0
+var stop_ahead_gap_m := 6.5
+var slot_kerb_slack_m := 0.6            ## a side slot may overhang its lane by this much
+## Released units (bust, escape) next to a slow rider stay put this long with
+## the lights on instead of driving off past them.
+var release_hold_s := 4.0
+var release_hold_range_m := 14.0
 var formation_range_m := 38.0           ## switch from route following to formation driving
 var flank_offset_m := 110.0             ## interceptors flank this far to the side (one block)
 var replan_s := 1.0
@@ -192,3 +215,4 @@ func fine_for(heat: int) -> int:
 func evade_total_s(heat: int) -> float:
 	var k := maxf(difficulty, 0.25)
 	return by_heat_f(lose_s, heat) + (by_heat_f(search_s, heat) + by_heat_f(cooldown_s, heat)) * k
+

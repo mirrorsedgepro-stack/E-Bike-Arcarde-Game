@@ -14,6 +14,10 @@ enum { FACE_TRAVEL, FACE_POINT, FACE_PLAYER, FACE_FIXED }
 enum { NEXT_UNKNOWN, NEXT_CHOSEN, NEXT_DEAD_END }
 
 const SEG_LEN := 8.0
+## A* expansions allowed for a stroll to a destination in the home chunk. A
+## destination on a footpath island the walker cannot reach would otherwise
+## search the whole network (Oran Park: ~100 ms); it just wanders instead.
+const PATH_SEARCH_LIMIT := 1500
 const LOD_NEAR_M := 60.0
 const LOD_MID_M := 160.0
 const PLAYER_SCAN_M := 50.0
@@ -1065,7 +1069,7 @@ func _choose_next() -> void:
 				var edges := d._edges_of(home_chunk)
 				if not edges.is_empty():
 					var dest := edges[int(rand() * edges.size()) % edges.size()]
-					var path: PackedInt32Array = g.find_path(_next_edge, dest, d.ped_mask)
+					var path: PackedInt32Array = g.find_path(_next_edge, dest, d.ped_mask, true, 0, PATH_SEARCH_LIMIT)
 					if path.size() >= 2 and path[0] == _next_edge:
 						_route = path
 						_route_i = 1

@@ -14,19 +14,19 @@ extends RefCounted
 ## triangles that are drawn.
 ##
 ## Rails (flat, down, kinked, and the two top edges of the ledge) carry a
-## grind path. The rail node is created by make_rail():
-##   1. res://grind/grind_rail.gd if it exists (the grind system's GrindRail),
-##   2. else res://stunts/grind_rail.gd (the scorer's GrindRail, so grinds are
-##      detected today),
-##   3. else a plain Path3D.
-## In every case it is in group "grind_rail" and gets rail_id, spot_id,
-## material_type, kind and difficulty_tier - as properties where the class
-## has them, as node metadata where it does not - plus the Curve3D. The rail's
-## tube, posts and static collision are built here.
+## grind path: make_rail() adds a GrindRail3D (res://grind/grind_rail_3d.gd),
+## which is in group "grind_rail" and registers itself in GrindRailIndex when
+## it enters the tree, so the GrindController can lock on it at once. It gets
+## rail_id, spot_id, material_type, kind and difficulty_tier from the piece.
+## Pieces with more than two points (the kinked rail) are fed as a polyline
+## densified along the curve (RAIL_POINT_SPACING), the kinks kept exactly.
+## The rail's tube, posts and static collision are built here; the body is in
+## group "grind_solid" so the bike stops colliding with it while it grinds.
 
 const LAYER_WORLD := 1
 const RAIL_GROUP := &"grind_rail"
-const RAIL_SCRIPTS: PackedStringArray = ["res://grind/grind_rail.gd", "res://stunts/grind_rail.gd"]
+const SOLID_GROUP := &"grind_solid"
+const RAIL_POINT_SPACING := 0.5
 const SURFACE_FALLBACK := 0
 
 const PIECES: Array[Dictionary] = [
@@ -103,6 +103,8 @@ static func build(id: StringName, ghost := false, spot_id: StringName = &"", ser
 		body.collision_mask = 0
 		body.set_meta(&"surface", surface_id(str(p.surface)))
 		body.set_meta(&"spot_piece", id)
+		if kind == "rail" or kind == "ledge":
+			body.add_to_group(SOLID_GROUP)
 		root.add_child(body)
 	var mesh_parent: Node3D = body if body != null else root
 
@@ -136,46 +138,54 @@ static func build(id: StringName, ghost := false, spot_id: StringName = &"", ser
 			var edge := PackedVector3Array([Vector3(x, size.y, size.z * 0.5), Vector3(x, size.y, -size.z * 0.5)])
 			_segment_box(mesh_parent, null, edge[0], edge[1], 0.05, COL_STEEL)
 			if not ghost:
+				# GrindRail3D ledges: the solid is on the LEFT of the point order.
+				if side < 0.0:
+					edge.reverse()
 				root.add_child(make_rail(p, edge, spot_id, "%s_%d_%s" % [id, serial, "l" if side < 0.0 else "r"]))
 	return root
 
 
 ## The grind path node for a rail / ledge edge (see the class comment).
-static func make_rail(p: Dictionary, pts: PackedVector3Array, spot_id: StringName, rail_id: String) -> Path3D:
-	var node: Path3D = null
-	for path in RAIL_SCRIPTS:
-		if ResourceLoader.exists(path):
-			var script := load(path) as Script
-			if script != null and script.can_instantiate():
-				var made: Variant = script.new()
-				if made is Path3D:
-					node = made
-					node.set_meta(&"rail_class", path)
-					break
-				elif made is Node:
-					(made as Node).free()
-	if node == null:
-		node = Path3D.new()
-		node.set_meta(&"rail_class", "Path3D")
-	node.name = "GrindRail_" + rail_id
-	if &"build_visual" in node:
-		node.set(&"build_visual", false)       # the tube and posts are built here
+static func make_rail(p: Dictionary, pts: PackedVector3Array, spot_id: StringName, rail_id: String) -> GrindRail3D:
 	var curve := Curve3D.new()
 	for pt in pts:
 		curve.add_point(pt)
-	node.curve = curve
+	var node := GrindRail3D.from_points(curve_points(curve) if pts.size() > 2 else pts,
+			p.get("material_type", &"stainless"), p.get("rail_kind", &"flat"), int(p.get("tier", 1)),
+			StringName(rail_id), spot_id)
+	node.name = "GrindRail_" + rail_id
+	node.build_visual = false                  # the tube and posts are built here
 	node.add_to_group(RAIL_GROUP)
-	var props := {
-		&"rail_id": StringName(rail_id), &"spot_id": spot_id,
-		&"material_type": p.get("material_type", &"stainless"),
-		&"kind": p.get("rail_kind", &"flat"), &"difficulty_tier": int(p.get("tier", 1)),
-	}
-	for key: StringName in props:
-		if key in node:
-			node.set(key, props[key])
-		else:
-			node.set_meta(key, props[key])
 	return node
+
+
+## A Curve3D as a polyline in its own space: every control point, plus points
+## at most `spacing` apart along each span (straight or curved).
+static func curve_points(curve: Curve3D, spacing := RAIL_POINT_SPACING) -> PackedVector3Array:
+	var out := PackedVector3Array()
+	if curve == null or curve.point_count == 0:
+		return out
+	out.append(curve.get_point_position(0))
+	for i in curve.point_count - 1:
+		var a := curve.get_point_position(i)
+		var b := curve.get_point_position(i + 1)
+		if curve.get_point_out(i) == Vector3.ZERO and curve.get_point_in(i + 1) == Vector3.ZERO:
+			var steps := maxi(int(ceil(a.distance_to(b) / maxf(spacing, 0.05))), 1)
+			for k in range(1, steps):
+				out.append(a.lerp(b, float(k) / steps))
+		else:
+			# Bezier span: fine samples, kept whenever `spacing` has built up.
+			var prev := a
+			var run := 0.0
+			for k in range(1, 64):
+				var q := curve.sample(i, k / 64.0)
+				run += prev.distance_to(q)
+				prev = q
+				if run >= spacing:
+					out.append(q)
+					run = 0.0
+		out.append(b)
+	return out
 
 
 ## Side profile of a solid as (s, y) points, counter-clockwise, s = distance

@@ -210,12 +210,27 @@ and rebuilds, after which the model's axles sit on the physics wheels (tested
 to 1 cm). It hides the placeholder parts (not its Rider) and offers
 `get_rider_mounts()`.
 
-Suggested roster entries (not applied; `game/data` belongs to another stream):
+Roster entries (**applied**: `BikeData.MODEL_BIKES` in `game/data/bikes.gd`;
+they exist in the garage only while the model is installed, see "Roster" and
+"Bike visuals" in `game/garage/README.md`). Names are fictional.
 
-| id | tier / base preset | geometry override | suggested price |
-|---|---|---|---|
-| ronny | Tier 2, `LightEmoto6kW` | wheelbase 1.2475, front/rear radius 0.322 / 0.334, head 64°, offset 0.04 | 4,500 |
-| moto_e | Tier 3, `Emoto20kW` | wheelbase 1.60, radii 0.295, head 62°, offset 0.03; needs lower com_height (about 0.45) | 18,000 |
+| model | roster id / name | tier / base preset | geometry override (measured on the model) | price | rider level |
+|---|---|---|---|---|---|
+| ronny | `wombat_rx7` "Wombat RX7" | Tier 2, `LightEmoto6kW` | wheelbase 1.2475, front/rear radius 0.3219 / 0.3338 (head 64°, offset 0.04 are the preset's) | 9,800 | 6 |
+| moto_e | `nullarbor_gt22` "Nullarbor GT22" | Tier 3, `Emoto20kW` | wheelbase 1.60, radii 0.2953 / 0.2952, head 62°, offset 0.03, com_height 0.56, 120 mm travel, slick tyres | 28,000 | 15 |
+
+The prices sit inside their tiers (the earlier suggestions of 4,500 / 18,000
+undercut the tier's cheapest bike). The scale of both is still the **assumed**
+wheelbase from `scripts/models/bikes/*.json`; if a real wheelbase is supplied,
+re-run the pipeline and copy the new measurements into the row's overrides
+(`bike_visuals_test.gd` fails when the row and the model disagree by 2 mm).
+
+Rider mounts: the measured ones from the json, with hand-tuned replacements
+in the row's `mounts` (model frame). ronny: pegs moved out to x = ±0.15 (the
+measured ±0.087 put the boots inside the frame). moto_e: seat moved back into
+the bucket (z 0.30, y 0.27) and the feet forward and out (±0.21, 0.22, −0.28);
+it is a feet-forward machine, so the rider sits low with the legs ahead, and
+at the assumed scale a 1.78 m rider is large for it (helmet above the screen).
 
 ## Cars
 

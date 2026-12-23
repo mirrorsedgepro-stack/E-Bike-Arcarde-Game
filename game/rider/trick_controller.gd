@@ -128,6 +128,21 @@ func touchdown() -> bool:
 	return false
 
 
+## Arcade peg-snap: the limbs come back NOW and are on the bike again within
+## `seconds` (never slower than the trick's own return). The input that held
+## the trick is dropped. Returns false when there was nothing to bring back.
+func snap_back(seconds: float) -> bool:
+	if phase == Phase.IDLE or trick == null:
+		return false
+	_held = false
+	_wanted = &""
+	if extension > 0.0:
+		var needed := extension * maxf(trick.return_time, 0.001)
+		_return_scale = maxf(_return_scale, needed / maxf(seconds, 0.01))
+	phase = Phase.RETURNING
+	return true
+
+
 ## Hard reset without signals (crash, respawn).
 func reset() -> void:
 	_clear_active()

@@ -18,6 +18,7 @@ enum Anchor {
 	BARS,     ## midpoint between the two grips (turns with the steering)
 	TAIL,     ## RiderMounts.tail_grab
 	SEAT,     ## RiderMounts.seat
+	GROUND,   ## the limb's own mount + offset, dropped onto the ground under the bike (a dragging foot)
 }
 
 @export var id: StringName
@@ -58,6 +59,11 @@ enum Anchor {
 @export var head_yaw := 0.0
 ## Pushes the knees outward (m of pole offset) - legs going around the arms.
 @export var knee_out := 0.0
+## The rider sits for this pose (wheelie stances); default = stands on the pegs.
+@export var seated := false
+## Feet that left the pegs stay level (standing / kneeling on the seat,
+## dragging on the ground) instead of hanging square to the shin.
+@export var feet_flat := false
 
 
 func feet_off_count() -> int:

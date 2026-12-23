@@ -62,6 +62,14 @@ public:
     }
     double get_volume() const { return volume_; }
     bool is_dualsense_active() const { return dualsense_.is_open(); }
+    // Game-side haptic events (see HapticsMixer::pulse / set_grind).
+    void pulse(double p_low, double p_high, double p_seconds) {
+        mixer_.pulse(static_cast<float>(p_low), static_cast<float>(p_high), p_seconds);
+    }
+    void set_grind(double p_level, double p_roughness) {
+        mixer_.set_grind(static_cast<float>(p_level), static_cast<float>(p_roughness));
+    }
+    Vector2 get_rumble() const { return Vector2(mixer_.frame().low_rumble, mixer_.frame().high_rumble); }
 
     void _ready() override {
         if (Engine::get_singleton()->is_editor_hint()) {
@@ -173,6 +181,9 @@ protected:
         ClassDB::bind_method(D_METHOD("set_volume", "volume"), &EBikeFeedback::set_volume);
         ClassDB::bind_method(D_METHOD("get_volume"), &EBikeFeedback::get_volume);
         ClassDB::bind_method(D_METHOD("is_dualsense_active"), &EBikeFeedback::is_dualsense_active);
+        ClassDB::bind_method(D_METHOD("pulse", "low", "high", "seconds"), &EBikeFeedback::pulse);
+        ClassDB::bind_method(D_METHOD("set_grind", "level", "roughness"), &EBikeFeedback::set_grind);
+        ClassDB::bind_method(D_METHOD("get_rumble"), &EBikeFeedback::get_rumble);
         ADD_PROPERTY(PropertyInfo(Variant::BOOL, "haptics_enabled"), "set_haptics_enabled", "get_haptics_enabled");
         ADD_PROPERTY(PropertyInfo(Variant::BOOL, "audio_enabled"), "set_audio_enabled", "get_audio_enabled");
         ADD_PROPERTY(PropertyInfo(Variant::BOOL, "use_dualsense_hid"), "set_use_dualsense_hid", "get_use_dualsense_hid");

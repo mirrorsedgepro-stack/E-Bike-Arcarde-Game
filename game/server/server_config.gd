@@ -52,6 +52,10 @@ const DEFAULTS := {
 	"max_accel": 400.0,              # m/s^2 between consecutive snapshots
 	"teleport_slack_m": 6.0,
 	"strike_limit": 240,             # violations per 10 s before a kick
+	# stunt combos and progression (docs/NETWORK.md 12c, 12d)
+	"combo_purse_cap": 5000,         # most cash one `time_trial` entry of a banked combo may add (venue purses are paid by the client)
+	"progression": true,             # keep a progression ledger per player id in <state_dir>/players/
+	"progression_max_players": 4096, # ledger files kept; further new player ids play unrecorded
 	# housekeeping
 	"state_dir": "user://server",
 	"stats_interval_s": 10.0,
@@ -180,6 +184,9 @@ func _clamp() -> void:
 	values["map"] = NetReader.sanitize(str(values["map"]).strip_edges().to_lower(), NetProtocol.MAX_MAP_ID_BYTES)
 	values["rail_map"] = NetReader.sanitize(str(values["rail_map"]).strip_edges().to_lower(), NetProtocol.MAX_MAP_ID_BYTES)
 	values["lobby_grace_s"] = clampf(values["lobby_grace_s"], 0.0, 86400.0)
+	values["combo_purse_cap"] = clampi(values["combo_purse_cap"], 0, 1000000)
+	values["progression_max_players"] = clampi(values["progression_max_players"], 0, 100000)
+	values["rail_dir"] = resolve_map_data_dir(str(values["rail_dir"]).strip_edges())
 	values["map_select"] = str(values["map_select"]).strip_edges().to_lower().replace("-", "_")
 	if not (values["map_select"] in ["first_player", "fixed"]):
 		errors.append("map_select must be first_player or fixed")
@@ -187,6 +194,47 @@ func _clamp() -> void:
 	if not (values["npc_mode"] in ["inprocess", "agent", "off"]):
 		errors.append("npc_mode must be inprocess, agent or off")
 		values["npc_mode"] = "inprocess"
+
+
+const MAP_DATA_DEFAULT := "res://assets/map_data"
+## What marks a directory as server-side map data (either is enough).
+const MAP_DATA_MARKERS: PackedStringArray = ["chunks/rails/index.json", "server/heightfields/index.json"]
+## How load_all() arrived at `rail_dir`: "config" (set explicitly), "project"
+## (the default, data is there: a development tree), "beside_pack" (the
+## default has no data, `map_data/` next to the pack has), "none".
+var map_data_source := "config"
+
+
+static func has_map_data(dir: String) -> bool:
+	for m: String in MAP_DATA_MARKERS:
+		if FileAccess.file_exists(dir.path_join(m)):
+			return true
+	return false
+
+
+## The map data directory to use. An explicit setting is taken as it is. The
+## default (`res://assets/map_data`) is right in a development tree; the
+## exported server pack leaves map data out (it is large and git-ignored), so
+## there the server-side subset that scripts/server-sync.sh puts NEXT TO the
+## pack is used: `<working dir>/map_data`, else `<engine binary dir>/map_data`.
+func resolve_map_data_dir(configured: String) -> String:
+	if configured.is_empty():
+		configured = MAP_DATA_DEFAULT
+	if configured != MAP_DATA_DEFAULT:
+		map_data_source = "config"
+		return configured
+	if has_map_data(configured):
+		map_data_source = "project"
+		return configured
+	for base: String in [OS.get_environment("PWD"), ".", OS.get_executable_path().get_base_dir()]:
+		if base.is_empty():
+			continue
+		var d := base.path_join("map_data").simplify_path()
+		if has_map_data(d):
+			map_data_source = "beside_pack"
+			return d
+	map_data_source = "none"
+	return configured
 
 
 ## Absolute state directory (created if missing).

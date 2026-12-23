@@ -76,6 +76,8 @@ const BUILDING_SURFACE := 3          ## roofs and walls: smooth concrete (PumpTa
 @export var terrain_backend := "auto"
 ## Building shadows (LOD0 only).
 @export var building_shadows := true
+## Use chunks/visual_lod/chunk_XX_YY_lod{0,1,2}.glb when a chunk has them (else the combined file).
+@export var use_lod_split := true
 
 var data: WorldData
 var terrain: WorldTerrain
@@ -99,6 +101,7 @@ var _jobs := {}                      # Vector2i -> job Dictionary
 var _gpu_gate := Mutex.new()
 var _frame_serial := 0
 var _preloaded := {}                 # scene path -> PackedScene, only during load_around_blocking()
+var _split_known := {}               # chunk stem -> bool (per-LOD visual files exist)
 var _want := {}                      # Vector2i -> level
 var _lru: Array[Vector2i] = []
 var _garbage: Array[Node] = []
@@ -121,6 +124,7 @@ func _ready() -> void:
 		data.open()
 	WorldSurface.bind(data)
 	WorldMaterials.preload_all(data.material_dir)
+	_read_ladder(-1)
 	if terrain == null:
 		terrain = WorldTerrain.create(_backend_choice())
 		if not terrain.setup(data):
@@ -223,7 +227,16 @@ func load_around_blocking(pos: Vector3, on_progress := Callable()) -> float:
 		for c in needed:
 			if level_of(c) == FULL:
 				continue
-			for rel: String in ["chunks/visual/%s.glb" % WorldData.stem(c.x, c.y), "chunks/roads/%s_roads.glb" % WorldData.stem(c.x, c.y)]:
+			var stem := WorldData.stem(c.x, c.y)
+			var rels: Array[String] = ["chunks/roads/%s_roads.glb" % stem]
+			if _has_lod_split(stem):
+				rels.append("chunks/visual_lod/%s_lod0.glb" % stem)
+				rels.append("chunks/visual_lod/%s_lod1.glb" % stem)
+				if level_of(c) < FAR:
+					rels.append("chunks/visual_lod/%s_lod2.glb" % stem)
+			else:
+				rels.append("chunks/visual/%s.glb" % stem)
+			for rel: String in rels:
 				var path := data.path_of(rel)
 				if ResourceLoader.exists(path, "PackedScene") and ResourceLoader.load_threaded_request(path, "PackedScene", true) == OK:
 					paths.append(path)
@@ -305,6 +318,41 @@ func apply_quality(skyline: int, building_lod0_end: float, terrain_detail: float
 	if terrain != null:
 		terrain.set_detail_scale(terrain_detail)
 	_want_dirty = true
+	_read_ladder(-1)
+	_restyle_loaded()
+
+
+# Building shadows and the texture limit of the Quality ladder (settings/quality.gd).
+func _read_ladder(preset: int) -> void:
+	var quality := get_node_or_null(^"/root/Quality")
+	if quality == null or not quality.has_method(&"settings"):
+		return
+	var row: Dictionary = quality.call(&"settings", preset)
+	building_shadows = bool(row.get("building_shadows", building_shadows))
+	if DisplayServer.get_name() != "headless":
+		WorldMaterials.set_texture_limit(int(row.get("texture_limit", 0)))
+
+
+# LOD distances and shadow casting of the building meshes that are already in
+# the tree (new chunks read the exports in their job). Main thread.
+func _restyle_loaded() -> void:
+	for coord: Vector2i in _chunks:
+		var c: WorldChunk = _chunks[coord]
+		if c.detail_root == null or not is_instance_valid(c.detail_root):
+			continue
+		for holder: Node in c.detail_root.get_children():
+			var nm := String(holder.name)
+			if not nm.begins_with("buildings"):
+				continue
+			var whole_lod1 := nm == "buildings_lod1"
+			for node: Node in holder.find_children("*", "MeshInstance3D", true, false):
+				var mi := node as MeshInstance3D
+				if not whole_lod1 and (nm == "buildings" and not String(mi.name).begins_with("lod1")):
+					mi.visibility_range_end = lod0_end
+					mi.cast_shadow = (GeometryInstance3D.SHADOW_CASTING_SETTING_ON if building_shadows
+							else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF)
+				else:
+					mi.visibility_range_begin = lod0_end
 
 
 ## p50 / p95 / p99 / max of the main-thread slices and the counters.
@@ -461,6 +509,7 @@ func _start_job(coord: Vector2i, level: int) -> void:
 	var job := {
 		"coord": coord, "level": level, "have": c.content, "existing_prep": c.terrain_prep,
 		"fallback_y": _fallback_y, "focus": _focus, "result": {},
+		"split": _has_lod_split(String(c.name)),
 	}
 	job["task"] = WorkerThreadPool.add_task(_job_thread.bind(job), false, "chunk %s" % c.name)
 	_jobs[coord] = job
@@ -542,7 +591,9 @@ func _job_thread(job: Dictionary) -> void:
 			ops.append([OP_TERRAIN_DETAIL, prep, terrain.insert_cost_ms()])
 
 	# --- buildings ----------------------------------------------------------
-	if build_visuals and (need_far or detail):
+	if build_visuals and (need_far or detail) and job["split"]:
+		_buildings_split(job, st, ops, name_stem, need_far, detail, clear_rects)
+	elif build_visuals and (need_far or detail):
 		_stage(job, st, "load buildings scene")
 		var g1 := _gpu_begin()
 		var root := _load_scene("chunks/visual/%s.glb" % name_stem)
@@ -647,6 +698,77 @@ func _job_thread(job: Dictionary) -> void:
 	res["job_ms"] = st["job_ms"]
 	res["stats"] = st
 	res["ops"] = ops
+
+
+## WORKER THREAD. Buildings from the per-LOD files (chunks/visual_lod, written
+## by tools/split_oran_park_lods.py): a FAR chunk loads the lod2 silhouette
+## alone (the combined file made the renderer create and upload every LOD0 /
+## LOD1 mesh of the chunk just to throw them away), and a FULL chunk gets
+## LOD0 and LOD1 as two scenes = two gated upload steps instead of one.
+func _buildings_split(job: Dictionary, st: Dictionary, ops: Array, name_stem: String, need_far: bool, detail: bool,
+		clear_rects: Array[Rect2]) -> void:
+	var base := "chunks/visual_lod/%s_" % name_stem
+	if need_far:
+		_stage(job, st, "load buildings scene")
+		var g := _gpu_begin()
+		var far_root := _load_scene(base + "lod2.glb")
+		_gpu_end(g)
+		if far_root != null:
+			_stage(job, st, "buildings materials")
+			for node in far_root.find_children("*", "MeshInstance3D", true, false):
+				var mi2 := node as MeshInstance3D
+				mi2.owner = null
+				mi2.get_parent().remove_child(mi2)
+				_share_materials(mi2, clear_rects)
+				mi2.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+				mi2.name = "buildings_lod2"
+				st["tris_lod2"] = _tri_count(mi2.mesh)
+				ops.append([OP_NODE_FAR, mi2, 0.2])
+				break
+			far_root.free()
+	if not detail:
+		return
+	for lod: int in 2:
+		_stage(job, st, "load buildings scene")
+		var g := _gpu_begin()
+		var root := _load_scene("%slod%d.glb" % [base, lod])
+		_gpu_end(g)
+		if root == null:
+			continue
+		_stage(job, st, "buildings materials")
+		var tris := 0
+		for node in root.find_children("*", "MeshInstance3D", true, false):
+			var mi := node as MeshInstance3D
+			_share_materials(mi, clear_rects)
+			if lod == 0:
+				mi.visibility_range_end = lod0_end
+				mi.visibility_range_end_margin = lod_margin
+				if not building_shadows:
+					mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+			else:
+				mi.visibility_range_begin = lod0_end
+				mi.visibility_range_begin_margin = lod_margin
+				mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+			tris += _tri_count(mi.mesh)
+		st["tris_lod%d" % lod] = tris
+		root.name = "buildings" if lod == 0 else "buildings_lod1"
+		ops.append([OP_NODE_DETAIL, root, 0.45 if lod == 0 else 0.25])
+
+
+## Main thread. True when the chunk has per-LOD visual files and they may be used.
+func _has_lod_split(stem: String) -> bool:
+	if not use_lod_split:
+		return false
+	var known: Variant = _split_known.get(stem)
+	if known == null:
+		known = false
+		for lod: int in 3:
+			var path := data.path_of("chunks/visual_lod/%s_lod%d.glb" % [stem, lod])
+			if ResourceLoader.exists(path, "PackedScene") or FileAccess.file_exists(path):
+				known = true
+				break
+		_split_known[stem] = known
+	return known
 
 
 ## WORKER THREAD. The steps that create GPU resources (meshes, textures) take

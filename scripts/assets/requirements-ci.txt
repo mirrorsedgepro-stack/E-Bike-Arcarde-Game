@@ -1,0 +1,8 @@
+# Python modules the unit tests in scripts/assets/tests import (CI installs
+# these into a venv; on the dev machine they come from the distribution, see
+# scripts/install-deps-sudo.sh). shapely >= 2.1 is required for
+# constrained_delaunay_triangles (Ubuntu 24.04 packages 2.0).
+numpy>=1.26
+pillow>=10.0
+shapely>=2.1
+pyproj>=3.6

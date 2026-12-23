@@ -638,7 +638,6 @@ func _test_builder() -> void:
 
 	# Every catalogue piece builds with collision + the surface meta; rails carry a grind path.
 	_check(SpotCatalog.PIECES.size() >= 8, "catalogue has %d pieces" % SpotCatalog.PIECES.size())
-	var rail_class := ""
 	for id in SpotCatalog.ids():
 		var node := SpotCatalog.build(id, false, &"kbm_test", 1)
 		var body := node.get_node_or_null(^"Body") as StaticBody3D
@@ -649,7 +648,7 @@ func _test_builder() -> void:
 		var kind := str(SpotCatalog.info(id).kind)
 		_check(rails.size() == (1 if kind == "rail" else (2 if kind == "ledge" else 0)), "%s: %d grind paths" % [id, rails.size()])
 		for r: Path3D in rails:
-			rail_class = str(r.get_meta(&"rail_class", ""))
+			_check(r is GrindRail3D, "%s: rail is not a GrindRail3D" % id)
 			_check(r.is_in_group(&"grind_rail") and r.curve != null and r.curve.point_count >= 2, "%s: rail not adoptable" % id)
 			for key: StringName in [&"rail_id", &"spot_id", &"material_type", &"kind", &"difficulty_tier"]:
 				_check(key in r or r.has_meta(key), "%s: rail has no %s" % [id, key])
@@ -658,7 +657,62 @@ func _test_builder() -> void:
 				"%s: the ghost has collision or a rail" % id)
 		ghost.free()
 		node.free()
-	print("builder: rails are instances of ", rail_class)
+	# Rails placed in the world are GrindRail3D the grind controller finds (GrindRailIndex).
+	for id: StringName in [&"rail_flat", &"rail_kinked", &"box_ledge"]:
+		var piece := SpotCatalog.build(id, false, &"kbm_test", 7)
+		world.add_child(piece)
+		piece.global_transform = Transform3D(Basis(Vector3.UP, 0.7), Vector3(300, 0, 300))
+		var control: Array = SpotCatalog.info(id).get("points", [])
+		for r: Path3D in piece.find_children("*", "Path3D", true, false):
+			var g := r as GrindRail3D
+			_check(g != null, "%s: placed rail is not a GrindRail3D" % id)
+			if g == null:
+				continue
+			g.refresh()                                   # moved after entering the tree
+			var d := GrindRailIndex.data_of(g)
+			_check(d != null and d.is_valid() and not d.cells.is_empty(), "%s: rail not in GrindRailIndex" % id)
+			if d == null:
+				continue
+			_check(d.rail_id == g.rail_id and String(d.rail_id).begins_with(String(id)) and d.spot_id == &"kbm_test"
+					and d.kind == SpotCatalog.info(id).rail_kind and d.material == SpotCatalog.info(id).material_type
+					and d.tier == int(SpotCatalog.info(id).tier), "%s: rail tags %s %s %s %s %d" % [id, d.rail_id, d.spot_id, d.kind, d.material, d.tier])
+			var mid := d.point_at(d.length * 0.5, d.segment_at(d.length * 0.5))
+			var hits: Array = []
+			GrindRailIndex.query(mid, hits)
+			_check(hits.has(d) and GrindRailIndex.query_radius(mid, 2.0).has(d), "%s: index query misses the rail" % id)
+			_check((piece.get_node(^"Body") as Node).is_in_group(&"grind_solid"), "%s: body not a grind solid" % id)
+			if id == &"rail_flat":
+				_check(d.points.size() == 2 and absf(d.length - 5.0) < 0.001, "rail_flat: %d points, %.2f m" % [d.points.size(), d.length])
+			elif id == &"rail_kinked":
+				var want_len := 0.0
+				var on_curve := true
+				for k in control.size():
+					var w: Vector3 = piece.global_transform * (control[k] as Vector3)
+					if k > 0:
+						want_len += (control[k - 1] as Vector3).distance_to(control[k])
+					var c := d.closest(w)
+					on_curve = on_curve and d.point_at(c[0], c[1]).distance_to(w) < 0.001
+				var max_gap := 0.0
+				for k in d.points.size() - 1:
+					max_gap = maxf(max_gap, d.points[k].distance_to(d.points[k + 1]))
+				_check(d.points.size() > control.size() and g.curve.point_count == d.points.size(), "rail_kinked: %d points for %d control points" % [d.points.size(), control.size()])
+				_check(on_curve and absf(d.length - want_len) < 0.001 and max_gap <= SpotCatalog.RAIL_POINT_SPACING + 0.001,
+						"rail_kinked: off its curve (length %.3f, want %.3f, gap %.2f)" % [d.length, want_len, max_gap])
+				var kinks := 0
+				for k in d.points.size():
+					if d.corner_angle(k) >= GrindRailData.KINK_ANGLE:
+						kinks += 1
+				_check(kinks == 2, "rail_kinked: %d kinks" % kinks)
+			else:
+				# Ledge: the solid (the box centre) is on the left of the point order.
+				var t := d.tangent(0)
+				var left := Vector3.UP.cross(t)
+				_check(left.dot(piece.global_position - d.points[0]) > 0.1, "box_ledge: solid not on the left of %s" % d.rail_id)
+		var gone: Array = piece.find_children("*", "Path3D", true, false)
+		world.remove_child(piece)
+		for r: Node in gone:
+			_check(GrindRailIndex.data_of(r) == null, "%s: rail still indexed after removal" % id)
+		piece.free()
 	# Ramp surface: a ray straight down onto the middle of a kicker hits its face, normal up-ish.
 	var kicker := SpotCatalog.build(&"kicker_m", false)
 	world.add_child(kicker)

@@ -22,17 +22,18 @@ the controller:
 
 * `GrindRailData` (plain data in the static `GrindRailIndex` hash grid, 16 m cells): what the chunk loader
   registers. No node per rail.
-* `GrindRail3D extends Path3D` (group `grind_rail`): the node form, used by the hero zones. Exports
+* `GrindRail3D extends Path3D` (group `grind_rail`): the node form, used by the hero zones and by Spot
+  Builder rails (`SpotCatalog.make_rail()`; registers itself in `GrindRailIndex` on entering the tree). Exports
   `rail_id`, `spot_id`, `material_type` (`&"stainless" | &"painted_steel" | &"waxed_concrete"`), `kind`
   (`&"flat" | &"down" | &"kinked" | &"curved" | &"ledge" | &"guardrail"`), `difficulty_tier` (1 - 5),
   `with_trigger` (adds a `GrindTrigger` Area3D; the lock test itself is analytic and does not need it).
-* Any other `Path3D` in group `grind_rail` (Spot Builder props): picked up by `GrindRailIndex.sync_group()`
+* Any other `Path3D` in group `grind_rail`: picked up by `GrindRailIndex.sync_group()`
   every 0.5 s. The same five names are read as properties or, failing that, as metadata; all are optional.
   Curve points are used as straight segments (bake curved props into points).
 
-The class is called `GrindRail3D` because `game/stunts/grind_rail.gd` already declares `class_name GrindRail`
-(the stunt system's first geometry-only sampler). `game/grind` supersedes it as the rail type: the stunt
-scorer reads the controller's state and no longer needs its own rails.
+The stunt system's first geometry-only sampler (`game/stunts/grind_rail.gd`, `class_name GrindRail`) has been
+removed: `game/grind` is the only rail type, and the stunt scorer reads the controller's state. (The node class
+keeps the name `GrindRail3D`.)
 
 Ledge convention: the solid is on the LEFT of the point order and the bike grinds on the right, so a ledge
 is one-way. Bars and guardrails can be ridden both ways.
@@ -92,6 +93,15 @@ Exports: `peg_offset` 0.09, `fifty_fifty_deg` 12, `stall_speed` 0.7, `pop_speed`
 | `stainless` | 0.08 | 36.6 m | bright sparks, crisp ring |
 | `painted_steel` | 0.14 | 21.8 m | medium sparks + paint chips, hollow clang |
 | `waxed_concrete` | 0.22 | 14.1 m | dust + sparse dull sparks, gritty scrape |
+
+**Part hook (waxed pegs).** One multiplier on the rail friction, `GrindController.friction_multiplier`
+(export, 0.1..2, default 1): `mu = GrindMaterials.friction(material) * friction_multiplier`, nothing else
+reads it. `set_part_friction_multiplier(m)` / `get_part_friction_multiplier()`. The garage sets it where it
+applies a build (`Garage.apply_to_bike()` -> `apply_part_flags(bike, flags)`, on the bike's child controller
+and on any node in group `grind_controller` whose `bike` is that bike); a controller that is added later
+reads the bike's `garage_flags` meta in `_ready()`. Flag `waxed_pegs` (part `pegs_waxed`) gives
+`PartData.WAXED_PEG_GRIND_FRICTION` = 0.6: on waxed concrete the 8 m/s slide goes from 14.1 m to 23.0 m
+(`grind_physics_test`, "waxed pegs").
 
 `GrindFx` takes one external slot (priority 85) from the `VfxDirector` budget: at most 110 spark + 70 debris
 particles, scaled by the director's grant. Sounds are synthesised at start-up (`GrindAudio`), no files.

@@ -20,6 +20,11 @@ enum { ST_PENDING, ST_READY }
 const VIOLATION_RESYNC := 30       ## consecutive rejected snapshots before the baseline is re-accepted
 const STRIKE_WINDOW_MS := 10000
 const RADAR_INTERVAL_S := 1.0
+const COMBO_WINDOW_SLACK_MS := 3000    ## how far before a combo's own start the server looks for its heat / air time
+const ESCAPE_GRANT_MS := 15000         ## a pursuit-escape reward may show up in a combo banked this long after it
+const SPOT_COMBO_MS := 20000           ## a SPOT_RESULT may quote the XP of a combo validated this long ago
+const BUSTED_HOLD_MS := 6500           ## arrested + released grace: HeatSystem ignores the rider (LivingWorld: 2.5 s + 4 s)
+const AIR_SEGMENTS := 32               ## finished flights remembered per player
 
 
 class Session:
@@ -36,6 +41,23 @@ class Session:
 	var bike_id := ""
 	var spec_json := ""
 	var mode := 0                      ## handling mode (P.MODE_REALISTIC / P.MODE_ARCADE)
+	var bike_tier := 0                 ## garage tier 1..4 of the bike in the session (0 = unknown): the server's own catalog by bike id, else the client's claim
+	var level := 0                     ## rider level shown on the name tag (client claim, 0 = unknown)
+	var title := 0                     ## P.TITLE_IDS index shown on the name tag (allow-listed)
+	var progress: PlayerProgressStore.Record   ## this server's ledger of the player id (null for agents)
+	# what the server itself saw of the rider, for the combo validator
+	var heat_log := PackedInt64Array() ## (ms, heat) pairs, oldest first
+	var air_start_ms := -1             ## sample time the current flight began (-1 = on the ground)
+	var air_log := PackedInt64Array()  ## (end ms, length ms) of finished flights
+	var escape_ms := -1000000          ## when the server granted the last pursuit-escape reward
+	var escape_cash := 0
+	var escape_mult := 1.0
+	var busted_ms := -1000000
+	var wet_ms := -1000000             ## last time the road was wet while this player was connected
+	var combo_ms := -1000000           ## last VALIDATED combo: when, its XP, whether it listed a grind
+	var combo_xp := 0
+	var combo_grind := false
+	var combo_rejected := 0
 	var best_score := 0                ## best banked combo since the current map was loaded
 	var join_seq := 0                  ## join order (the next map picker is the longest-connected player)
 	# last validated bike state (global coordinates)
@@ -93,6 +115,10 @@ var pursuit := PursuitState.new()
 var world := WorldState.new()
 var gates := TimingGates.new()
 var boards := Leaderboards.new()
+## Per-player-id progression ledgers (docs/NETWORK.md 12c). The host points it
+## at <state_dir>/players; unopened = in memory only.
+var progress := PlayerProgressStore.new()
+var validator := ComboBankValidator.new()
 ## Living world (traffic, pedestrians, police + heat) when a map with a road
 ## graph is configured (`map`, `sim_bundle`); null = demo cars only.
 var sim: WorldSim
@@ -102,6 +128,11 @@ var map_id := ""
 ## the demo population without a map. null = no map, every SPOT_RESULT is refused.
 var rails: RailCatalog
 var rail_map_id := ""                  ## the map the spot records are filed under
+## Headless terrain + building line of sight of a streamed map (Oran Park:
+## docs/WORLD_STREAMING.md 10), loaded per ACTIVE chunk. null = the map has no
+## server collision subset under cfg `rail_dir`; the sim then uses the bundle's
+## occluder boxes (Tokyo, grid) or sees through everything.
+var world_collision: WorldCollision
 ## Map selection (docs/NETWORK.md 12a). `map_select=first_player`: the server
 ## boots in MAP_LOBBY with nothing loaded; the first player to join (the
 ## picker) chooses one of `map_list`; an empty server returns to the lobby
@@ -133,6 +164,9 @@ var stat_packets_in := 0
 var stat_spot_results := 0             ## accepted SPOT_RESULT messages
 var stat_spot_rejected := 0            ## implausible ones (also counted in stat_violations)
 var stat_spot_records := 0             ## record changes broadcast
+var stat_spot_xp_dropped := 0          ## SPOT_RESULT XP claims without a validated combo behind them
+var stat_combo_accepted := 0           ## COMBO_BANKED that passed ComboBankValidator
+var stat_combo_rejected := 0           ## implausible ones (also counted in stat_violations)
 
 var _snap := NetBikeSnapshot.new()
 var _buf := PackedByteArray()
@@ -186,6 +220,7 @@ func _init(p_cfg: ServerConfig, p_transport: Object) -> void:
 			map_list.append(map_id)
 			default_map = map_id
 	gates.max_speed = cfg.f("max_speed")
+	progress.max_players = cfg.i("progression_max_players")
 	if map_state == P.MAP_LOADED and rails == null:
 		_load_rails()
 
@@ -232,6 +267,7 @@ func _start_sim(want: String) -> bool:
 	map_id = want
 	stat_maps_loaded += 1
 	_load_rails()
+	_load_world_collision()
 	sim.heat.escaped.connect(_on_sim_escaped)
 	sim.heat.busted.connect(_on_sim_busted)
 	ServerLog.info("sim_ready", {"map": want, "source": data.source, "lanes": data.graph.edge_count(),
@@ -249,6 +285,7 @@ func _unload_map(reason: String) -> void:
 		sim.heat.escaped.disconnect(_on_sim_escaped)
 		sim.heat.busted.disconnect(_on_sim_busted)
 	npc_world.ctx = null
+	world_collision = null
 	sim = null
 	map_id = ""
 	rails = null
@@ -348,6 +385,10 @@ func _drop_player(s: Session, reason: int) -> void:
 		sim.remove_player(s.player_id)
 	if s.role == P.ROLE_AGENT:
 		npc_world.remove_owner(s.player_id)
+	if s.progress != null:
+		s.progress.last_seen = int(Time.get_unix_time_from_system())
+		progress.mark(s.progress)
+		progress.save_dirty()
 	for o: Session in players.values():
 		o.rel_players.erase(s)
 	_broadcast(NetMessages.encode_player_leave(s.player_id, reason), P.CH_EVENT)
@@ -454,6 +495,8 @@ func packet(peer_id: int, data: PackedByteArray) -> void:
 			_on_player_mode(s, data)
 		P.MSG_SPOT_RESULT:
 			_on_spot_result(s, data)
+		P.MSG_PLAYER_INFO:
+			_on_player_info(s, data)
 		_:
 			_malformed(s, "type_%d" % type)
 
@@ -518,6 +561,11 @@ func _on_hello(s: Session, data: PackedByteArray) -> void:
 	s.bike_id = h.bike_id
 	s.spec_json = h.spec_json if not NetMessages.spec_from_json(h.spec_json).is_empty() else ""
 	s.mode = h.mode
+	s.bike_tier = bike_tier_of(s.bike_id, h.tier)
+	s.level = h.level
+	s.title = h.title
+	if s.role == P.ROLE_PLAYER and cfg.b("progression"):
+		s.progress = progress.load_player(h.uid, s.name, int(Time.get_unix_time_from_system()))
 	_join_counter += 1
 	s.join_seq = _join_counter
 	s.state = ST_READY
@@ -547,6 +595,9 @@ func _on_hello(s: Session, data: PackedByteArray) -> void:
 		_send(s, NetMessages.encode_leaderboard(board, boards.top(board, P.MAX_LEADERBOARD_ENTRIES)), P.CH_EVENT, true)
 	if s.role == P.ROLE_PLAYER:
 		_send_spot_table(s)
+		if s.progress != null:
+			_send(s, NetMessages.encode_progression(PlayerProgressStore.to_wire(s.progress)), P.CH_BULK, true)
+			s.progress.first_visit = false
 	for o: Session in players.values():
 		if pursuit.get_heat(o.player_id) > 0:
 			_send(s, _heat_message(o.player_id), P.CH_EVENT, true)
@@ -558,7 +609,10 @@ func _on_hello(s: Session, data: PackedByteArray) -> void:
 		_broadcast_scoreboard()
 	ServerLog.info("player_joined", {"id": pid, "name": s.name, "role": s.role, "addr": s.address,
 			"mode": P.MODE_NAMES[s.mode], "map": map_id, "lobby": map_state == P.MAP_LOBBY,
-			"bike": s.bike_id, "spec_bytes": s.spec_json.length(), "players": player_count()})
+			"bike": s.bike_id, "tier": s.bike_tier, "level": s.level, "title": String(P.TITLE_IDS[s.title]),
+			"ledger": (s.progress.hex.substr(0, 8) if s.progress != null and not s.progress.hex.is_empty() else "none"),
+			"ledger_xp": s.progress.prog.xp_total if s.progress != null else 0,
+			"spec_bytes": s.spec_json.length(), "players": player_count()})
 
 
 func _free_player_id() -> int:
@@ -585,7 +639,23 @@ func _unique_name(want: String) -> String:
 
 func _roster_entry(s: Session) -> Dictionary:
 	return {"id": s.player_id, "role": s.role, "heat": pursuit.get_heat(s.player_id),
-		"spec_hash": NetMessages.spec_hash(s.spec_json), "name": s.name, "bike_id": s.bike_id, "mode": s.mode}
+		"spec_hash": NetMessages.spec_hash(s.spec_json), "name": s.name, "bike_id": s.bike_id, "mode": s.mode,
+		"level": s.level, "title": s.title}
+
+
+static var _catalog_tiers: Dictionary = {}
+
+## Garage tier (1..4) of a bike id: the server's own copy of the bike roster
+## (res://data/bikes.gd is in the server pack) decides; an id the roster does
+## not have falls back to the tier the client sent (0 = unknown: the combo
+## validator then assumes the most generous class).
+static func bike_tier_of(bike_id: String, claimed: int) -> int:
+	if _catalog_tiers.is_empty():
+		for b: Dictionary in BikeData.BIKES:
+			_catalog_tiers[String(b.get("id", ""))] = int(b.get("tier", 0))
+	if _catalog_tiers.has(bike_id):
+		return int(_catalog_tiers[bike_id])
+	return clampi(claimed, 0, P.MAX_BIKE_TIER)
 
 
 # ----------------------------------------------------------- BIKE_STATE -----
@@ -652,8 +722,11 @@ func _on_bike_state(s: Session, data: PackedByteArray) -> void:
 	s.consecutive_violations = 0
 	if teleport:
 		s.last_teleport_ms = now_ms
+	_track_air(s, (snap.flags & P.BF_AIRBORNE) != 0 and (snap.flags & (P.BF_CRASHED | P.BF_RAGDOLL)) == 0, t)
 	if sim != null:
 		_feed_sim_state(s, snap.flags, speed, Vector3(gx, gy, gz))
+		s.sim_state[&"stunting"] = snap.stunting
+		s.sim_state[&"covered"] = snap.covered or _server_covered(gx, gy, gz)
 	s.gx = gx
 	s.gy = gy
 	s.gz = gz
@@ -693,6 +766,65 @@ func _feed_sim_state(s: Session, flags: int, speed: float, pos: Vector3) -> void
 	st[&"crashed"] = crashed
 
 
+# Flights the server saw (airborne flag of accepted snapshots, sample times):
+# the combo validator bounds flips / 360s with them.
+func _track_air(s: Session, airborne: bool, t_ms: int) -> void:
+	if airborne:
+		if s.air_start_ms < 0:
+			s.air_start_ms = t_ms
+	elif s.air_start_ms >= 0:
+		var length := NetCodec.time_diff(t_ms, s.air_start_ms)
+		s.air_start_ms = -1
+		if length > 0:
+			if s.air_log.size() >= AIR_SEGMENTS * 2:
+				s.air_log = s.air_log.slice(2)
+			s.air_log.append(now_ms)
+			s.air_log.append(mini(length, 60000))
+
+
+## { max_air_s, air_total_s } of the last `window_ms`.
+func _air_seen(s: Session, window_ms: int) -> Dictionary:
+	var longest := 0
+	var total := 0
+	var i := 0
+	while i < s.air_log.size():
+		if now_ms - s.air_log[i] <= window_ms:
+			longest = maxi(longest, s.air_log[i + 1])
+			total += s.air_log[i + 1]
+		i += 2
+	if s.air_start_ms >= 0:
+		var run := clampi(NetCodec.time_diff(s.state_ms, s.air_start_ms), 0, 60000)
+		longest = maxi(longest, run)
+		total += run
+	return {"max_air_s": longest * 0.001, "air_total_s": total * 0.001}
+
+
+func _note_heat(s: Session, heat: int) -> void:
+	if s.heat_log.size() >= 64:
+		s.heat_log = s.heat_log.slice(2)
+	s.heat_log.append(now_ms)
+	s.heat_log.append(heat)
+
+
+## The highest heat the player had in the last `window_ms` (the server's own
+## pursuit state, never the client's word).
+func _heat_peak(s: Session, window_ms: int) -> int:
+	var peak := pursuit.get_heat(s.player_id)
+	var i := s.heat_log.size() - 2
+	while i >= 0:
+		peak = maxi(peak, int(s.heat_log[i + 1]))
+		if now_ms - s.heat_log[i] > window_ms:
+			break                      # the level that was current when the window opened
+		i -= 2
+	return peak
+
+
+# The server's own idea of "under a roof" where it has building data (Oran
+# Park: WorldCollision prisms). Elsewhere only the client's flag counts.
+func _server_covered(_gx: float, _gy: float, _gz: float) -> bool:
+	return false
+
+
 # ------------------------------------------------------- reliable events ----
 
 func _on_loadout(s: Session, data: PackedByteArray) -> void:
@@ -708,14 +840,23 @@ func _on_loadout(s: Session, data: PackedByteArray) -> void:
 		return
 	s.bike_id = d.bike_id
 	s.spec_json = d.spec_json
+	s.bike_tier = bike_tier_of(s.bike_id, d.tier)
 	var msg := NetMessages.encode_player_loadout(s.player_id, s.bike_id, s.spec_json)
 	for o: Session in players.values():
 		if o != s:
 			_send(o, msg, P.CH_BULK, true)
-	ServerLog.info("loadout_changed", {"id": s.player_id, "bike": s.bike_id})
+	ServerLog.info("loadout_changed", {"id": s.player_id, "bike": s.bike_id, "tier": s.bike_tier})
 
 
+# A banked combo (docs/NETWORK.md 12d). The client scores; the server decides
+# whether the claim is plausible for THIS player right now - with its own
+# pursuit heat, its own bike tier, the flights it saw, the rewards it granted -
+# and only then lets it touch the boards, the scoreboard, the ledger and (via
+# combo_xp) the rail spot XP records.
 func _on_combo(s: Session, data: PackedByteArray) -> void:
+	if s.role != P.ROLE_PLAYER:
+		_malformed(s, "combo_from_agent")
+		return
 	if not s.lim_event.allow(now_ms, 4.0):
 		_limited(s)
 		return
@@ -723,24 +864,80 @@ func _on_combo(s: Session, data: PackedByteArray) -> void:
 	if d.is_empty():
 		_malformed(s, "combo")
 		return
-	var score := boards.validate_combo(d.score, d.multiplier, d.stunts)
-	if score < 0:
+	var ids: Array = d.stunt_ids
+	var window := int(float(d.duration_s) * 1000.0) + COMBO_WINDOW_SLACK_MS
+	var ctx := _air_seen(s, window)
+	ctx["heat"] = _heat_peak(s, window)
+	ctx["bike_tier"] = s.bike_tier
+	ctx["wet_possible"] = world.wetness > 0.01 or now_ms - s.wet_ms < 60000
+	var bonus := 0
+	if now_ms - s.escape_ms <= ESCAPE_GRANT_MS and ids.has(&"pursuit_escape"):
+		bonus += s.escape_cash
+		ctx["cash_payout_multiplier"] = s.escape_mult
+	bonus += ids.count(&"time_trial") * cfg.i("combo_purse_cap")
+	ctx["bonus_cash"] = bonus
+	var r := validator.validate(ids, d.duration_s, int(d.mode), int(d.xp), int(d.cash), ctx)
+	var why := String(r.reason)
+	if r.ok and (int(d.xp) > boards.max_combo_score or (int(d.xp) <= 0 and int(d.cash) <= 0)):
+		r.ok = false
+		why = "out_of_range"
+	if not r.ok:
 		stat_violations += 1
-		ServerLog.warn("combo_rejected", {"id": s.player_id, "score": d.score, "mult": d.multiplier})
+		stat_combo_rejected += 1
+		s.combo_rejected += 1
+		ServerLog.warn("combo_rejected", {"id": s.player_id, "name": s.name, "reason": why, "detail": r.detail,
+				"xp": d.xp, "cash": d.cash, "stunts": ids.size(), "duration_s": d.duration_s,
+				"heat": ctx.heat, "tier": s.bike_tier, "air_s": ctx.max_air_s, "count": s.combo_rejected})
+		_send(s, NetMessages.encode_notice(P.NOTICE_INFO, "Combo not counted by the server (%s)" % why), P.CH_EVENT, true)
+		_strike(s, 1)
 		return
+	stat_combo_accepted += 1
+	var score: int = d.xp
+	s.combo_ms = now_ms
+	s.combo_xp = score
+	s.combo_grind = ids.has(&"grind_5050") or ids.has(&"grind_feeble") or ids.has(&"rail_transfer")
+	s.escape_ms = -1000000             # a granted reward is spent by the combo that carried it
 	if sim != null and s.has_state:
 		sim.report_event(&"stunt", s.player_id, Vector3(s.gx, s.gy, s.gz), {"points": score})
-	boards.add("total_score", s.name, score)
-	_broadcast(NetMessages.encode_leaderboard("total_score", boards.top("total_score", P.MAX_LEADERBOARD_ENTRIES)), P.CH_EVENT)
-	if boards.submit("best_combo", s.name, score):
-		_broadcast(NetMessages.encode_leaderboard("best_combo", boards.top("best_combo", P.MAX_LEADERBOARD_ENTRIES)), P.CH_EVENT)
-	# Session scoreboard: best single banked combo since this map was loaded.
-	var improved := score > s.best_score
-	if improved:
-		s.best_score = score
-		_broadcast_scoreboard()
-	ServerLog.info("combo_banked", {"id": s.player_id, "name": s.name, "score": score,
-			"stunts": d.stunts, "duration_s": d.duration_s, "mode": P.MODE_NAMES[int(d.mode)], "session_best": s.best_score, "improved": improved})
+	var improved := false
+	if score > 0:
+		boards.add("total_score", s.name, score)
+		_broadcast(NetMessages.encode_leaderboard("total_score", boards.top("total_score", P.MAX_LEADERBOARD_ENTRIES)), P.CH_EVENT)
+		if boards.submit("best_combo", s.name, score):
+			_broadcast(NetMessages.encode_leaderboard("best_combo", boards.top("best_combo", P.MAX_LEADERBOARD_ENTRIES)), P.CH_EVENT)
+		# Session scoreboard: best single banked combo since this map was loaded.
+		improved = score > s.best_score
+		if improved:
+			s.best_score = score
+			_broadcast_scoreboard()
+	if s.progress != null:
+		progress.apply_combo(s.progress, score, int(d.cash), ids, d.duration_s, s.bike_tier)
+		_send(s, NetMessages.encode_progression(PlayerProgressStore.to_wire(s.progress)), P.CH_BULK, true)
+		# LAN prestige: XP this server has validated, per name (docs/NETWORK.md 12c).
+		if boards.submit("lan_xp", s.name, s.progress.prog.xp_total):
+			_broadcast(NetMessages.encode_leaderboard("lan_xp", boards.top("lan_xp", P.MAX_LEADERBOARD_ENTRIES)), P.CH_EVENT)
+	ServerLog.info("combo_banked", {"id": s.player_id, "name": s.name, "score": score, "cash": d.cash,
+			"stunts": ids.size(), "duration_s": d.duration_s, "mode": P.MODE_NAMES[int(d.mode)],
+			"max_xp": r.max_xp, "max_cash": r.max_cash, "heat": ctx.heat, "tier": s.bike_tier,
+			"session_best": s.best_score, "improved": improved,
+			"ledger_xp": s.progress.prog.xp_total if s.progress != null else 0})
+
+
+# Name-tag data changed (level up, another title picked).
+func _on_player_info(s: Session, data: PackedByteArray) -> void:
+	if not s.lim_event.allow(now_ms):
+		_limited(s)
+		return
+	var d := NetMessages.decode_player_info_c2s(data)
+	if d.is_empty() or s.role != P.ROLE_PLAYER:
+		_malformed(s, "player_info")
+		return
+	if s.level == int(d.level) and s.title == int(d.title):
+		return
+	s.level = d.level
+	s.title = d.title
+	_broadcast(NetMessages.encode_player_info_relay(s.player_id, s.level, s.title), P.CH_EVENT)
+	ServerLog.info("player_info", {"id": s.player_id, "name": s.name, "level": s.level, "title": String(P.TITLE_IDS[s.title])})
 
 
 func _on_gate(s: Session, data: PackedByteArray) -> void:
@@ -856,6 +1053,25 @@ func _load_rails() -> void:
 			"ms": (Time.get_ticks_usec() - t0) / 1000.0})
 
 
+# The streamed map (oran_park) brings height fields and
+# building footprints for the server: police / helicopter line of sight then
+# comes from them, for the active chunks only (57 KiB and 5.6 ms per chunk).
+func _load_world_collision() -> void:
+	world_collision = null
+	if sim == null or map_id != "oran_park":
+		return
+	var wc := WorldCollision.new()
+	if not wc.open(cfg.s("rail_dir")):
+		ServerLog.warn("world_collision_missing", {"map": map_id, "dir": cfg.s("rail_dir"),
+				"hint": "server/heightfields/index.json not found: police see through buildings and hills"})
+		return
+	world_collision = wc
+	sim.ctx.los_override = wc.line_of_sight
+	if not _active_sent.is_empty():
+		wc.set_active_chunks(_active_sent)
+	ServerLog.info("world_collision_ready", {"map": map_id, "dir": cfg.s("rail_dir")})
+
+
 # The whole record table of the loaded map (only spots the catalog still has,
 # only rows with a holder) in pages of MAX_SPOT_RECORDS_PER_PACKET on the bulk
 # channel. An empty table (also: no map, no rails) is still one packet, so the
@@ -889,6 +1105,19 @@ func _on_spot_result(s: Session, data: PackedByteArray) -> void:
 	var spot: String = d.spot
 	var info: Dictionary = rails.spot_info(StringName(spot)) if rails != null else {}
 	var why := boards.spots.validate(info, d, s.has_state, Vector3(s.gx, s.gy, s.gz))
+	# The XP board only takes what the combo validator has passed: the claim
+	# must not exceed this player's last validated combo, which must be recent
+	# and must have listed a grind (docs/NETWORK.md 12d).
+	# Without one the XP claim alone is dropped (and counted); the distance,
+	# which has its own checks above, still stands.
+	if why == SpotRecordStore.OK and int(d.xp) > 0 \
+			and (now_ms - s.combo_ms > SPOT_COMBO_MS or not s.combo_grind or int(d.xp) > s.combo_xp):
+		stat_violations += 1
+		stat_spot_xp_dropped += 1
+		ServerLog.warn("spot_xp_dropped", {"id": s.player_id, "name": s.name, "spot": spot,
+				"reason": SpotRecordStore.REASON_NAMES[SpotRecordStore.REASON_COMBO], "xp": d.xp,
+				"combo_xp": s.combo_xp if now_ms - s.combo_ms <= SPOT_COMBO_MS else 0, "count": stat_spot_xp_dropped})
+		d.xp = 0
 	if why != SpotRecordStore.OK:
 		stat_violations += 1
 		stat_spot_rejected += 1
@@ -1023,6 +1252,9 @@ func tick(dt: float, p_now_ms: int) -> void:
 				_unload_map("empty for %.0f s" % _empty_s)
 
 	world.tick(dt)
+	if world.wetness > 0.01:
+		for s: Session in players.values():
+			s.wet_ms = now_ms
 	if world.dirty:
 		world.mark_sent()
 		_broadcast(NetMessages.encode_world_state(now_ms, world.to_dict()), P.CH_EVENT)
@@ -1045,6 +1277,9 @@ func tick(dt: float, p_now_ms: int) -> void:
 			sim.wetness = world.wetness
 			for s: Session in players.values():
 				if s.role == P.ROLE_PLAYER and s.has_state:
+					# What HeatSystem needs beyond the snapshot flags (docs/INTEGRATION.md 2).
+					s.sim_state[&"bike_tier"] = s.bike_tier if s.bike_tier > 0 else 1
+					s.sim_state[&"in_venue"] = now_ms - s.busted_ms < BUSTED_HOLD_MS
 					sim.set_player(s.player_id, Vector3(s.gx, s.gy, s.gz), s.vel, s.sim_state)
 			sim.pre_tick(npc_dt, now_ms)
 		npc_world.tick(npc_dt, now_ms)
@@ -1063,6 +1298,7 @@ func tick(dt: float, p_now_ms: int) -> void:
 
 	for pid: int in _heat_dirty:
 		if players.has(pid):
+			_note_heat(players[pid], pursuit.get_heat(pid))
 			_broadcast(_heat_message(pid), P.CH_EVENT)
 			ServerLog.info("heat_changed", {"id": pid, "heat": pursuit.get_heat(pid),
 					"group": pursuit.get_group_id(pid)})
@@ -1096,6 +1332,8 @@ func _update_interest(dt: float) -> void:
 		_active_sent = active.duplicate()
 		if _inprocess:
 			npc_world.set_active_chunks(active)
+			if world_collision != null:
+				world_collision.set_active_chunks(active)
 		for s: Session in players.values():
 			if s.role == P.ROLE_AGENT:
 				_send_agent_chunks(s)
@@ -1264,12 +1502,20 @@ func _heat_message(pid: int) -> PackedByteArray:
 
 func _on_sim_escaped(pid: int, cash: int, multiplier: float) -> void:
 	_heat_outcome[pid] = {"outcome": P.HEAT_OUTCOME_ESCAPED, "cash": cash, "mult": multiplier}
+	var s: Session = players.get(pid)
+	if s != null:
+		s.escape_ms = now_ms           # the combo validator will accept this reward once
+		s.escape_cash = cash
+		s.escape_mult = multiplier
 	_heat_dirty[pid] = true
 	ServerLog.info("pursuit_escaped", {"id": pid, "cash": cash, "mult": multiplier})
 
 
 func _on_sim_busted(pid: int, fine: int) -> void:
 	_heat_outcome[pid] = {"outcome": P.HEAT_OUTCOME_BUSTED, "fine": fine}
+	var s: Session = players.get(pid)
+	if s != null:
+		s.busted_ms = now_ms           # arrested, then released: no offences meanwhile (`in_venue`)
 	_heat_dirty[pid] = true
 	ServerLog.info("pursuit_busted", {"id": pid, "fine": fine})
 

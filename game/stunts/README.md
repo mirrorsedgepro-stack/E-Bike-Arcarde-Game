@@ -17,7 +17,6 @@ stunt pays follows one formula whose numbers all live in `res://data/stunts/`.
 | `stunt_scorer.gd` | `StuntScorer` (Node, group `stunt_scorer`). Runs the detector, feeds the engine, pays `Wallet` and `RiderProgression`. |
 | `combo_bank_validator.gd` | `ComboBankValidator` (RefCounted). Server-side plausibility check of a banked combo. |
 | `stunt_table.gd` | `StuntTable`: stunt id constants and display names only. |
-| `grind_rail.gd` | `GrindRail` (Path3D). **Superseded** by `game/grind` - unused, see "Grinds". |
 | `../economy/rider_progression.gd` | `RiderProgression`: level, mastery tracks, titles, gates, save section. |
 | `../ui/stunt_hud.gd` | `StuntHud`: live trick, multiplier, freshness, pot, landing stamp, level / XP bar, toasts. |
 
@@ -99,6 +98,20 @@ cash = base_cash x units x M_landing x M_combo x M_mode_cash x M_bike x M_risk x
 - **M_risk**: +0.25 per heat level while the police have line of sight
   (x2.25 at heat 5); wet asphalt x1.25. A traffic near miss (< 1.2 m at
   > 40 km/h) is a flat +150 XP bonus in the pot, not multiplied.
+
+- **M_style** (wheelie stances, low pay): `StuntTuning.style_modifiers` -
+  `foot_drag` 1.10, `knee_knock` 1.10, `knee_to_knee_hop` 1.15,
+  `side_saddle` 1.20, `seat_stander` 1.25. It only touches per-second stunts
+  of `style_category` (`balance`: wheelie, manual, 12 o'clock) and is
+  time-weighted: `1 + sum((m - 1) x seconds in that stance) / paid seconds`,
+  counting only while the rig's `get_stance_state()` is held (phase 2) for at
+  least `style_min_hold_s` (0.3 s), capped at the largest table value. Not in
+  the two lines above because it is 1.0 for everything else; the breakdown
+  has `style`, `describe()` prints `x style 1.20` when it is not 1, the
+  detail of `stunt_scored` has `style`, `style_id`, `style_seconds`, and
+  `StuntScorer.get_state()` has the live `style` / `style_id` for a HUD.
+  `ComboBankValidator` allows the largest style multiplier on those stunts
+  (per-second rate and `max_xp_per_second()`), nothing on any other.
 
 `StuntScoringEngine.compute()` returns the breakdown (every factor, XP and
 cash); `stunt_scored`'s `detail.breakdown` carries it, and
@@ -228,10 +241,9 @@ Keys read: `grinding`, `rail_id`, `spot_id`, `material`, `kind`, `stance`
   summed over the rails of the chain, else speed x time). Nothing is emitted
   for a forfeited combo.
 
-`grind_rail.gd` (`GrindRail`, a Path3D with a geometric lock test,
-`sample_all()` / `probe()` / `from_points()`) was written before that
-contract existed. Nothing uses it any more except one case of
-`stunt_scoring_test.gd`; delete both together once `game/grind` has its own rail.
+Rails are `GrindRail3D` / `GrindRailData` of `game/grind` (docs/GRIND_RAILS.md);
+the stunt system has no rail type of its own. The old `grind_rail.gd`
+(`GrindRail`) and its case in `stunt_scoring_test.gd` are gone.
 
 ## Server validation (`ComboBankValidator`)
 
@@ -277,25 +289,48 @@ tools/godot --headless --path game -s res://tests/stunt_logic_test.gd        # d
 tools/godot --headless --path game -s res://tests/stunt_perf_test.gd         # us per tick
 tools/godot --headless --path game --fixed-fps 120 res://tests/stunt_ride_test.tscn          # wheelie + jump, real physics
 tools/godot --headless --path game --fixed-fps 120 res://tests/stunt_catalog_ride_test.tscn  # one scenario per stunt, real physics
+tools/godot --headless --path game --fixed-fps 120 res://tests/air_stunt_ride_test.tscn -- --n=8   # air stunts, both modes, success rates
 ```
 
 ### What real physics produces today
 
-Scripted rider inputs only (throttle, brakes, bars, body weight, trick
-requests) on the testbed with the tier 4 bike:
+Scripted rider inputs only (throttle, brakes, bars, body stick, crouch, trick
+requests) with the tier 4 bike, native core v3. Ground stunts on the testbed
+strips, air stunts on the testbed JUMP LINE (`Testbed.JUMPS`) flown by
+`tests/air_stunt_pilot.gd`. "n/8" = paid by the stunt layer in 8 attempts with
+the entry speed jittered +-0.3 m/s and the lane +-0.2 m
+(`tests/air_stunt_ride_test.tscn -- --n=8`); every stunt is also ridden once
+in `stunt_catalog_ride_test` (all rows below are REQUIRED there).
 
-| Stunt | Result |
-|---|---|
-| wheelie, manual, 12 o'clock scrape, stoppie | real physics |
-| air, one-footer / no-footer (and the other rider tricks given enough air) | real physics |
-| leg-out drift | real physics (detected and paid on gravel; the scripted rider then spins out) |
-| burnout, power slide | real physics |
-| whip | synthetic only: rider inputs reach about 35 deg controlled off the testbed kicker; 55 deg thrown ends in a crash |
-| scrub | synthetic only: about 30 deg of lay-over off the lip |
-| 360, backflip, frontflip | synthetic only: the bike has no air-rotation authority of that size and the testbed has no ramp for it |
-| nac-nac / superman with their full air time | synthetic only on the testbed (kicker gives 1.0-1.5 s; superman needs 1.3 s) |
-| 50-50, feeble / smith, rail transfer | synthetic only until the `game/grind` controller reports `get_grind_state()` |
-| combo finisher | follows from the above (3 categories in one combo) |
+| Stunt | Realistic | Arcade | Jump / place | How |
+|---|---|---|---|---|
+| wheelie, manual, 12 o'clock scrape, stoppie | real physics | - | asphalt strip | throttle / rear brake on the balance point; stoppie = lever 0.85-0.95 with the weight forward |
+| leg-out drift | real physics | - | gravel strip | slip angle held between 18 and 55 deg; past 72 deg it is a spin-out and the whole slide is void |
+| air, one-footer / no-footer | real physics | - | kicker | |
+| whip | 8/8 | 8/8 | LARGE at 13 m/s (R), MEDIUM at 12 m/s (A) | R: countersteer flick 1.9 m before the lip, body stick held to the side until 57 deg of roll, then opposite stick; the wheels' gyroscopic effect swings the bike out and back in about 1.5 s. Below 12.7 m/s it lands short and crashes. A: side stick lays the bike over, letting go brings it back |
+| backflip | 8/8 | 8/8 | FLIP RAMP at 10.5 m/s | R: stick back 0.3 s before the lip, throttle pinned for the last 2 m and in the air (Race map), tucked (crouch) to 250 deg, then open and set the pitch with throttle / rear brake. 9.5 m/s entry: 0/4 (lands flat on the nose). A: stick back |
+| frontflip | 8/8 | 8/8 | FLIP RAMP at 13.2 m/s (R), 10.5 (A) | R: stick forward over the lip, both brakes in the air, tucked; throttle stops the rotation. Needs 13 m/s: at 10.5-12.5 it comes round 290-370 deg and crashes. A: stick forward |
+| scrub | 0/8 (70 other techniques tried: 0) | 7/8 | MEDIUM at 12 m/s | A: side stick from 3 m before the lip, opposite stick after 0.25 s. R: the bike only reaches about 38 deg of lay-over inside the 0.25 s window (55 needed) |
+| 360 | 0/8 | 8/8 | LARGE at 15 m/s | A: bars spin the bike flat (5.6 rad/s), let go at 300 deg. R: body english is momentum-conserving, there is nothing to spin against |
+| 50-50 / feeble | real physics | - | testbed flat bar | dropped onto the start of the rail at 8 m/s (as the grind tests do), not a ridden approach |
+| nac-nac / superman with their full air time | not ridden | not ridden | LARGE gives 1.9 s | superman needs 1.3 s; the rider test covers it on the kicker in Arcade (peg snap) |
+| rail transfer, combo finisher | synthetic only | | | |
+
+Detector changes that came with this (measured, not tuned to pass):
+
+* A flip counts by how often the bike went round, not by 330 deg of rotation
+  in the air: off a 58 deg lip onto a 42 deg landing a clean backflip turns
+  about 260 deg in the air and a frontflip about 440 (`landed_flip_rotations`,
+  at least `flip_min_air_angle` = 240 deg of real rotation).
+* Scrub reference: the highest vertical speed of the last 0.3-0.6 s on the
+  ground (`scrub_vy_window`), kept across a wheel-light hop on the face. The
+  old fast decay made "expected apex" equal to the actual one. On the MEDIUM
+  lip a straight jump reaches 0.64 of that reference and a scrub 0.43-0.55, so
+  the 55 deg lay-over inside the window is what really separates the two.
+* Leg-out drift: `drift_pay_max_angle` 55 deg, `drift_spin_angle` 72 deg
+  (`stunt_failed(leg_out_drift, spun_out)`, detail key `spun_out`).
+* `StuntDetector.last_air`: what the last flight measured (for coaching
+  prompts): apex ratio, early / max / end roll and yaw, flip, spin, slope error.
 
 ## Hooks for other systems
 

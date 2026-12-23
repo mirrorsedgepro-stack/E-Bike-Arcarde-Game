@@ -248,7 +248,7 @@ func _run() -> void:
 		if hit.is_empty():
 			continue
 		total += 1
-		var got := int((hit.collider as Object).get_meta(&"surface", -1))
+		var got := TerrainCells.surface_of_hit(hit.collider as Object, hit.position)
 		var want := WorldSurface.surface_at(Vector3(x, 0.0, z))
 		by_surface[want] = by_surface.get(want, 0) + 1
 		var open: bool = (top.collider as Object).get_meta(&"kind", &"") == &"terrain"

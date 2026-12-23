@@ -111,6 +111,50 @@ constexpr double kLegSpeedLo = 2.0, kLegSpeedHi = 28.0;         // m/s band wher
 constexpr double kLegTorqueMax = 0.16;         // cap of the righting torque, x M g h
 constexpr double kLegK = 2.5, kLegD = 0.9;     // spring (x M g h per rad) and damping ratio of the outrigger
 constexpr double kLegYawDamp = 2.0;            // 1/s yaw-rate damping of the skimming foot
+// power-map front-lift control (windows are in powertrain.cpp)
+constexpr double kLiftRateLead = 0.20;         // s of pitch rate added to the pitch the controller acts on
+// rider body english in the air (rotation of the rider relative to the bike)
+constexpr double kAirShiftFore = 0.30;         // share of the fore / aft CoM shift kept while airborne
+constexpr double kEngPitchMax = 35.0 * kDeg;   // rad of relative rotation at full stick, per axis
+constexpr double kEngYawMax = 45.0 * kDeg;
+constexpr double kEngRollMax = 90.0 * kDeg;    // the bike laid flat under an upright rider
+constexpr double kEngRadPitch = 0.42, kEngRadYaw = 0.24, kEngRadRoll = 0.42;   // m radius of gyration of the rider about the axis
+constexpr double kEngInertiaCap = 0.80;        // rider inertia <= this share of the total, per axis
+constexpr double kEngFreq = 0.85;              // servo natural frequency = this * rider.agility
+constexpr double kEngFeetOff = 0.60, kEngHandsOff = 0.50;   // authority lost with limbs off the bike
+constexpr double kTuckPitch = 0.20, kTuckYaw = 0.14;        // share of the pitch / yaw inertia a full tuck removes
+constexpr double kTuckRate = 5.0;              // 1/s tuck follows the crouch input
+// arcade direct air rotation (AssistSpec::air_spin)
+constexpr double kSpinPitchRate = 6.2;         // rad/s flip rate at full body stick
+constexpr double kSpinYawRate = 5.6;           // rad/s flat-spin rate at full bars
+constexpr double kSpinRollAngle = 80.0 * kDeg; // lay-over at full side stick
+constexpr double kSpinRollK = 48.0, kSpinRollC = 11.0, kSpinRollAcc = 70.0;   // lay-over servo: 1/s^2, 1/s, rad/s^2 limit
+constexpr double kSpinGain = 9.0;              // 1/s rate servo
+constexpr double kSpinDeadzone = 0.25;         // stick below this commands nothing
+// kerbs and other square steps (see the wheel loop)
+constexpr double kKerbMaxStep = 0.60;          // x wheel radius: taller than this is a wall
+constexpr double kKerbProbeH = 0.055;          // m above the tyre's lowest point the probes run at
+constexpr double kKerbSideReach = 0.025;       // m beyond the half tyre width the sidewall probe reaches
+constexpr double kKerbRollLo = 0.14, kKerbRollHi = 0.42;   // sin(approach angle): below = slides along, above = rolls up
+constexpr double kKerbK = 140000.0, kKerbC = 2500.0;       // sidewall-on-kerb-face spring / damper
+constexpr double kKerbCap = 0.6;               // cap of that force, x the wheel's static load
+constexpr double kKerbArm = 0.45;              // push acts this far (x R) below the axle
+constexpr double kKerbRollShare = 1.00;        // share of the push's roll / pitch moment that reaches the chassis
+                                               // (the rider's body takes the rest: makes a strike catchable)
+constexpr double kKerbMu = 0.30;               // rubber dragging along the kerb face
+constexpr double kKerbSteerKick = 0.10;        // m lever of the push about the steer axis (front wheel)
+constexpr double kKerbStrikeMin = 0.35;        // m/s closing speed that counts as a strike
+// A step that appears under the tyre from one sub-step to the next (the wheel
+// crossed a kerb line sideways): the tyre's round section climbs it over a few
+// centimetres of travel, so the ground "rises" under it at a finite rate.
+constexpr double kStepMin = 0.025;             // m jump of the ground under the wheel that counts as a step
+constexpr double kStepRate = 4.0;              // m/s the hidden part of the step comes up
+// scrape bar (GeometrySpec::scrape_bar)
+constexpr double kScrapeBarMu = 0.30;
+constexpr double kScrapeBarStrike = 2.0;       // x kTailStrikeSpeed
+// lying on the ground without any wheel contact (host owns the chassis collision)
+constexpr double kDownedTime = 0.25;           // s on its side / back near the ground before it is a crash
+constexpr double kDownedVy = 1.5;              // m/s: slower than this vertically = resting, not flying past
 // brakes
 constexpr double kBrakeFadeMax = 0.40, kBrakeFadeSpan = 220.0;
 // crash thresholds
@@ -128,6 +172,10 @@ struct WheelState {
     double load_f = 0;             // low-passed normal load
     double fric_axis = 0;          // friction force component along -d (lagged)
     double off_stop = 1.0;         // s since this wheel was last on its bump stop
+    bool kerb = false;             // sidewall against a kerb face (last sub-step)
+    bool g_has = false;            // ground seen under the wheel last sub-step
+    double g_y = 0, g_rate = 0;    // its height and low-passed rise rate
+    double step_off = 0;           // m of a fresh step still hidden from the contact
     double mu_lat = 1.0;           // lateral friction coefficient under this tyre (last contact)
     bool grounded = false;
 };
@@ -214,6 +262,11 @@ struct BikeSim::Impl {
     WheelState w[2];
     double steer = 0, steer_rate = 0;
     Vec3 rider_off, rider_vel;       // body frame
+    Vec3 eng, eng_vel;               // rider body english (relative rotation, body axes) and its rate
+    double tuck = 0;                 // 0..1 smoothed
+    double lift_cut = 0;             // telemetry: torque fraction cut by the map's lift control
+    double downed_time = 0;          // s lying near the ground past the crash angles
+    int kerb_strike_count = 0;       // monotonic
     Vec3 acc_f;                      // low-passed chassis linear acceleration (world)
     PowertrainState pt;
     PowertrainOut pt_out;
@@ -307,6 +360,8 @@ void BikeSim::Impl::reset_state() {
     }
     steer = steer_rate = 0;
     rider_off = rider_vel = acc_f = Vec3{};
+    eng = eng_vel = Vec3{};
+    tuck = 0; lift_cut = 0; downed_time = 0;
     pt = PowertrainState{};
     pt.motor_temp = pt.ctrl_temp = cfg.ambient_temp;
     pt.v_batt = pack_open_circuit_voltage(spec.power, pt.soc);
@@ -330,6 +385,7 @@ void BikeSim::Impl::reset_state() {
     tel.landing_count = landing_count;
     tel.bottom_out_count = bottom_out_count;
     tel.crash_count = crash_count;
+    tel.kerb_strike_count = kerb_strike_count;
     tel.battery_voltage = pt.v_batt;
     tel.motor_temp = tel.ctrl_temp = cfg.ambient_temp;
     for (int i = 0; i < 2; ++i) {
@@ -357,6 +413,9 @@ void BikeSim::Impl::substep(double dt, const BikeInput& in_raw, const IGroundQue
     in.feet_off = clampd(in.feet_off, 0, 1);
     in.hands_off = clampd(in.hands_off, 0, 1);
     in.leg_out = clampd(in.leg_out, -1, 1);
+    in.stance_offset = {clampd(in.stance_offset.x, -0.15, 0.15), clampd(in.stance_offset.y, -0.15, 0.15),
+                        clampd(in.stance_offset.z, -0.15, 0.15)};
+    if (!finite3(in.stance_offset)) in.stance_offset = Vec3{};
     if (crashed) in.throttle = 0;
 
     // ---- frames -------------------------------------------------------------
@@ -408,6 +467,23 @@ void BikeSim::Impl::substep(double dt, const BikeInput& in_raw, const IGroundQue
         const double lift = 1.0 - smoothstep(0.10, 0.45, front_load);
         throttle *= 1.0 - wc * (1.0 - ask) * lift;
     }
+    // Power-map front-lift control (part of the bike's controller, not a rider
+    // assist): torque fades as the pitch above the ground under the rear wheel
+    // (plus some pitch rate) goes through the map's window. Leaning back asks
+    // for the wheelie and moves the window up. Full map: none.
+    lift_cut = 0;
+    {
+        const PowerMapParams mp = power_map_params(in.power_map);
+        if (mp.lift > 0 && w[1].grounded && !crashed && throttle > 0) {
+            const Vec3& gn = tel.wheel[1].contact_normal;
+            const double slope = std::atan2(-dot(gn, head), std::max(gn.y, 0.2));
+            const double lead = pitch - slope + kLiftRateLead * pitch_rate;
+            const double ask = clampd(-in.body_fore, 0.0, 1.0);
+            const double lo = lerp(mp.lift_lo, mp.lift_lo_ask, ask), hi = lerp(mp.lift_hi, mp.lift_hi_ask, ask);
+            lift_cut = mp.lift * smoothstep(lo, hi, lead);
+            throttle *= 1.0 - lift_cut;
+        }
+    }
     // No regen into a wheel that is off the ground: with a closed throttle it
     // would act as a rear brake in the air and pitch the nose down.
     if (!w[1].grounded) regen_gate = 0;
@@ -418,6 +494,8 @@ void BikeSim::Impl::substep(double dt, const BikeInput& in_raw, const IGroundQue
     // ---- wheels -------------------------------------------------------------
     const Vec3 a_w = right * d.a_b.x + up * d.a_b.y - fwd * d.a_b.z;   // steer axis, world
     Vec3 front_force{}, front_rc{}, front_axis_pt{};
+    double kerb_steer_q = 0;             // steer-axis torque of a kerb face pushing the front tyre
+    bool kerb_any = false;
     Vec3 Lspin[2];
     bool any_contact = false;
     double impact_speed = 0;
@@ -472,16 +550,128 @@ void BikeSim::Impl::substep(double dt, const BikeInput& in_raw, const IGroundQue
         GroundHit best;
         double best_pen = 0, best_dist = R;
         const double ang[3] = {0.0, kRayAngle, -kRayAngle};
+
+        // ---- kerbs / square steps -------------------------------------------
+        // The three rays see a step only once the wheel is over it (a 15 cm
+        // jump of penetration) or as a horizontal "ground" normal. Instead:
+        //  * a bumper probe along the direction of travel, low in the wheel
+        //    plane, finds a step face ahead. If the step is low enough to
+        //    climb, the wheel is a disc rolling over the step's top EDGE:
+        //    radial normal through the axle, penetration from the edge's
+        //    distance to the axle, faded out for shallow approach angles
+        //    where a tyre slides along a kerb instead of climbing it;
+        //  * a sidewall probe to each side finds a face the tyre is rubbing
+        //    along: a capped lateral push (deflection, a roll / steer kick the
+        //    rider can catch) and a strike event.
+        // Steps taller than kKerbMaxStep x R are walls: no roll-up, and the
+        // host's chassis collision stops the bike.
+        bool step_face[3] = {false, false, false};     // ray k's steep hit belongs to a climbable step
+        bool edge_ok = false;
+        GroundHit edge_hit;
+        double edge_pen = 0, edge_dist = R;
+        bool kerb_now = false;
+        if (unloaded_time < 0.25) {
+            const Vec3 pb = centre + down * R;                         // tyre's lowest point
+            const double max_step = kKerbMaxStep * R;
+            // top of the step behind a face: straight down from above, just inside the face
+            auto step_top = [&](const GroundHit& face, const Vec3& nf, GroundHit& top) {
+                const Vec3 o{face.point.x - nf.x * 0.05, pb.y + max_step + 0.04, face.point.z - nf.z * 0.05};
+                if (!ground.raycast(o, Y * -1.0, max_step + 0.02, top)) return false;
+                return top.distance > 1e-4 && top.normal.y > 0.7 && top.point.y - pb.y > 0.02;
+            };
+            const double vdir = dot(v + cross(om, c_w), fwd_p) >= 0 ? 1.0 : -1.0;
+            const Vec3 probe_o = centre + down * (R - kKerbProbeH);
+            Vec3 fwd_h = fwd_p * vdir; fwd_h.y = 0;
+            GroundHit fh;
+            if (length(fwd_h) > 0.3 && ground.raycast(probe_o, normalized(fwd_h), R + 0.03, fh) && fh.normal.y < 0.5 && fh.distance > 1e-4) {
+                Vec3 nf{fh.normal.x, 0, fh.normal.z};
+                nf = normalized(nf, fwd_h * -1.0);
+                GroundHit top;
+                if (step_top(fh, nf, top)) {
+                    step_face[vdir > 0 ? 1 : 2] = true;
+                    const Vec3 tdir = cross(Y, nf);                     // along the edge
+                    const double den = dot(tdir, s_w);                  // sin(approach angle)
+                    if (std::fabs(den) > 0.05) {
+                        const Vec3 e0{fh.point.x, top.point.y, fh.point.z};
+                        const Vec3 e = e0 + tdir * (dot(centre - e0, s_w) / den);      // edge x wheel plane
+                        const Vec3 dv = centre - e;
+                        const double dist = length(dv);
+                        if (dist < R && dist > 0.3 * R && dv.y > 0) {
+                            edge_ok = true;
+                            edge_pen = (R - dist) * smoothstep(kKerbRollLo, kKerbRollHi, std::fabs(den));
+                            edge_dist = dist;
+                            edge_hit.distance = dist; edge_hit.point = e; edge_hit.normal = dv * (1.0 / dist); edge_hit.surface = top.surface;
+                        }
+                    }
+                }
+            }
+            Vec3 lat{s_w.x, 0, s_w.z};
+            if (length(lat) > 0.3) {
+                lat = normalized(lat);
+                const double reach = 0.5 * ws.tire_width + kKerbSideReach;
+                for (int sd = 0; sd < 2; ++sd) {
+                    const Vec3 dir = sd == 0 ? lat : lat * -1.0;
+                    GroundHit sh;
+                    if (!ground.raycast(probe_o, dir, reach, sh) || sh.normal.y > 0.5 || sh.distance <= 1e-4) continue;
+                    Vec3 nf{sh.normal.x, 0, sh.normal.z};
+                    nf = normalized(nf, dir * -1.0);
+                    const Vec3 r_k = c_w + down * (R * kKerbArm);
+                    const Vec3 v_k = v + cross(om, r_k);
+                    const double closing = -dot(v_k, nf);
+                    const double pen_s = reach - sh.distance;
+                    const double fmag = clampd(kKerbK * pen_s + kKerbC * closing, 0.0, kKerbCap * d.fz0[i]);
+                    Vec3 vt = v_k - nf * dot(v_k, nf); vt.y = 0;
+                    const double vt_len = length(vt);
+                    const Vec3 Fk = nf * fmag - vt * (kKerbMu * fmag / (vt_len + 0.5));
+                    F += Fk;
+                    {
+                        const Vec3 tk = cross(r_k, Fk);
+                        T += Y * tk.y + (tk - Y * tk.y) * kKerbRollShare;
+                    }
+                    if (i == 0) kerb_steer_q += dot(cross(a_w * -1.0, nf), fwd_p) > 0 ? kKerbSteerKick * fmag : -kKerbSteerKick * fmag;
+                    kerb_now = true;
+                    if (!wh.kerb && closing > kKerbStrikeMin) {
+                        ++kerb_strike_count;
+                        tel.kerb_strike_speed = closing;
+                        tel.kerb_strike_side = dot(nf, right) < 0 ? 1 : -1;
+                    }
+                }
+            }
+        }
+        wh.kerb = kerb_now;
+        kerb_any = kerb_any || kerb_now;
+
+        bool k0_hit = false;
         for (int k = 0; k < 3; ++k) {
             const Vec3 dir = k == 0 ? down : normalized(down * std::cos(ang[k]) + fwd_p * std::sin(ang[k]));
             GroundHit hit;
             if (!ground.raycast(centre, dir, R + 0.06, hit)) continue;
+            if (k > 0 && step_face[k] && hit.normal.y < 0.5) continue;   // the edge contact below stands in for it
             const SurfaceParams& sp = surface_params(hit.surface);
             const double cosn = std::max(0.0, -dot(dir, hit.normal));
-            const double pen = (R - hit.distance) * cosn + roughness(sp, hit.point);
+            double pen = (R - hit.distance) * cosn + roughness(sp, hit.point);
+            if (k == 0) {
+                k0_hit = true;
+                const double gy = hit.point.y;
+                if (wh.g_has) {
+                    const double jump = gy - wh.g_y - wh.g_rate * dt;
+                    if (jump > kStepMin) wh.step_off += jump;
+                    wh.g_rate += ((gy - wh.g_y) / dt - wh.g_rate) * std::min(1.0, dt / 0.03);
+                    wh.g_rate = clampd(wh.g_rate, -30.0, 30.0);
+                }
+                wh.g_y = gy; wh.g_has = true;
+                wh.step_off = clampd(wh.step_off, 0.0, std::max(pen, 0.0));
+                pen -= wh.step_off;
+                wh.step_off = std::max(0.0, wh.step_off - kStepRate * dt);
+            }
             if (pen > best_pen) {
                 best_pen = pen; best = hit; best_dist = hit.distance; hit_any = true;
             }
+        }
+
+        if (!k0_hit) { wh.g_has = false; wh.g_rate = 0; wh.step_off = 0; }
+        if (edge_ok && edge_pen > best_pen) {
+            best_pen = edge_pen; best = edge_hit; best_dist = edge_dist; hit_any = true;
         }
 
         const bool was_grounded = wh.grounded;
@@ -908,7 +1098,7 @@ void BikeSim::Impl::substep(double dt, const BikeInput& in_raw, const IGroundQue
         const Vec3 nega = a_w * -1.0;
         const double Qc = dot(cross(front_rc - front_axis_pt, front_force), nega);
         const double Qg = dot(cross(om, Lspin[0]) * -1.0, nega);
-        const double Q = Qc + Qg + raw_torque;
+        const double Q = Qc + Qg + raw_torque + kerb_steer_q;
         const double cdamp = std::max(geo.steer_damping, 0.0) + kd_arm;
         double rate_new = (steer_rate + dt / Is * (Q + kp_arm * (steer_target - steer))) /
                           (1.0 + dt * cdamp / Is + dt * dt * kp_arm / Is);
@@ -933,6 +1123,7 @@ void BikeSim::Impl::substep(double dt, const BikeInput& in_raw, const IGroundQue
     double tail_scrape = 0, tail_closing = 0, body_closing = 0;
     Surface tail_surface = tel.tail_surface;
     {
+        const double bar = clampd(geo.scrape_bar, 0.0, 1.0);
         const int n = cfg.body_contacts ? d.npts : 1;
         const double lift = 0.5;
         for (int k = 0; k < n; ++k) {
@@ -955,18 +1146,24 @@ void BikeSim::Impl::substep(double dt, const BikeInput& in_raw, const IGroundQue
                 if (bp.kind == 2) top_contact = true;
                 if (-vn > body_closing) body_closing = -vn;
             }
-            if (cfg.body_contacts) {
-                any_contact = true;
-                double N = kBodyK * pen - kBodyC * vn;
+            // a fitted scrape bar is a real skid: it carries load here even when
+            // the host resolves the rest of the chassis
+            const double own = cfg.body_contacts ? 1.0 : (bp.kind == 1 ? bar : 0.0);
+            if (own > 0) {
+                if (cfg.body_contacts) any_contact = true;
+                double N = (kBodyK * pen - kBodyC * vn) * own;
                 if (N < 0) N = 0;
-                const double mu_s = kBodyMu * std::min(1.0, surface_params(hit.surface).mu_long + 0.2);
+                const double mu_b = bp.kind == 1 ? lerp(kBodyMu, kScrapeBarMu, bar) : kBodyMu;
+                const double mu_s = mu_b * std::min(1.0, surface_params(hit.surface).mu_long + 0.2);
                 const Vec3 Fc = hit.normal * N - vt * (mu_s * N / (vt_len + 0.25));
                 F += Fc;
                 T += cross(r, Fc);
             }
         }
     }
-    const bool tail_strike = tail_contact && !tail_prev && tail_closing > kTailStrikeSpeed;
+    const bool tail_strike = tail_contact && !tail_prev &&
+                             tail_closing > kTailStrikeSpeed * lerp(1.0, kScrapeBarStrike, clampd(geo.scrape_bar, 0.0, 1.0));
+    tel.tail_scrape_bar = tail_contact && geo.scrape_bar > 0.5;
     tail_prev = tail_contact;
     tel.tail_contact = tail_contact;
     tel.tail_scrape_speed = tail_contact ? tail_scrape : 0.0;
@@ -987,10 +1184,16 @@ void BikeSim::Impl::substep(double dt, const BikeInput& in_raw, const IGroundQue
         Vec3 target;
         target.x = in.body_lat * r.shift_lat * a_lat;
         target.z = (in.body_fore >= 0 ? -in.body_fore * r.shift_fore : -in.body_fore * r.shift_aft) * a_fore;
+        // In the air the fore / aft stick is body english (pull the bike up /
+        // push it down, below), not a weight shift: sliding back on a bike
+        // that hangs in the air would only rotate it the wrong way.
+        if (unloaded_time > kAirDebounce && !crashed) target.z *= kAirShiftFore;
         target.y = -in.crouch * r.shift_vert * a_vert;
         // leg out: the leg's mass moves the CoM a little to the inside-front
         target.x += in.leg_out * kLegShiftLat;
         target.z -= std::fabs(in.leg_out) * kLegShiftFore;
+        // stance poses (rider rig): the CoM shift that goes with the pose
+        target += in.stance_offset;
         const double wn = std::max(r.agility, 0.5), zeta = 0.9;
         const double den = 1.0 + dt * 2.0 * zeta * wn + dt * dt * wn * wn;
         Vec3 vel_new = (rider_vel + (target - rider_off) * (wn * wn * dt)) * (1.0 / den);
@@ -1025,21 +1228,89 @@ void BikeSim::Impl::substep(double dt, const BikeInput& in_raw, const IGroundQue
         const Vec3 pos_w = right * pos_b.x + up * pos_b.y - fwd * pos_b.z;
         F += Fr;
         T += cross(pos_w, Fr) * air_scale;
+
+        // Body english: in the air the rider rotates relative to the bike
+        // (pulls it up under them, twists it, lays it flat while staying
+        // upright). Internal torque: the bike gets -I_rider * (relative
+        // angular acceleration), so bike + rider angular momentum is conserved
+        // exactly - a move reorients the bike by (I_rider / I_total) x the
+        // relative angle and coming back to neutral undoes it. Sustained
+        // rotation has to come from the lip or the wheels.
+        {
+            Vec3 tgt{};
+            if (in_air && !crashed) {
+                const double hold = (1.0 - kEngFeetOff * in.feet_off) * (1.0 - kEngHandsOff * in.hands_off);
+                tgt = {in.body_fore * kEngPitchMax * hold, in.steer * kEngYawMax * hold * (1.0 - in.hands_off),
+                       in.body_lat * kEngRollMax * hold};
+            }
+            const double we = std::max(kEngFreq * wn, 0.5);
+            const double den_e = 1.0 + dt * 2.0 * we + dt * dt * we * we;          // critically damped, implicit
+            const Vec3 ev_new = (eng_vel + (tgt - eng) * (we * we * dt)) * (1.0 / den_e);
+            const Vec3 e_acc = (ev_new - eng_vel) * (1.0 / dt);
+            eng_vel = ev_new;
+            eng += eng_vel * dt;
+            if (in_air && !crashed) {
+                const Vec3 Ir{std::min(r.mass * kEngRadPitch * kEngRadPitch, kEngInertiaCap * d.I.x),
+                              std::min(r.mass * kEngRadYaw * kEngRadYaw, kEngInertiaCap * d.I.y),
+                              std::min(r.mass * kEngRadRoll * kEngRadRoll, kEngInertiaCap * d.I.z)};
+                const Vec3 tb = mul(Ir, e_acc) * (-air_scale);
+                T += right * tb.x + up * tb.y - fwd * tb.z;
+            }
+        }
+    }
+    // Arcade direct air rotation (assist layer, NOT momentum conserving): the
+    // sticks command rotation rates / a lay-over angle.
+    bool spin_cmd = false;
+    bool spin_pitch = false, spin_yaw = false, spin_roll = false;
+    if (s.assist.air_spin > 0 && !crashed && !w[0].grounded && !w[1].grounded && unloaded_time > kAirDebounce) {
+        const double g_ = clampd(s.assist.air_spin, 0, 1);
+        auto dz = [](double x) { return std::fabs(x) <= kSpinDeadzone ? 0.0 : sgn(x) * (std::fabs(x) - kSpinDeadzone) / (1.0 - kSpinDeadzone); };
+        const double cf = dz(in.body_fore), cy = dz(in.steer), cl = dz(in.body_lat);
+        const Vec3 wb = qrot_inv(q, om);                     // body rates: x pitch(+up), y yaw(+left), z roll(+left)
+        Vec3 alpha_b{};
+        if (cf != 0) { alpha_b.x = clampd(kSpinGain * (-cf * kSpinPitchRate - wb.x), -45.0, 45.0); spin_cmd = spin_pitch = true; }
+        // the bars spin the bike flat: about the world's vertical, so the spin
+        // stays a spin whatever the pitch (the levelling below keeps holding
+        // pitch and roll meanwhile)
+        if (cy != 0) {
+            const double a_yaw = clampd(kSpinGain * (-cy * kSpinYawRate - om.y), -45.0, 45.0);
+            alpha_b = alpha_b + qrot_inv(q, Y * a_yaw);
+            // ... and without the wheels' gyroscopic kick (it would roll the
+            // bike over at this yaw rate): assist, not physics
+            T += (cross(om, Lspin[0]) + cross(om, Lspin[1])) * g_;
+            spin_cmd = spin_yaw = true;
+        }
+        if (cl != 0 && std::fabs(pitch) < 60.0 * kDeg && up.y > 0) {
+            const double a_roll = clampd(kSpinRollK * (cl * kSpinRollAngle - lean) - kSpinRollC * lean_rate, -kSpinRollAcc, kSpinRollAcc);
+            alpha_b.z = -a_roll;                             // + lean = rotation about forward = -z body
+            spin_cmd = spin_roll = true;
+        }
+        T += qrot(q, mul(d.I, alpha_b)) * g_;
+        (void)spin_cmd;
     }
     if (s.assist.air_stability > 0 && !crashed && !w[0].grounded && !w[1].grounded) {
         // arcade flight levelling (assist layer, not physics): a PD towards the
         // flight path, a touch nose-up so the rear wheel lands first, roll to
         // zero. Applied as an angular acceleration (T = I * alpha).
         const double hold = clampd(s.assist.air_stability, 0, 1)
-                * (1.0 - clampd(std::max(std::fabs(in.body_fore), std::fabs(in.body_lat)), 0.0, 1.0));
+                * (1.0 - clampd(std::max(std::fabs(in.body_fore), std::fabs(in.body_lat)), 0.0, 1.0))
+                * ((spin_pitch || spin_roll) ? 0.0 : 1.0);
         if (hold > 0) {
             const double vh = std::sqrt(v.x * v.x + v.z * v.z);
             const double path = clampd(std::atan2(v.y, std::max(vh, 1.0)), -30.0 * kDeg, 30.0 * kDeg);
-            const double want_pitch = path + 5.0 * kDeg;
+            // (mid-spin the nose is not on the flight path: hold the bike level)
+            const double want_pitch = (spin_yaw ? 0.0 : path) + 5.0 * kDeg;
             const double k = 30.0, c = 9.0;                 // ~5.5 rad/s, slightly under-damped
             const double a_pitch = clampd(k * (want_pitch - pitch) - c * pitch_rate, -40.0, 40.0);
             const double a_roll = clampd(-k * lean - c * lean_rate, -40.0, 40.0);
-            const Vec3 alpha_b = qrot_inv(q, right * a_pitch + head * a_roll);
+            // (v3) and point the bike down its flight path again (after a whip
+            // or a flat spin), by the shorter way round
+            double a_yaw = 0;
+            if (vh > 3.0 && up.y > 0.3 && !spin_yaw) {
+                const double err = std::atan2(dot(v, right_h), dot(v, head));   // + = path is to the right of the nose
+                a_yaw = clampd(-(0.6 * k * err) - c * om.y, -40.0, 40.0);      // yaw right = -Y
+            }
+            const Vec3 alpha_b = qrot_inv(q, right * a_pitch + head * a_roll + Y * a_yaw);
             T += qrot(q, mul(d.I, alpha_b)) * hold;
         }
     }
@@ -1053,7 +1324,21 @@ void BikeSim::Impl::substep(double dt, const BikeInput& in_raw, const IGroundQue
         const Vec3 tb = qrot_inv(q, T);
         const Vec3 Iw_ = mul(d.I, wb);
         const Vec3 wdot = mul(d.Iinv, tb - cross(wb, Iw_));
-        cs.ang_vel = qrot(q, wb + wdot * dt) + kick_w;
+        Vec3 wb_new = wb + wdot * dt;
+        // Tuck: holding the crouch in the air pulls the rider in, which lowers
+        // the pitch and yaw inertia; angular momentum is kept, so the rotation
+        // speeds up (and slows again when the rider opens up).
+        {
+            const bool in_air = !w[0].grounded && !w[1].grounded;
+            const double tuck_tgt = in_air && !crashed ? in.crouch * (1.0 - kFeetOffCrouch * in.feet_off) : 0.0;
+            const double tuck_new = tuck + (tuck_tgt - tuck) * std::min(1.0, dt * kTuckRate);
+            if (in_air) {
+                wb_new.x *= (1.0 - kTuckPitch * tuck) / (1.0 - kTuckPitch * tuck_new);
+                wb_new.y *= (1.0 - kTuckYaw * tuck) / (1.0 - kTuckYaw * tuck_new);
+            }
+            tuck = tuck_new;
+        }
+        cs.ang_vel = qrot(q, wb_new) + kick_w;
     }
     cs.pos = cs.pos + cs.lin_vel * dt;
     cs.rot = qintegrate(q, cs.ang_vel, dt);
@@ -1069,7 +1354,16 @@ void BikeSim::Impl::substep(double dt, const BikeInput& in_raw, const IGroundQue
     // A loop-out can throw the bike clear of the ground before it passes
     // vertical, so remember recent grounded wheelies (a back-flip off a jump
     // never sets this and is not a crash while airborne).
-    if (w[1].grounded && pitch > 45.0 * kDeg) since_wheelie = 0; else since_wheelie += dt;
+    // (measured from the ground under the rear wheel: riding up a steep
+    // take-off is not a wheelie)
+    {
+        double wheelie_pitch = pitch;
+        if (w[1].grounded) {
+            const Vec3& gn = tel.wheel[1].contact_normal;
+            wheelie_pitch -= clampd(std::atan2(-dot(gn, head), std::max(gn.y, 0.2)), 0.0, 75.0 * kDeg);
+        }
+        if (w[1].grounded && wheelie_pitch > 45.0 * kDeg) since_wheelie = 0; else since_wheelie += dt;
+    }
     if (cfg.crash_detection && !crashed) {
         CrashReason r = CrashReason::None;
         if (pitch > kCrashLoop && since_wheelie < 1.5) {
@@ -1086,6 +1380,26 @@ void BikeSim::Impl::substep(double dt, const BikeInput& in_raw, const IGroundQue
                 r = CrashReason::Impact;
             }
         }
+        // Lying on the ground with no wheel on it (the host's chassis shapes
+        // carry the bike, the wheel planes are parallel to the ground so their
+        // rays find nothing): past the crash angles, close to the ground and
+        // not in free fall for kDownedTime.
+        if (r == CrashReason::None && !any_contact && !tail_contact &&
+            (std::fabs(lean) > kCrashLean || pitch > kCrashLoop || pitch < kCrashEndo || up.y < 0.2)) {
+            GroundHit gh;
+            const double reach = std::max(geo.com_height, 0.3) * 1.05 + 0.10;
+            const bool near = ground.raycast(cs.pos, Y * -1.0, reach, gh);
+            // (the host's contact forces are not in `acc`: judge by the vertical speed it hands back)
+            if (near && std::fabs(v.y) < kDownedVy) downed_time += dt; else downed_time = 0;
+            if (downed_time > kDownedTime) {
+                if (std::fabs(lean) > kCrashLean) {
+                    const double vlat = dot(v, right_h);
+                    r = (lean * vlat > 0 && std::fabs(vlat) > 1.5) ? CrashReason::HighSide : CrashReason::LowSide;
+                } else r = pitch > 0 ? CrashReason::LoopOut : CrashReason::Endo;
+            }
+        } else {
+            downed_time = 0;
+        }
         if (r == CrashReason::None && bail_pending) r = CrashReason::TrickBail;
         if (r != CrashReason::None) { crashed = true; reason = r; ++crash_count; }
     }
@@ -1093,6 +1407,11 @@ void BikeSim::Impl::substep(double dt, const BikeInput& in_raw, const IGroundQue
     tel.landing_count = landing_count;
     tel.bottom_out_count = bottom_out_count;
     tel.crash_count = crash_count;
+    tel.kerb_strike_count = kerb_strike_count;
+    tel.kerb_contact = kerb_any;
+    tel.rider_english = eng;
+    tel.tuck = tuck;
+    tel.lift_control = lift_cut;
 }
 
 // ============================================================================
@@ -1187,6 +1506,17 @@ void BikeSim::clear_crash() {
     impl_->bail_pending = false;
     impl_->tel.crashed = false;
     impl_->tel.crash_reason = CrashReason::None;
+}
+void BikeSim::force_crash(CrashReason reason) {
+    Impl& m = *impl_;
+    if (m.crashed) return;
+    m.crashed = true;
+    m.reason = reason == CrashReason::None ? CrashReason::Forced : reason;
+    ++m.crash_count;
+    m.bail_pending = false;
+    m.tel.crashed = true;
+    m.tel.crash_reason = m.reason;
+    m.tel.crash_count = m.crash_count;
 }
 void BikeSim::set_state_of_charge(double soc) {
     impl_->pt.soc = std::isfinite(soc) ? clampd(soc, 0.0, 1.0) : impl_->pt.soc;

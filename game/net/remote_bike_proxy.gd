@@ -25,8 +25,9 @@ const P := preload("res://net/net_protocol.gd")
 # Float channels in the interpolation buffer.
 enum { F_STEER, F_FORK, F_SHOCK, F_SPIN_F, F_SPIN_R, F_THROTTLE, F_RPM, F_SLIP_F, F_SLIP_R,
 	F_SCRAPE, F_IMPACT, F_TORQUE, F_DRIFT, F_EXT, F_LEG, F_OFF_X, F_OFF_Y, F_OFF_Z,
-	F_AV_X, F_AV_Y, F_AV_Z, F_COUNT }
-enum { I_FLAGS, I_SURF_F, I_SURF_R, I_TAIL_SURF, I_CRASH, I_LANDINGS, I_TRICK, I_POSE, I_COUNT }
+	F_AV_X, F_AV_Y, F_AV_Z,
+	F_BRAKE_F, F_BRAKE_R, F_BODY_LAT, F_BODY_FORE, F_STEER_IN, F_CROUCH, F_SUSP, F_COUNT }
+enum { I_FLAGS, I_SURF_F, I_SURF_R, I_TAIL_SURF, I_CRASH, I_LANDINGS, I_TRICK, I_POSE, I_RIDER, I_COUNT }
 
 var entity_id := 0
 var player_name := ""
@@ -45,6 +46,23 @@ var leg_out := 0.0
 # Decoded, interpolated state for consumers (audio, HUD name tags, rider rig).
 var throttle := 0.0
 var motor_rpm := 0.0
+# The rider's own inputs (protocol 4). With these five and `throttle` present
+# a RiderRig reads the controls here instead of guessing them from the motion
+# (brake fingers, weight shift, bar push), exactly as on a local bike.
+var steer := 0.0                   ## bar input -1..1
+var front_brake := 0.0
+var rear_brake := 0.0
+var body_lat := 0.0
+var body_fore := 0.0
+var crouch := 0.0
+var susp_speed := 0.0              ## |fork| + |shock| speed of the owner's suspension, m/s
+var kit := -1                      ## RiderMeshBuilder.KITS index (-1 = not sent)
+var grinding := false
+var grind_stance: StringName = &""
+var grind_side := 1.0              ## +1 = the rider's grind posture leans right
+var stance: StringName = &""       ## wheelie stance shown (StanceLibrary id, &"" = none)
+var stance_mirror := false
+var stunting := false
 var flags := 0
 var trick: StringName = &""
 var trick_phase := 0
@@ -60,6 +78,8 @@ var render_time_ms := 0.0          ## server time currently displayed
 var mode := NetInterpBuffer.Mode.EMPTY
 
 var _tel: Dictionary = {}
+var _remote: Dictionary = {}
+var _grind := {"grinding": false, "stance": &"", "roll_error_deg": 0.0}
 var _floats := PackedFloat32Array()
 var _ints := PackedInt32Array()
 var _wheel_angle := PackedFloat32Array([0.0, 0.0])
@@ -119,11 +139,16 @@ func push_snapshot(s: NetBikeSnapshot, arrival_ms: float, origin: Vector3) -> vo
 	f[F_EXT] = s.extension; f[F_LEG] = s.leg_out
 	f[F_OFF_X] = s.rider_offset.x; f[F_OFF_Y] = s.rider_offset.y; f[F_OFF_Z] = s.rider_offset.z
 	f[F_AV_X] = s.ang_vel.x; f[F_AV_Y] = s.ang_vel.y; f[F_AV_Z] = s.ang_vel.z
+	f[F_BRAKE_F] = s.front_brake; f[F_BRAKE_R] = s.rear_brake
+	f[F_BODY_LAT] = s.body_lat; f[F_BODY_FORE] = s.body_fore
+	f[F_STEER_IN] = s.steer_input; f[F_CROUCH] = s.crouch; f[F_SUSP] = s.susp_speed
 	var n := _ints
 	n[I_FLAGS] = s.flags; n[I_SURF_F] = s.surf_front; n[I_SURF_R] = s.surf_rear
 	n[I_TAIL_SURF] = s.tail_surface; n[I_CRASH] = s.crash_reason; n[I_LANDINGS] = s.landing_count
 	n[I_TRICK] = s.trick_id
 	n[I_POSE] = s.trick_phase | (s.feet_on_pegs << 2) | (s.hands_on_bars << 4) | (0x80 if s.trick_mirror else 0)
+	n[I_RIDER] = s.kit | (s.grind_stance << 4) | (s.stance_id << 6) | (0x200 if s.grinding else 0) \
+			| (0x400 if s.grind_left else 0) | (0x800 if s.stance_mirror else 0) | (0x1000 if s.stunting else 0)
 	if buffer.push(float(s.time_ms), arrival_ms, s.scene_position(origin), s.lin_vel, s.rot, f, n,
 			(s.flags & P.BF_TELEPORT) != 0):
 		last_update_ms = float(s.time_ms)
@@ -181,6 +206,24 @@ func advance(now_ms: float, delta: float) -> void:
 	trick_mirror = (n[I_POSE] & 0x80) != 0
 	trick_extension = f[F_EXT]
 	rider_leg_out = f[F_LEG]
+	front_brake = f[F_BRAKE_F]
+	rear_brake = f[F_BRAKE_R]
+	body_lat = f[F_BODY_LAT]
+	body_fore = f[F_BODY_FORE]
+	steer = f[F_STEER_IN]
+	crouch = f[F_CROUCH]
+	susp_speed = f[F_SUSP]
+	var r := n[I_RIDER]
+	kit = (r & 0xF) - 1
+	grinding = (r & 0x200) != 0
+	grind_stance = P.GRIND_STANCES[(r >> 4) & 3] if grinding else &""
+	grind_side = -1.0 if (r & 0x400) != 0 else 1.0
+	stance = P.STANCE_IDS[mini((r >> 6) & 7, P.STANCE_IDS.size() - 1)]
+	stance_mirror = (r & 0x800) != 0
+	stunting = (r & 0x1000) != 0
+	_grind[&"grinding"] = grinding
+	_grind[&"stance"] = grind_stance
+	_grind[&"roll_error_deg"] = 5.0 * grind_side
 	_update_telemetry(delta, f, n)
 
 
@@ -223,6 +266,30 @@ func get_trick_state() -> Dictionary:
 	return {&"trick": trick, &"phase": trick_phase, &"extension": trick_extension, &"hold_time": 0.0,
 		&"feet_on_pegs": feet_on_pegs, &"hands_on_bars": hands_on_bars, &"leg_out": rider_leg_out,
 		&"mirror": trick_mirror}
+
+
+## Everything RiderRig.apply_remote_state() takes: the trick state plus the
+## wheelie stance and the kit. The same Dictionary every call.
+func get_remote_state() -> Dictionary:
+	var d := _remote
+	d[&"trick"] = trick
+	d[&"phase"] = trick_phase
+	d[&"mirror"] = trick_mirror
+	d[&"extension"] = trick_extension
+	d[&"leg_out"] = rider_leg_out
+	d[&"feet_on_pegs"] = feet_on_pegs
+	d[&"hands_on_bars"] = hands_on_bars
+	d[&"stance"] = stance
+	d[&"stance_mirror"] = stance_mirror
+	d[&"kit"] = kit
+	d[&"crouch"] = crouch
+	return d
+
+
+## The replicated grind in GrindController.get_grind_state() shape (the keys a
+## rider rig reads): { grinding, stance, roll_error_deg (sign = posture side) }.
+func get_grind_state() -> Dictionary:
+	return _grind
 
 
 # ----------------------------------------------------------- telemetry ------
@@ -323,7 +390,19 @@ func _update_telemetry(delta: float, f: PackedFloat32Array, n: PackedInt32Array)
 	t[&"front_spin"] = f[F_SPIN_F]
 	t[&"front_susp_travel_norm"] = f[F_FORK]
 	t[&"front_susp_travel"] = f[F_FORK] * visual.travel[0]
-	t[&"front_susp_velocity"] = (f[F_FORK] - _prev_fork) * visual.travel[0] * inv_dt
+	var vf := (f[F_FORK] - _prev_fork) * visual.travel[0] * inv_dt
+	var vr := (f[F_SHOCK] - _prev_shock) * visual.travel[1] * inv_dt
+	# The travel on the wire is 1/255 steps at the relay rate: the owner's own
+	# suspension speed (protocol 4) sets the size, the travel only the split.
+	var seen := absf(vf) + absf(vr)
+	if seen > 0.0005:
+		var k := f[F_SUSP] / seen
+		vf *= k
+		vr *= k
+	else:
+		vf = f[F_SUSP] * 0.5
+		vr = vf
+	t[&"front_susp_velocity"] = vf
 	t[&"front_bottomed"] = (fl & P.BF_FRONT_BOTTOMED) != 0
 	t[&"front_locked"] = (fl & P.BF_FRONT_LOCKED) != 0
 	t[&"front_center"] = cf
@@ -338,7 +417,7 @@ func _update_telemetry(delta: float, f: PackedFloat32Array, n: PackedInt32Array)
 	t[&"rear_spin"] = f[F_SPIN_R]
 	t[&"rear_susp_travel_norm"] = f[F_SHOCK]
 	t[&"rear_susp_travel"] = f[F_SHOCK] * visual.travel[1]
-	t[&"rear_susp_velocity"] = (f[F_SHOCK] - _prev_shock) * visual.travel[1] * inv_dt
+	t[&"rear_susp_velocity"] = vr
 	t[&"rear_bottomed"] = (fl & P.BF_REAR_BOTTOMED) != 0
 	t[&"rear_locked"] = (fl & P.BF_REAR_LOCKED) != 0
 	t[&"rear_center"] = cr

@@ -54,6 +54,21 @@ func _random_snapshot(s: NetBikeSnapshot) -> void:
 	s.leg_out = rng.randf_range(-1, 1)
 	s.rider_offset = Vector3(rng.randf_range(-0.16, 0.16), rng.randf_range(-0.14, 0.14), rng.randf_range(-0.3, 0.22))
 	s.has_ik = rng.randf() < 0.25
+	s.front_brake = rng.randf()
+	s.rear_brake = rng.randf()
+	s.body_lat = rng.randf_range(-1, 1)
+	s.body_fore = rng.randf_range(-1, 1)
+	s.steer_input = rng.randf_range(-1, 1)
+	s.crouch = rng.randf()
+	s.kit = rng.randi_range(0, 15)
+	s.susp_speed = rng.randf_range(0, 5.1)
+	s.grinding = rng.randf() < 0.5
+	s.grind_stance = rng.randi_range(0, 2)
+	s.grind_left = rng.randf() < 0.5
+	s.stance_id = rng.randi_range(0, P.STANCE_IDS.size() - 1)
+	s.stance_mirror = rng.randf() < 0.5
+	s.stunting = rng.randf() < 0.5
+	s.covered = rng.randf() < 0.5
 	for i: int in P.BIKE_IK_TARGETS:
 		s.ik[i] = Vector3(rng.randf_range(-1.5, 1.5), rng.randf_range(-1.5, 1.5), rng.randf_range(-1.5, 1.5))
 
@@ -66,6 +81,16 @@ func _qerr(a: Quaternion, b: Quaternion) -> float:
 
 
 func _compare(a: NetBikeSnapshot, b: NetBikeSnapshot, tag: String) -> void:
+	# protocol 4 rider block
+	t.near(b.front_brake, a.front_brake, 0.5 / 15.0 + 1e-5, tag + " front brake")
+	t.near(b.rear_brake, a.rear_brake, 0.5 / 15.0 + 1e-5, tag + " rear brake")
+	t.near(b.body_lat, a.body_lat, 0.5 / 127.0 + 1e-5, tag + " body lat")
+	t.near(b.body_fore, a.body_fore, 0.5 / 127.0 + 1e-5, tag + " body fore")
+	t.near(b.steer_input, a.steer_input, 0.5 / 127.0 + 1e-5, tag + " steer input")
+	t.near(b.crouch, a.crouch, 0.5 / 3.0 + 1e-5, tag + " crouch")
+	t.near(b.susp_speed, a.susp_speed, NetCodec.SUSP_SPEED_STEP * 0.5 + 1e-5, tag + " suspension speed")
+	t.eq([b.kit, b.grinding, b.grind_stance if a.grinding else 0, b.grind_left, b.stance_id, b.stance_mirror, b.stunting, b.covered],
+			[a.kit, a.grinding, a.grind_stance if a.grinding else 0, a.grind_left, a.stance_id, a.stance_mirror, a.stunting, a.covered], tag + " rider bits")
 	t.eq(b.chunk, a.chunk, tag + " chunk")
 	t.near(b.local.x, a.local.x, E_POS_XZ, tag + " x")
 	t.near(b.local.y, a.local.y, E_POS_Y, tag + " y")
@@ -110,11 +135,11 @@ func _initialize() -> void:
 	t.begin("sizes match the spec")
 	a.has_ik = false
 	NetCodec.encode_bike_state(buf, a)
-	t.eq(buf.size(), 61, "MSG_BIKE_STATE")
+	t.eq(buf.size(), 68, "MSG_BIKE_STATE")
 	a.has_ik = true
 	NetCodec.encode_bike_state(buf, a)
-	t.eq(buf.size(), 97, "MSG_BIKE_STATE + raw IK")
-	t.eq(P.BIKE_RECORD_SIZE, 57, "relay record")
+	t.eq(buf.size(), 104, "MSG_BIKE_STATE + raw IK")
+	t.eq(P.BIKE_RECORD_SIZE, 64, "relay record")
 	t.eq(P.NPC_RECORD_SIZE, 19, "NPC record")
 	t.eq(P.BATCH_HEADER + P.MAX_NPCS_PER_BATCH * P.NPC_RECORD_SIZE <= P.MAX_PAYLOAD, true, "NPC batch under MTU budget")
 	t.eq(P.BATCH_HEADER + P.MAX_BIKES_PER_BATCH * P.BIKE_RECORD_SIZE <= P.MAX_PAYLOAD, true, "bike batch under MTU budget")
@@ -410,9 +435,9 @@ func _test_messages() -> void:
 	t.eq([gc.get("venue"), gc.get("gate"), gc.get("time_ms")], [2, 5, 4000000000], "gate cross")
 	var re := NetMessages.decode_race_event(NetMessages.encode_race_event(P.RACE_LAP, 7, 2, 0, 3, 61234, 60001, 0))
 	t.eq([re.get("kind"), re.get("id"), re.get("lap"), re.get("time_ms"), re.get("best_ms")], [P.RACE_LAP, 7, 3, 61234, 60001], "race event")
-	var cb := NetMessages.decode_combo_banked(NetMessages.encode_combo_banked(123456, 789, 4.25, 6))
-	t.eq([cb.get("score"), cb.get("cash"), cb.get("stunts")], [123456, 789, 6], "combo")
-	t.near(cb.get("multiplier", 0.0), 4.25, 0.001, "multiplier")
+	var cb := NetMessages.decode_combo_banked(NetMessages.encode_combo_banked(123456, 789, 4.25, 0, [&"wheelie", &"whip", &"grind_5050"]))
+	t.eq([cb.get("xp"), cb.get("cash"), cb.get("stunt_ids")], [123456, 789, [&"wheelie", &"whip", &"grind_5050"]], "combo")
+	t.near(cb.get("duration_s", 0.0), 4.25, 0.051, "duration")
 	var lb := NetMessages.decode_leaderboard(NetMessages.encode_leaderboard("best_combo", [{"name": "Ana", "value": 5000, "id": 1}, {"name": "Bo", "value": 100, "id": 0}]))
 	t.eq(lb.get("board"), "best_combo", "board")
 	t.eq(lb.entries[0].value, 5000, "entry")
@@ -439,7 +464,7 @@ func _test_map_mode_board() -> void:
 	t.eq(h.get("mode"), P.MODE_ARCADE, "mode")
 	t.eq(NetMessages.decode_hello(NetMessages.encode_hello(P.PROTOCOL_VERSION, "0.3.0", P.ROLE_PLAYER, "Kai", "bike", "{}")).get("mode"), P.MODE_REALISTIC, "default mode")
 	var bad_hello := NetMessages.encode_hello(P.PROTOCOL_VERSION, "0.3.0", P.ROLE_PLAYER, "Kai", "bike", "{}", 1)
-	bad_hello[bad_hello.size() - 1] = 7
+	bad_hello[bad_hello.size() - 1 - P.PLAYER_UID_BYTES - 3] = 7      # the mode byte sits before tier / level / title / id
 	t.check(NetMessages.decode_hello(bad_hello).is_empty(), "mode 7 is refused")
 	bad_hello.resize(bad_hello.size() - 1)
 	t.check(NetMessages.decode_hello(bad_hello).is_empty(), "HELLO without the mode byte is refused")
@@ -525,15 +550,18 @@ func _test_map_mode_board() -> void:
 	for i: int in 60:
 		big.append({"id": i + 1, "mode": 0, "best": i})
 	t.eq((NetMessages.decode_scoreboard(NetMessages.encode_scoreboard(big)).rows as Array).size(), P.MAX_PLAYERS_HARD, "capped at the player limit")
-	var cb := NetMessages.decode_combo_banked(NetMessages.encode_combo_banked(123456, 789, 4.25, 6, 12.34, P.MODE_ARCADE))
-	t.eq([cb.get("score"), cb.get("stunts"), cb.get("mode")], [123456, 6, P.MODE_ARCADE], "combo: score, stunts, mode")
+	var cb := NetMessages.decode_combo_banked(NetMessages.encode_combo_banked(123456, 789, 12.34, P.MODE_ARCADE, [&"wheelie", &"backflip"]))
+	t.eq([cb.get("xp"), (cb.get("stunt_ids") as Array).size(), cb.get("mode")], [123456, 2, P.MODE_ARCADE], "combo: xp, stunts, mode")
 	t.near(cb.get("duration_s", 0.0), 12.3, 0.051, "combo duration in 0.1 s")
-	t.near(NetMessages.decode_combo_banked(NetMessages.encode_combo_banked(1, 1, 1.0, 1, 99999.0)).get("duration_s", 0.0), 6553.5, 0.01, "duration saturates")
-	var cbb := NetMessages.encode_combo_banked(1, 1, 1.0, 1, 2.0, 1)
-	cbb[cbb.size() - 1] = 9
+	t.near(NetMessages.decode_combo_banked(NetMessages.encode_combo_banked(1, 1, 99999.0, 0, [&"wheelie"])).get("duration_s", 0.0), 6553.5, 0.01, "duration saturates")
+	var cbb := NetMessages.encode_combo_banked(1, 1, 2.0, 1, [&"wheelie"])
+	cbb[12] = 9
 	t.check(NetMessages.decode_combo_banked(cbb).is_empty(), "combo with mode 9 is refused")
-	cbb.resize(cbb.size() - 3)
-	t.check(NetMessages.decode_combo_banked(cbb).is_empty(), "old 13-byte combo layout is refused")
+	var old := PackedByteArray()
+	old.resize(16)                                     # the protocol 3 layout
+	old[0] = P.PROTOCOL_VERSION
+	old[1] = P.MSG_COMBO_BANKED
+	t.check(NetMessages.decode_combo_banked(old).is_empty(), "the protocol 3 combo layout is refused")
 
 	t.begin("beacon carries the map id and the lobby flag inside the size limit")
 	var b1 := LanDiscovery.decode(LanDiscovery.encode(LanDiscovery.KIND_BEACON, 42421, 1, 8, 0, 0.0, 1, "0.3.0-dev", "Shed", "tokyo", false))
@@ -555,7 +583,7 @@ func _test_map_mode_board() -> void:
 
 func _test_spot_records() -> void:
 	t.begin("SPOT_RESULT round trip, quantisation, strict id / length / mode")
-	t.eq(P.PROTOCOL_VERSION, 3, "protocol version")
+	t.eq(P.PROTOCOL_VERSION, 4, "protocol version")
 	var pkt := NetMessages.encode_spot_result("oran_podium_kink_01", 42.537, 12400, 3.2504, 11.23, 14.87, P.MODE_ARCADE)
 	t.eq(pkt.size(), 20 + 19, "size = 20 + id")
 	t.eq([pkt[0], pkt[1]], [P.PROTOCOL_VERSION, P.MSG_SPOT_RESULT], "header")
@@ -700,10 +728,11 @@ func _test_fuzz() -> void:
 			pkt[k] = rng.randi() & 0xFF
 		if n >= 2 and rng.randf() < 0.7:
 			pkt[0] = P.PROTOCOL_VERSION
-			pkt[1] = [P.MSG_HELLO, P.MSG_BIKE_STATE, P.MSG_NPC_BATCH, P.MSG_HEAT, P.MSG_CHAT, P.MSG_WELCOME, P.MSG_SPOT_RESULT, P.MSG_SPOT_RECORDS][rng.randi() % 8]
+			pkt[1] = [P.MSG_HELLO, P.MSG_BIKE_STATE, P.MSG_NPC_BATCH, P.MSG_HEAT, P.MSG_CHAT, P.MSG_WELCOME, P.MSG_SPOT_RESULT, P.MSG_SPOT_RECORDS,
+					P.MSG_COMBO_BANKED, P.MSG_PLAYER_INFO, P.MSG_PROGRESSION, P.MSG_LOADOUT][rng.randi() % 12]
 		if NetCodec.decode_bike_state(pkt, s):
 			accepted += 1
-			t.check(n == 61 or n == 97, "accepted a bike state of %d bytes" % n)
+			t.check(n == P.BIKE_STATE_SIZE or n == P.BIKE_STATE_SIZE + P.BIKE_IK_SIZE, "accepted a bike state of %d bytes" % n)
 			t.check(s.rot.is_normalized() and s.local.x < 1000.0 and s.local.z < 1000.0, "decoded garbage out of range")
 		NetMessages.decode_hello(pkt)
 		NetMessages.decode_welcome(pkt)
@@ -718,8 +747,18 @@ func _test_fuzz() -> void:
 		NetMessages.decode_player_mode_c2s(pkt)
 		NetMessages.decode_player_mode_s2c(pkt)
 		NetMessages.decode_scoreboard(pkt)
-		NetMessages.decode_combo_banked(pkt)
+		var cbf := NetMessages.decode_combo_banked(pkt)
+		if not cbf.is_empty():
+			t.check(int(cbf.mode) < P.MODE_COUNT and (cbf.stunt_ids as Array).size() <= P.MAX_COMBO_STUNTS, "accepted a bad combo")
 		NetMessages.decode_player_join(pkt)
+		NetMessages.decode_loadout(pkt)
+		var pif := NetMessages.decode_player_info_c2s(pkt)
+		if not pif.is_empty():
+			t.check(int(pif.level) <= P.MAX_LEVEL and int(pif.title) < P.TITLE_IDS.size(), "accepted bad player info")
+		pif = NetMessages.decode_player_info_s2c(pkt)
+		if not pif.is_empty():
+			t.check(int(pif.level) <= P.MAX_LEVEL and int(pif.title) < P.TITLE_IDS.size(), "accepted bad relayed player info")
+		NetMessages.decode_progression(pkt)
 		var sr := NetMessages.decode_spot_result(pkt)
 		if not sr.is_empty():
 			spot_ok += 1

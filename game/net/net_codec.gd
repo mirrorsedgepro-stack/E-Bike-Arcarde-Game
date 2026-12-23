@@ -20,6 +20,7 @@ const TORQUE_STEP := 8.0                 ## N m, i8 -> +-1016
 const DRIFT_RANGE := PI * 0.5            ## rad, i8
 const OFFSET_STEP := 0.004               ## m, i8 -> +-0.508
 const IK_STEP := 0.001                   ## m, i16
+const SUSP_SPEED_STEP := 0.02            ## m/s, u8 -> 5.1
 const QUAT_SCALE := 32767.0              ## 15 bits per component
 const NPC_YAW_STEP := TAU / 65536.0
 const NPC_TILT_RANGE := PI * 0.5         ## pitch / roll, i8
@@ -30,7 +31,7 @@ const _SQRT1_2 := 0.7071067811865476
 
 # ============================================================ bike snapshot ==
 
-## Writes the 53-byte body (+36 with raw IK) at `off`. Returns the new offset.
+## Writes the 60-byte body (+36 with raw IK) at `off`. Returns the new offset.
 ## `buf` must already be large enough.
 static func write_bike_body(buf: PackedByteArray, off: int, s: NetBikeSnapshot) -> int:
 	buf.encode_u8(off, s.chunk & 0xFF)
@@ -69,6 +70,19 @@ static func write_bike_body(buf: PackedByteArray, off: int, s: NetBikeSnapshot) 
 	buf.encode_s8(off + 50, clampi(roundi(s.rider_offset.x / OFFSET_STEP), -127, 127))
 	buf.encode_s8(off + 51, clampi(roundi(s.rider_offset.y / OFFSET_STEP), -127, 127))
 	buf.encode_s8(off + 52, clampi(roundi(s.rider_offset.z / OFFSET_STEP), -127, 127))
+	# protocol 4: rider controls and state
+	buf.encode_u8(off + 53, (clampi(roundi(s.front_brake * 15.0), 0, 15) << 4) | clampi(roundi(s.rear_brake * 15.0), 0, 15))
+	buf.encode_s8(off + 54, clampi(roundi(s.body_lat * 127.0), -127, 127))
+	buf.encode_s8(off + 55, clampi(roundi(s.body_fore * 127.0), -127, 127))
+	buf.encode_s8(off + 56, clampi(roundi(s.steer_input * 127.0), -127, 127))
+	buf.encode_u8(off + 57, (clampi(roundi(s.crouch * 3.0), 0, 3) << 6) | (NetProtocol.RC_STUNTING if s.stunting else 0)
+			| (NetProtocol.RC_COVERED if s.covered else 0) | (s.kit & 0xF))
+	buf.encode_u8(off + 58, clampi(roundi(s.susp_speed / SUSP_SPEED_STEP), 0, 255))
+	buf.encode_u8(off + 59, (NetProtocol.RB_GRINDING if s.grinding else 0)
+			| ((s.grind_stance & 3) << NetProtocol.RB_GRIND_STANCE_SHIFT)
+			| (NetProtocol.RB_GRIND_LEFT if s.grind_left else 0)
+			| ((s.stance_id & 7) << NetProtocol.RB_STANCE_SHIFT)
+			| (NetProtocol.RB_STANCE_MIRROR if s.stance_mirror else 0))
 	off += NetProtocol.BIKE_BODY_SIZE
 	if s.has_ik:
 		for i: int in NetProtocol.BIKE_IK_TARGETS:
@@ -80,7 +94,7 @@ static func write_bike_body(buf: PackedByteArray, off: int, s: NetBikeSnapshot) 
 	return off
 
 
-## Size of the body starting at `off` (53 or 89), or -1 if it does not fit in
+## Size of the body starting at `off` (60 or 96), or -1 if it does not fit in
 ## `end` (exclusive) or is malformed. Does not decode.
 static func bike_body_size(buf: PackedByteArray, off: int, end: int) -> int:
 	if off < 0 or off + NetProtocol.BIKE_BODY_SIZE > end:
@@ -133,6 +147,24 @@ static func read_bike_body(buf: PackedByteArray, off: int, s: NetBikeSnapshot) -
 	s.extension = buf.decode_u8(off + 48) * (1.0 / 255.0)
 	s.leg_out = buf.decode_s8(off + 49) * (1.0 / 127.0)
 	s.rider_offset = Vector3(buf.decode_s8(off + 50), buf.decode_s8(off + 51), buf.decode_s8(off + 52)) * OFFSET_STEP
+	var brakes := buf.decode_u8(off + 53)
+	s.front_brake = (brakes >> 4) * (1.0 / 15.0)
+	s.rear_brake = (brakes & 0xF) * (1.0 / 15.0)
+	s.body_lat = maxi(buf.decode_s8(off + 54), -127) * (1.0 / 127.0)
+	s.body_fore = maxi(buf.decode_s8(off + 55), -127) * (1.0 / 127.0)
+	s.steer_input = maxi(buf.decode_s8(off + 56), -127) * (1.0 / 127.0)
+	var ck := buf.decode_u8(off + 57)
+	s.crouch = (ck >> 6) * (1.0 / 3.0)
+	s.stunting = (ck & NetProtocol.RC_STUNTING) != 0
+	s.covered = (ck & NetProtocol.RC_COVERED) != 0
+	s.kit = ck & 0xF
+	s.susp_speed = buf.decode_u8(off + 58) * SUSP_SPEED_STEP
+	var rb := buf.decode_u8(off + 59)
+	s.grinding = (rb & NetProtocol.RB_GRINDING) != 0
+	s.grind_stance = (rb >> NetProtocol.RB_GRIND_STANCE_SHIFT) & 3
+	s.grind_left = (rb & NetProtocol.RB_GRIND_LEFT) != 0
+	s.stance_id = (rb >> NetProtocol.RB_STANCE_SHIFT) & 7
+	s.stance_mirror = (rb & NetProtocol.RB_STANCE_MIRROR) != 0
 	off += NetProtocol.BIKE_BODY_SIZE
 	if s.has_ik:
 		for i: int in NetProtocol.BIKE_IK_TARGETS:

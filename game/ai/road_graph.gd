@@ -288,8 +288,11 @@ func edges_in_chunk(chunk: int, kind_mask: int) -> PackedInt32Array:
 ## (both included) or an empty array. Consecutive entries are either joined
 ## end-to-start at a node, or (when `lane_changes`) are left/right neighbours:
 ## that step is a lane change. `require_flags` (e.g. EF_CAR_OK) must be set on
-## every edge used.
-func find_path(from_edge: int, to_edge: int, kind_mask: int, lane_changes: bool = true, require_flags: int = 0) -> PackedInt32Array:
+## every edge used. `max_expansions` bounds the search (an unreachable goal
+## otherwise explores its whole component: 43,000 footpath edges and ~100 ms
+## on Oran Park); a search that runs out returns an empty array.
+func find_path(from_edge: int, to_edge: int, kind_mask: int, lane_changes: bool = true, require_flags: int = 0,
+		max_expansions: int = 200000) -> PackedInt32Array:
 	var out := PackedInt32Array()
 	var ne := _e_from.size()
 	if from_edge < 0 or to_edge < 0 or from_edge >= ne or to_edge >= ne:
@@ -326,7 +329,7 @@ func find_path(from_edge: int, to_edge: int, kind_mask: int, lane_changes: bool 
 		if f > g + _e_len[e] + _h(endp, goal) + 0.01 and e != from_edge:
 			continue
 		guard += 1
-		if guard > 200000:
+		if guard > max_expansions:
 			break
 		var g2 := g + _e_len[e]
 		for o: int in _out[_e_to[e]]:

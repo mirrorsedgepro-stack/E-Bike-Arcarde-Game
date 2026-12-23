@@ -14,7 +14,7 @@ tools/install_oran_park.sh --link game/assets      # symlinks, nothing is copied
 godot --headless --path game --import              # once: 84 s (textures 60 s, 768 .glb 24 s), +652 MB in game/.godot
 godot --path game res://maps/map_launcher.tscn -- --map=oran_park
 #   optional user arguments:  --place=town|pump|race|mx|residential|industrial   --skyline=2|3
-#                             --terrain=builtin|terrain3d   --quality=minipc|balanced|high
+#                             --terrain=builtin|terrain3d   --quality=low|minipc|balanced|high
 ```
 
 In a debug build F5 … F10 teleport to town, pump track, race circuit, MX track, residential, industrial.
@@ -38,7 +38,9 @@ godot --path game --resolution 1920x1080 res://tests/world_render_check.tscn -- 
 | `game/world/world_terrain.gd` | `WorldTerrain`: terrain backend interface + factory |
 | `game/world/world_terrain_builtin.gd`, `terrain_builtin.gdshader` | default backend |
 | `game/world/world_terrain_3d.gd` | Terrain3D backend (only when the add-on is installed and asked for) |
-| `game/world/terrain_cells.gd` | `TerrainCells`: terrain collision as 125 m height-field cells, one body per surface |
+| `game/world/terrain_cells.gd` | `TerrainCells`: terrain collision as 125 m height-field cells; mixed cells carry a surface grid (6.1) |
+| `scripts/assets/oranpark_lodsplit.py`, `tools/split_oran_park_lods.py` | per-LOD split of the visual chunks (3.1) |
+| `native/gdextension/world_native.cpp` | `EBikeWorldNative.has_feature()`: what the loaded libebike can do for the world code |
 | `game/world/world_surface.gd` | `WorldSurface.surface_at(global_pos)` |
 | `game/world/world_pad.gd` | `WorldPad`: graded platform (venues) |
 | `game/world/world_materials.gd` | `WorldMaterials`: one shared material per slot name |
@@ -84,6 +86,17 @@ godot --path game --resolution 1920x1080 res://tests/world_render_check.tscn -- 
 | NONE | everything else | nothing; horizon fog hides the edge at 2.5 / 3.5 km |
 
 A FULL chunk keeps its FAR content (hidden) so stepping down is a visibility switch.
+
+**One file per building LOD.** `chunks/visual/chunk_XX_YY.glb` holds `lod0_*`, `lod1_*` and `lod2` in one
+scene. Loading it for a FAR chunk created and uploaded every LOD0 / LOD1 mesh only to free them again, and
+a FULL chunk uploaded both detail LODs in one step. The pipeline stage `tools/split_oran_park_lods.py`
+(also run by `tools/build_oran_park_chunks.py`, `--no-lod-split` to skip) writes
+`chunks/visual_lod/chunk_XX_YY_lod{0,1,2}.glb`: a byte-exact subset of the combined file per LOD (same
+accessors, no re-encoding; 256 chunks in 0.5 s on 16 cores, 444 MB next to the 443 MB combined set). The
+streamer (`use_lod_split`, default on) loads `lod2` alone for FAR and `lod0`, `lod1` as two separately
+gated scene loads for FULL, and falls back to the combined file for any chunk without split files. Run
+`godot --headless --path game --import` after the stage. The combined files are still read for building
+collision (`GlbGeometry`) and by the headless server, so both sets stay installed.
 
 ### 3.2 Why everything is cut small
 
@@ -255,35 +268,40 @@ tile yet.
 
 ## 6. Surfaces
 
-### 6.1 What the bike sees today (GDScript only)
+### 6.1 What the bike sees
 
-`native/gdextension/ground_query.cpp` takes the surface of a ray hit from the collider's `surface` meta and
-caches it per collider id. One collider = one surface. So:
+`native/gdextension/ground_query.cpp` takes the surface of a ray hit from the collider:
 
-* roads, kerbs, footpaths, paths: collision pieces are split by the mesh's surface (glTF `extras.surface`
-  or the material slot); buildings are concrete (3);
-* terrain: `TerrainCells` cuts each chunk into 8 × 8 cells. A cell with one surface is one
-  `HeightMapShape3D`. A mixed cell becomes one height field **per surface present**, with NaN (hole) at
-  every sample that touches no quad of that surface. Jolt drops triangles with a NaN vertex. Along a
-  boundary two bodies overlap by at most one quad; boundary vertices of the lower-priority surface are
-  lowered by 1 – 7 mm (`PRIORITY_DROP`: grass yields to everything, mud wins) so the ray meets the
-  intended one first.
+* meta `surface` (int): one collider = one surface, cached per collider id. Roads, kerbs, footpaths and
+  paths are split into collision pieces by the mesh's surface (glTF `extras.surface` or the material
+  slot); buildings are concrete (3); a terrain cell with a single surface is one plain height field.
+* meta `surface_grid` (PackedByteArray, n × n raw raster values, row-major from the collider's −x / −z
+  corner) + `surface_grid_extent` (metres, square, centred on the collider's origin): **looked up per hit,
+  in C++**. A mixed terrain cell is ONE unmasked `HeightMapShape3D` carrying its own 64 × 64 piece of the
+  chunk's surface raster (4 kB). Raw values above 9 map as in `WorldData.surface_from_raw` (water = Mud,
+  anything else = Grass). `surface` stays on the body as the fallback (the cell's first sample).
 
-Cost: a dense town chunk has 195 – 214 terrain bodies instead of 64; worker time 70 – 75 ms per chunk
-(12 ms in open country).
+`TerrainCells.native_provider` selects the second form. It is probed at load:
+`EBikeWorldNative.has_feature("surface_grid")` (native/gdextension/world_native.cpp), so a library built
+before this change keeps the masked path below and nothing has to be configured.
+`TerrainCells.surface_of_hit(collider, position)` is the same lookup for scripts and tests.
 
-**Error** (6,000 random points over 9 km² of town, ray from above vs the raster):
+| | masked cells (old library) | surface grid (current) |
+|---|---|---|
+| terrain bodies of a dense town chunk | 195 – 214 | 64 |
+| worker time for the cells of such a chunk | 70 – 120 ms (GDScript loops over 4,096 quads per mixed cell) | TERRAIN_CELLS_MS (array slices only) |
+| error vs the raster, 6,000 random points over 9 km² of town | 1.00 % of all points, 0.64 % on open terrain | 0 of 6,000, 0 of 4,654 on open terrain |
+| height error | up to 7 mm at boundary vertices (`PRIORITY_DROP`) | none |
+| cost per wheel ray on mixed terrain | – | one hash lookup + one byte read; no script call |
 
-| | Share of points with a different surface than the raster |
-|---|---|
-| all points | 1.00 % |
-| points on open terrain (not under a road or building mesh) | 0.64 % |
+**Masked path (fallback, still in `TerrainCells`):** a mixed cell becomes one height field per surface
+present, with NaN (hole) at every sample that touches no quad of that surface. Jolt drops triangles with a
+NaN vertex. Along a boundary two bodies overlap by at most one quad; boundary vertices of the
+lower-priority surface are lowered by 1 – 7 mm (`PRIORITY_DROP`: grass yields to everything, mud wins) so
+the ray meets the intended one first. All wrong points lie within one raster cell (1.95 m) of a boundary.
 
-All of them lie within one raster cell (1.95 m) of a surface boundary. Without the priority drop: 2.33 %.
-The height error of the drop is at most 7 mm at boundary vertices.
-
-The bike's surface cache is keyed by collider instance id and never shrinks, so `OranParkMap` calls
-`bike.clear_surface_cache()` on `chunk_unloaded`.
+The bike's caches are keyed by collider instance id and never shrink, so `OranParkMap` calls
+`bike.clear_surface_cache()` on `chunk_unloaded` (it drops the grid references as well).
 
 ### 6.2 `WorldSurface.surface_at(global_pos) -> int`
 
@@ -292,74 +310,14 @@ For everything that is not a wheel (VFX, audio, AI, spawn rules) and for the nat
 (water = Mud). One dictionary lookup of the chunk's cached byte array and one index: 0.93 µs per call from
 GDScript. `is_water(pos)`, `raw_at(pos)`, `trim(keep)` (256 KiB per chunk touched).
 
-### 6.3 Proposed native patch (for the lead; not applied, not compiled by me)
+### 6.3 Why a grid and not a provider Callable
 
-Let a collider name a provider that is asked at the hit position, uncached. The terrain then needs one plain
-height field per cell (64 bodies per chunk instead of ~200, exact raster, no priority trick).
-
-`native/gdextension/ground_query.h`
-
-```diff
--    void clear_cache() { surface_cache_.clear(); }
-+    void clear_cache() { surface_cache_.clear(); provider_cache_.clear(); }
-@@
--    ebike::Surface resolve_surface(uint64_t collider_id) const;
-+    ebike::Surface resolve_surface(uint64_t collider_id, const godot::Vector3 &hit_position) const;
-@@
-     mutable godot::HashMap<uint64_t, uint8_t> surface_cache_;
-+    // Colliders whose meta `surface_provider` is a Callable(Vector3) -> int: asked per hit.
-+    mutable godot::HashMap<uint64_t, godot::Callable> provider_cache_;
-+    godot::StringName meta_surface_provider_;
-+    static constexpr uint8_t kFromProvider = 0xFF;
-```
-
-`native/gdextension/ground_query.cpp`
-
-```diff
-         key_collider_id_(String("collider_id")),
--        meta_surface_("surface") {
-+        meta_surface_("surface"),
-+        meta_surface_provider_("surface_provider") {
-@@
--ebike::Surface GodotGroundQuery::resolve_surface(uint64_t collider_id) const {
-+ebike::Surface GodotGroundQuery::resolve_surface(uint64_t collider_id, const Vector3 &hit_position) const {
-     if (const HashMap<uint64_t, uint8_t>::Iterator it = surface_cache_.find(collider_id)) {
--        return static_cast<ebike::Surface>(it->value);
-+        if (it->value != kFromProvider) {
-+            return static_cast<ebike::Surface>(it->value);
-+        }
-+        if (const HashMap<uint64_t, Callable>::Iterator p = provider_cache_.find(collider_id)) {
-+            const Variant v = p->value.call(hit_position);
-+            if (v.get_type() == Variant::INT) {
-+                const int64_t i = v;
-+                if (i >= 0 && i < static_cast<int64_t>(ebike::Surface::Count)) {
-+                    return static_cast<ebike::Surface>(i);
-+                }
-+            }
-+        }
-+        return default_surface_;
-     }
-     ebike::Surface s = default_surface_;
-     if (Object *obj = ObjectDB::get_instance(collider_id)) {
-+        if (obj->has_meta(meta_surface_provider_)) {
-+            const Variant pv = obj->get_meta(meta_surface_provider_);
-+            if (pv.get_type() == Variant::CALLABLE) {
-+                provider_cache_.insert(collider_id, pv);
-+                surface_cache_.insert(collider_id, kFromProvider);
-+                return resolve_surface(collider_id, hit_position);
-+            }
-+        }
-         if (obj->has_meta(meta_surface_)) {
-@@
--    out.surface = resolve_surface(static_cast<uint64_t>(hit[key_collider_id_]));
-+    out.surface = resolve_surface(static_cast<uint64_t>(hit[key_collider_id_]), p);
-```
-
-Script side, already in place behind a flag: `TerrainCells.native_provider = true` makes every mixed cell one
-unmasked body with `set_meta(&"surface_provider", Callable(WorldSurface, &"surface_at"))`. Do not set the
-flag with an unpatched library (mixed cells would report their first sample's surface). Expected cost: one
-Callable call per wheel ray that hits mixed terrain, about 1 µs. A later step could move the raster lookup
-itself into C++ (meta = byte array + origin + cell size) and drop the script call.
+The earlier proposal here was a `surface_provider` Callable meta asked at every hit
+(`WorldSurface.surface_at`). The applied patch stores the raster piece on the collider instead: the same
+exactness, no GDScript call from inside the bike's physics step (four to six rays per tick), no dependency
+of the native code on a script singleton, and it works unchanged on the headless server. The change is
+confined to `ground_query.h/.cpp` (`resolve_surface(collider_id, hit_position)`, a second cache
+`grid_cache_`) plus the feature probe in `world_native.cpp`; no bike-sim file is touched.
 
 ## 7. Venues in the map
 
@@ -525,16 +483,16 @@ meshes, mostly behind houses) and 60 – 80 MiB of video memory; from the air it
 150 km/h with 7 × 7: p99 4.68 ms, max 12.0 ms, 0 frames over 16.7 ms, 0 frames without ground, streamer
 slices p99 2.69 / max 3.85 ms.
 
-What to turn down on a weaker iGPU, in order of effect per visual loss:
+What to turn down on a weaker iGPU: the steps below are now the `MINI_PC_LOW` preset
+(`--quality=low`, `Quality.LADDER` in `game/settings/quality.gd`; measurements in docs/PERFORMANCE.md):
 
-1. `--skyline=2` (5 × 5): −60 … 80 MiB video memory, fewer far chunks to stream.
-2. `streamer.building_shadows = false`: LOD0 buildings stop casting shadows (effect not measured).
-3. `lod0_end` 220 → 150 m and terrain detail 0.8 → 0.6 (`streamer.apply_quality(2, 150.0, 0.6)`): fewer
-   primitives (not measured; MINI_PC → HIGH is 354k → 515k in town).
-4. `--scale=0.6` (Quality autoload, FSR) and shadow distance 80 → 50 m.
-5. `--rendering-method mobile`: the terrain shader and the materials are compatible; not measured here.
-6. Halve the texture set (the shared 2048² textures are 310 MiB of the video memory): a data-pipeline option,
-   see the requests in section 13.
+1. 5 × 5 skyline: −60 … 80 MiB video memory, fewer far chunks to stream.
+2. `streamer.building_shadows = false`: LOD0 buildings stop casting shadows.
+3. `lod0_end` 220 → 150 m and terrain detail 0.8 → 0.6: fewer primitives.
+4. FSR scale 0.6 and shadow distance 80 → 50 m, hard shadow filter.
+5. 1k textures: `WorldMaterials.set_texture_limit(1024)` rebuilds the shared 2048² textures from their own
+   mip level 1 at load (no second data set on disk, no re-encoding).
+6. `--rendering-method mobile` on top: the terrain shader and the materials are compatible; not measured.
 
 What the screenshots show (looked at, `*_chase`, `*_street`, `*_above`, `*_high`, `fly_*`): roads with
 markings, kerbs and footpaths sit on the terrain without gaps; houses stand on the ground with their skirts
@@ -609,19 +567,15 @@ world_collision.set_active_chunks(active)
 `game/server/agent_main.gd` (`_on_chunks`): `world_collision.set_active_chunks(d.chunks)`.
 `WorldContext.los_override` passes `(a, b)`; `line_of_sight`'s third parameter defaults to terrain on.
 
-Quality (`game/settings/quality.gd`, end of `apply()`):
+Quality: applied. `Quality.apply()` calls `apply_quality(preset)` on every node in the group
+`map_session` (and on the group `quality_listener`); `OranParkMap.apply_quality` forwards skyline, LOD0
+distance and terrain detail to `streamer.apply_quality()`, which also reads building shadows and the
+texture limit from `Quality.settings()` and restyles the building meshes that are already loaded. Table
+(`OranParkMap.QUALITY_TABLE`, indexed by preset value): MINI_PC = 5 × 5 skyline, LOD0 220 m, terrain detail
+0.8, shadows 80 m; BALANCED = 7 × 7, 300 m, 1.0, 110 m; HIGH = 7 × 7, 400 m, 1.3, 150 m; MINI_PC_LOW (3) =
+5 × 5, 150 m, 0.6, 50 m.
 
-```gdscript
-for map in get_tree().get_nodes_in_group(&"map_session"):
-	if map.has_method(&"apply_quality"):
-		map.apply_quality(preset)
-```
-
-`OranParkMap` reads `Quality.current` at start; the hook only matters for switching at runtime. Table
-(`OranParkMap.QUALITY_TABLE`): MINI_PC = 5 × 5 skyline, LOD0 220 m, terrain detail 0.8, shadows 80 m;
-BALANCED = 7 × 7, 300 m, 1.0, 110 m; HIGH = 7 × 7, 400 m, 1.3, 150 m.
-
-Native: section 6.3.
+Native: section 6.1 (applied).
 
 Minimap: `streamer.road_polylines(coord)` per loaded chunk, `chunk_loaded` / `chunk_unloaded` to add and
 remove them; `OranParkMap.places` for markers.

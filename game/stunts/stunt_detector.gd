@@ -66,6 +66,7 @@ var stoppie_brake_decel := 2.0          # m/s^2; above = braking (rolling stoppi
 
 var air_min_time := 0.25                # s; anything shorter is a flicker / hop
 var flip_tolerance := deg_to_rad(30.0)  # a rotation counts from 330 deg
+var flip_min_air_angle := deg_to_rad(240.0)     # least rotation in the air for a lip-to-slope flip to count
 var flip_landing_tolerance := deg_to_rad(30.0)  # bike pitch vs. terrain slope at touchdown
 var spin_tolerance := deg_to_rad(25.0)  # a 180 counts from 155 deg
 var spin360_min := deg_to_rad(340.0)    # a 360 counts from here
@@ -76,10 +77,10 @@ var scrub_min_roll := deg_to_rad(55.0)
 var scrub_return_roll := deg_to_rad(15.0)
 var scrub_window := 0.25                # s after leaving the lip to get the bike flat
 var scrub_min_speed := 6.0              # m/s at take-off
-var scrub_apex_ratio_max := 0.8         # apex / apex predicted from the lip's vertical speed
+var scrub_apex_ratio_max := 0.8         # apex / apex predicted from the face's vertical speed
 var scrub_min_expected_apex := 0.25     # m; smaller lips are not a scrub
 var scrub_exit_ratio_min := 0.85        # horizontal speed at touchdown / at take-off
-var scrub_vy_decay := 25.0              # m/s^2: how fast the remembered lip speed fades
+var scrub_vy_window := 0.3              # s: the face's vertical speed is the highest of the last 1..2 windows
 
 var grind_min_time := 0.25              # s locked before a grind counts
 var grind_flat_roll_error := 15.0       # deg off balance up to which 50-50 time pays
@@ -97,6 +98,8 @@ var burnout_max_speed := 3.5
 var burnout_min_time := 0.5
 var drift_min_angle := deg_to_rad(12.0)
 var drift_pay_min_angle := deg_to_rad(18.0)     # leg-out flat-track drift: slip angle on loose ground
+var drift_pay_max_angle := deg_to_rad(55.0)     # ...and no more than this: past it the bike is going round, not drifting
+var drift_spin_angle := deg_to_rad(72.0)        # slip angle that makes the slide a spin-out: nothing of it pays
 var drift_min_speed := 4.0
 var drift_min_time := 0.5
 var leg_out_min := 0.5
@@ -165,6 +168,8 @@ var flip_angle := 0.0                   # rad, + = backflip
 var spin_angle := 0.0                   # rad, + = clockwise seen from above
 var whip_angle := 0.0                   # rad, current yaw offset to the flight path
 var whip_max_angle := 0.0
+## Measurements of the last finished flight (see _touchdown).
+var last_air := {}
 var air_roll := 0.0                     # rad, current |roll|
 var air_roll_max := 0.0
 var air_expected_apex := 0.0            # m, from the vertical speed the lip gave
@@ -215,13 +220,18 @@ var _st_candidate := false
 var _st_gap := 0.0
 var _st_brake_t := 0.0
 var _vy_recent := 0.0
+var _vy_bucket_new := 0.0
+var _vy_bucket_old := 0.0
+var _vy_bucket_t := 0.0
 
 var _air_candidate := false
 var _air_takeoff_pos := Vector3.ZERO
 var _air_takeoff_speed := 0.0
 var _air_early_roll := 0.0
+var _dr_spun := false
 var _air_whip0 := -1.0
 var _air_roll0 := 0.0
+var _air_pitch0 := 0.0
 var _air_vy_ref := 0.0
 var _air_tricks: Array[StringName] = []
 
@@ -472,6 +482,24 @@ func flip_rotations() -> int:
 	return int((absf(flip_angle) + flip_tolerance) / TAU)
 
 
+## Full flips of this flight as the bike touches down. A flip off a steep lip
+## onto a down-slope turns well under 360 deg in the air (the bike leaves nose
+## up and lands nose down), a front flip well over: what counts is how often
+## the bike went round, so the pitch change between lift-off and touchdown is
+## taken out of the integrated angle. At least `flip_min_air_angle` of real
+## rotation in the air is required either way.
+func landed_flip_rotations(basis: Basis) -> int:
+	if basis.y.y <= 0.0 or absf(flip_angle) < flip_min_air_angle:
+		return 0 if basis.y.y <= 0.0 else flip_rotations()
+	return int((absf(_landed_flip_angle(basis)) + flip_tolerance) / TAU)
+
+
+func _landed_flip_angle(basis: Basis) -> float:
+	if basis.y.y <= 0.0:
+		return flip_angle
+	return flip_angle - (asin(clampf(-basis.z.y, -1.0, 1.0)) - _air_pitch0)
+
+
 func spin_half_turns() -> int:
 	return int((absf(spin_angle) + spin_tolerance) / PI)
 
@@ -563,10 +591,20 @@ func _update_trick(trick: Dictionary, airborne: bool, dt: float) -> void:
 
 func _update_air(tel: Dictionary, basis: Basis, position: Vector3, velocity: Vector3,
 		front: bool, rear: bool, airborne: bool, pitch: float, dt: float) -> void:
+	_vy_bucket_t += dt
+	if _vy_bucket_t >= scrub_vy_window:
+		_vy_bucket_t = 0.0
+		_vy_bucket_old = _vy_bucket_new
+		_vy_bucket_new = 0.0
 	if not airborne:
 		# Remember the vertical speed the ground is giving the bike: on a lip
 		# this is what a ballistic flight would start with (scrub reference).
-		_vy_recent = maxf(velocity.y, _vy_recent - scrub_vy_decay * dt)
+		# (the highest of the last scrub_vy_window..2x that: laying the bike
+		# over on the lip takes vertical speed out in the last metres, which
+		# is the scrub, so the reference must not follow it down)
+		# (a wheel-light hop on the face does not clear it: only time does)
+		_vy_bucket_new = maxf(_vy_bucket_new, velocity.y)
+		_vy_recent = maxf(_vy_bucket_new, _vy_bucket_old)
 		if _air_candidate:
 			_air_candidate = false
 			if air_active:
@@ -588,6 +626,8 @@ func _update_air(tel: Dictionary, basis: Basis, position: Vector3, velocity: Vec
 		_air_early_roll = 0.0
 		_air_whip0 = -1.0
 		_air_roll0 = roll
+		var b0 := _prev_basis if _has_prev else basis
+		_air_pitch0 = asin(clampf(-b0.z.y, -1.0, 1.0)) if b0.y.y > 0.0 else 0.0
 		_air_vy_ref = maxf(_vy_recent, velocity.y)
 		air_expected_apex = _air_vy_ref * _air_vy_ref / 19.62 if _air_vy_ref > 0.0 else 0.0
 		_vy_recent = 0.0
@@ -641,9 +681,9 @@ func _touchdown(tel: Dictionary, basis: Basis, velocity: Vector3, front: bool, r
 		"air_time": air_time, "paid_time": air_time, "height": air_height, "distance": air_distance,
 		"takeoff_speed": _air_takeoff_speed,
 	})
-	var rotations := flip_rotations()
+	var rotations := landed_flip_rotations(basis)
 	if rotations >= 1:
-		var flip_id := StuntTable.BACKFLIP if flip_angle > 0.0 else StuntTable.FRONTFLIP
+		var flip_id := StuntTable.BACKFLIP if _landed_flip_angle(basis) > 0.0 else StuntTable.FRONTFLIP
 		if slope_err <= flip_landing_tolerance:
 			stunt_ended.emit(flip_id, {
 				"rotations": rotations, "count": rotations, "quarter_turns": flip_quarter_turns(),
@@ -669,6 +709,14 @@ func _touchdown(tel: Dictionary, basis: Basis, velocity: Vector3, front: bool, r
 	var hspeed := Vector2(velocity.x, velocity.z).length()
 	var exit_ratio := hspeed / _air_takeoff_speed if _air_takeoff_speed > 0.1 else 0.0
 	var apex_ratio := maxf(air_height, 0.0) / air_expected_apex if air_expected_apex > 0.001 else 1.0
+	# What this flight measured, whatever it was called in the end (coaching
+	# prompts, tests): angles in degrees.
+	last_air = {
+		"air_time": air_time, "height": air_height, "expected_height": air_expected_apex, "apex_ratio": apex_ratio,
+		"exit_speed_ratio": exit_ratio, "early_roll": rad_to_deg(_air_early_roll), "max_roll": rad_to_deg(air_roll_max),
+		"max_yaw": rad_to_deg(whip_max_angle), "end_roll": rad_to_deg(air_roll), "end_yaw": rad_to_deg(whip_angle),
+		"flip": rad_to_deg(flip_angle), "spin": rad_to_deg(spin_angle), "slope_error": rad_to_deg(slope_err),
+	}
 	if _scrub_candidate() and air_roll <= scrub_return_roll and rotations == 0 and halves == 0 \
 			and apex_ratio <= scrub_apex_ratio_max and exit_ratio >= scrub_exit_ratio_min:
 		stunt_ended.emit(StuntTable.SCRUB, {
@@ -965,6 +1013,7 @@ func _update_slides(tel: Dictionary, trick: Dictionary, front: bool, rear: bool,
 			_dr_angle_sum = 0.0
 			_dr_leg_t = 0.0
 			_dr_dirt_t = 0.0
+			_dr_spun = false
 			drift_paid_time = 0.0
 		_dr_gap = 0.0
 		drift_time += dt
@@ -977,8 +1026,12 @@ func _update_slides(tel: Dictionary, trick: Dictionary, front: bool, rear: bool,
 		var surface: int = tel.get("rear_surface", 0)
 		if surface >= DIRT_SURFACE_FIRST and surface <= DIRT_SURFACE_LAST:
 			_dr_dirt_t += dt
-			if leg and drift >= drift_pay_min_angle:
+			if leg and drift >= drift_pay_min_angle and drift <= drift_pay_max_angle and not _dr_spun:
 				drift_paid_time += dt
+		if drift >= drift_spin_angle and not _dr_spun:
+			# Spun out: the slide stops paying and what it had earned is void.
+			_dr_spun = true
+			drift_paid_time = 0.0
 		if not drift_active and drift_time >= drift_min_time:
 			drift_active = true
 			stunt_started.emit(StuntTable.DRIFT)
@@ -989,7 +1042,10 @@ func _update_slides(tel: Dictionary, trick: Dictionary, front: bool, rear: bool,
 			if drift_active:
 				drift_active = false
 				var did := drift_id()
+				if _dr_spun:
+					stunt_failed.emit(StuntTable.LEG_OUT_DRIFT, &"spun_out")
 				stunt_ended.emit(did, {
+					"spun_out": _dr_spun,
 					"paid_time": drift_paid_time if did == StuntTable.LEG_OUT_DRIFT else drift_time,
 					"distance": drift_distance, "duration": drift_time,
 					"max_angle": rad_to_deg(drift_max_angle),

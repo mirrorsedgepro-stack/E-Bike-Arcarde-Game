@@ -25,7 +25,7 @@ template <class S, class V>
 void visit_geo(S &s, V &v) {
     F(wheelbase); F(head_angle_deg); F(fork_offset); F(com_height);
     F(com_rear_bias); F(steer_inertia); F(steer_damping); F(steer_limit_deg);
-    F(fork_flex); F(tail_x); F(tail_y); F(tail_z); F(drag_area);
+    F(fork_flex); F(tail_x); F(tail_y); F(tail_z); F(drag_area); F(scrape_bar);
 }
 template <class S, class V>
 void visit_power(S &s, V &v) {
@@ -42,7 +42,7 @@ void visit_rider(S &s, V &v) {
 template <class S, class V>
 void visit_assist(S &s, V &v) {
     F(balance); F(low_speed_stability); F(max_lean_deg); F(wheelie_assist); F(air_control);
-    F(grip_lean_margin); F(wheelie_control); F(air_stability);
+    F(grip_lean_margin); F(wheelie_control); F(air_stability); F(air_spin);
 }
 
 #undef F
@@ -54,10 +54,10 @@ void visit_assist(S &s, V &v) {
             #m_struct " changed in api.hpp: update its visit function in spec_dict.cpp")
 EBIKE_SPEC_SLOTS(SuspensionSpec, 8);
 EBIKE_SPEC_SLOTS(WheelSpec, 11);        // 10 doubles + TireType
-EBIKE_SPEC_SLOTS(GeometrySpec, 13);
+EBIKE_SPEC_SLOTS(GeometrySpec, 14);
 EBIKE_SPEC_SLOTS(PowertrainSpec, 19);   // DriveType + 18 doubles
 EBIKE_SPEC_SLOTS(RiderSpec, 6);
-EBIKE_SPEC_SLOTS(AssistSpec, 8);
+EBIKE_SPEC_SLOTS(AssistSpec, 9);
 #undef EBIKE_SPEC_SLOTS
 
 struct Writer {

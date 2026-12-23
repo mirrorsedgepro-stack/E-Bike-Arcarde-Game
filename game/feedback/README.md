@@ -229,3 +229,27 @@ Verified by `ebike_feedback_tests` (no hardware involved):
 * The SDL3 trigger backend beyond "compiles, initialises, reports no pad".
 * How the audio *sounds*. Levels were balanced from RMS numbers only. Listen
   to `ebike_audio_demo.wav` before trusting any of it.
+
+
+## Game-side events (v3)
+
+The mixer takes kerb strikes from the telemetry by itself (`kerb_strike_count`
+edge: a 70 ms knock on the light motor scaled by `kerb_strike_speed`, 0.35 at
+rest to 1.0 at 2 m/s; `kerb_contact`: a light buzz). Two more inputs come from
+the game, through `EBikeFeedback.pulse(low, high, seconds)` and
+`EBikeFeedback.set_grind(level, roughness)` (`HapticsMixer::pulse` /
+`set_grind`); `get_rumble()` returns the current (low, high) for tests.
+
+`res://feedback/feel_events.gd` (`FeelEvents`, added next to the feedback node
+in the testbed and in `MapSession`) drives them:
+
+| Event | Source | Haptic |
+|---|---|---|
+| landing, stomped | `StuntDetector.landed` | low 0.25 / high 0.70, 50 ms |
+| landing, clean | | low 0.45 / high 0.35, 100 ms |
+| landing, sketchy | | low 0.85 / high 0.55, 220 ms, echo 0.50 / 0.30 after 140 ms |
+| grind | `GrindController.get_grind_state()` | level 0.35..1 with speed (full at 12 m/s); roughness 0 (friction 0.05, waxed steel: light motor only) .. 1 (0.22, concrete: both motors, gritty); waxed pegs lower it through `friction_multiplier` |
+| rail kink | `GrindController.kink_crossed` | up to low 0.55 / high 0.80, 60 ms at 30 deg |
+| scrape bar, bottom-out, raw touchdown, crash | telemetry (unchanged) | |
+
+None of this has been felt on a pad: the numbers are a first guess.

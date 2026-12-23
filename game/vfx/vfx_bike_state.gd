@@ -40,6 +40,9 @@ const _K_POWER_KW := &"power_kw"
 const _K_TAIL_CONTACT := &"tail_contact"
 const _K_TAIL_SCRAPE_SPEED := &"tail_scrape_speed"
 const _K_TAIL_SURFACE := &"tail_surface"
+const _K_TAIL_SCRAPE_BAR := &"tail_scrape_bar"
+const _META_GARAGE_FLAGS := &"garage_flags"
+const _FLAG_SCRAPE_BAR := &"scrape_bar"
 const _K_CRASHED := &"crashed"
 const _M_GET_TELEMETRY := &"get_telemetry"
 const _P_LINEAR_VELOCITY := &"linear_velocity"
@@ -71,6 +74,10 @@ var power_kw := 0.0
 var tail_contact := false
 var tail_scrape_speed := 0.0
 var tail_surface := 0
+## The tail is scraping on a fitted scrape bar (telemetry `tail_scrape_bar`;
+## before the native library reports it: tail contact on a bike whose garage
+## build has the `scrape_bar` flag).
+var tail_scrape_bar := false
 
 # Per wheel, index 0 = front, 1 = rear.
 var grounded: Array[bool] = [false, false]
@@ -126,6 +133,13 @@ func read(bike: Node3D, wet_mask: int) -> bool:
 	tail_contact = t.get(_K_TAIL_CONTACT, false)
 	tail_scrape_speed = t.get(_K_TAIL_SCRAPE_SPEED, 0.0)
 	tail_surface = t.get(_K_TAIL_SURFACE, 0)
+	if t.has(_K_TAIL_SCRAPE_BAR):
+		tail_scrape_bar = t[_K_TAIL_SCRAPE_BAR]
+	elif tail_contact and bike.has_meta(_META_GARAGE_FLAGS):
+		var flags: Variant = bike.get_meta(_META_GARAGE_FLAGS)
+		tail_scrape_bar = flags is Dictionary and bool((flags as Dictionary).get(_FLAG_SCRAPE_BAR, false))
+	else:
+		tail_scrape_bar = false
 
 	for i: int in 2:
 		var g: bool = t.get(_K_GROUNDED[i], false)

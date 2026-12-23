@@ -10,7 +10,13 @@ extends RefCounted
 ##              (a pinned throttle accelerates instead of flipping the bike;
 ##              lean back to ask for a wheelie) and the wheelie limiter that
 ##              then holds it at the balance point; more body authority in the
-##              air, a lower lean cap and a wider grip margin.
+##              air, flight levelling, and direct air rotation (air_spin: body
+##              stick back / forward flips, bars spin, side stick lays the bike
+##              over - not momentum conserving); a lower lean cap and a wider
+##              grip margin.
+## In Realistic the air is physics only: what the lip gave, the wheels'
+## angular momentum (throttle = nose up, brakes = nose down), the rider's body
+## english (limited, momentum conserving) and the tuck (crouch).
 ## What a mode pays (XP / cash multipliers) is the stunt scorer's business:
 ## it reads StuntScorer.handling_mode, which HandlingControl keeps current.
 ##
@@ -45,6 +51,7 @@ const PRESETS: Array[Dictionary] = [
 		"grip_lean_margin": 0.84,
 		"wheelie_control": 0.0,
 		"air_stability": 0.0,
+		"air_spin": 0.0,
 	},
 	{   # Arcade
 		"balance": 1.6,
@@ -55,6 +62,7 @@ const PRESETS: Array[Dictionary] = [
 		"grip_lean_margin": 0.72,
 		"wheelie_control": 1.0,
 		"air_stability": 1.0,
+		"air_spin": 1.0,
 	},
 ]
 

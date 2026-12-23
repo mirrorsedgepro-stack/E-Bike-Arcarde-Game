@@ -15,6 +15,9 @@ bail. No imported assets; everything is built in code.
 | `trick_def.gd` | `TrickDef` resource: one trick as data |
 | `trick_library.gd` | `TrickLibrary`: the seven default tricks, `register()` for more |
 | `trick_controller.gd` | `TrickController`: the state machine (no scene access) |
+| `stance_def.gd` | `StanceDef` (extends `TrickDef`): a wheelie or grind stance as data - pose, CoM shift, what the bike is told |
+| `stance_library.gd` | `StanceLibrary`: five wheelie stances, three grind stances, `register()` for more |
+| `stance_controller.gd` | `StanceController`: the wheelie-stance state machine (no scene access) |
 | `leg_out.gd` | `LegOutController`: when the inside leg comes out, foot-down at a stop |
 | `rider_body_dynamics.gd` | `RiderBodyDynamics`: pelvis / torso / head as damped springs driven by the bike's acceleration |
 | `rider_ragdoll.gd` | `RiderRagdoll`: 11 capsule bodies (+ boots) + 10 joints |
@@ -27,7 +30,10 @@ frame-rate independence, a 60 s ride with crash, ragdoll and re-seat, cost),
 `tests/rider_ride_test.tscn` (real bike in the testbed), and three scenes
 that need a display: `tests/rider_body_shots.tscn` (three views of each
 riding situation, close-ups of hands and feet, a remote rider near and far),
-`tests/rider_pose_shots.tscn` (contact sheets of every pose) and
+`tests/rider_pose_shots.tscn` (contact sheets of every pose),
+`tests/feel_stance_shots.tscn` (three views of every wheelie and grind
+stance; `tests/feel_stance_shots.sh` runs it on a private virtual compositor
+and writes `build/feel_shots/stance_<id>.png` / `grind_<stance>.png`) and
 `tests/rider_render_check.tscn` (kicker jump + bail in the testbed).
 
 ```
@@ -315,6 +321,108 @@ grab, seat) + offset in bike axes for the ankle / wrist, an optional path
 bulge, plus pelvis offset, torso pitch / yaw / roll, head yaw and knee flare.
 Authored for a 1.78 m rider, right-hand variant.
 
+**Arcade peg snap.** In Arcade handling a trick that is still out when the
+ground comes up is put away for the player: every tick of an active trick the
+rig looks `peg_snap_lead` (0.30 s) ahead - one ray per wheel from the bottom
+of the tyre along the ballistic chord of the present velocity
+(`predict_touchdown()`, mask `peg_snap_mask`) - and on a hit calls
+`TrickController.snap_back(time_to_ground - peg_snap_margin)`: the held input
+is dropped and the limbs return fast enough to be on the bike
+`peg_snap_margin` (0.13 s) before the touchdown, never slower than the
+trick's own return. `peg_snapped(trick, time_to_ground)` fires once,
+`trick_completed` follows as usual, so the trick scores and nothing bails.
+`peg_snap_mode`: -1 automatic (the scene's `HandlingControl` when there is
+one, else the bike's own `assist` section: Arcade only), 0 never, 1 always.
+Realistic never snaps: holding a superman into the ground still bails.
+`touchdown_probe` (a `Callable` returning seconds) replaces the rays in tests.
+
+**Limb state** (`get_limb_state()`): per hand and per foot whether it is on
+its grip / peg, measured on the solved pose - the distance from the wrist /
+ankle to where it sits when holding on, against `limb_on_distance` (5 cm).
+Keys `left_foot_on`, `right_foot_on`, `left_hand_on`, `right_hand_on`
+(bool), `feet_on`, `hands_on` (0..2) and the four distances `*_dist` (m). A
+one-footer reads `feet_on == 1` with the side, a no-footer 0, a seat grab 0
+feet / 1 hand, a leg out in a corner or a dragging foot 1; in a ragdoll
+everything is off. Computed when asked, into a reused Dictionary.
+`get_trick_state()` (the detector's contract) is unchanged.
+
+## Wheelie stances
+
+Five poses for the front-wheel-up part of a ride, as `StanceDef` resources in
+`StanceLibrary` (same pose data as a trick, plus what the bike is told).
+`request_stance(id, mirror) -> bool` starts one; it is refused (false) when
+the id is unknown, the rider is ragdolled, an air trick is active or the bike
+is not in a wheelie: rear wheel on the ground, front wheel off it, pitch
+above `stance_min_pitch` (0.07 rad). `RiderInput` already routes the
+`stance_*` actions here (modifier + 1-4, front wheel up).
+
+| id | pose | limbs off | bike `feet_off` | CoM shift (x right, y up, z back; m) | extend / min hold / return (s) |
+|---|---|---|---|---|---|
+| `foot_drag` | seated low, one boot flat on the ground beside the rear wheel | 1 foot | 0.5 | (0.02, -0.03, 0.03) | 0.26 / 0.30 / 0.28 |
+| `knee_knock` | one knee up on the rear of the seat, the other foot on its peg | 1 foot | 0.5 | (-0.02, 0.05, 0) | 0.30 / 0.30 / 0.32 |
+| `knee_to_knee_hop` | both knees on the seat, a 9 cm hop at the top | 2 feet | 0.8 | (0, 0.07, 0) | 0.30 / 0.35 / 0.34 |
+| `side_saddle` | both legs on one side, torso twisted back to the bars | 2 feet | 0.9 | (0.06, 0, 0) | 0.40 / 0.35 / 0.42 |
+| `seat_stander` | crouched with both feet on the seat, hands on the bars | 2 feet | 0.7 | (0, 0.08, 0.04) | 0.42 / 0.40 / 0.44 |
+
+One-sided stances use the right side; `mirror` flips the pose and the x of
+the shift. Hands never leave the bars. Interpretation of the two knee
+stances (the design only names them): a knee on the seat, then both.
+
+* **Life cycle** (`StanceController`): entering -> held -> exiting. A tap
+  still shows the stance for `min_hold` (`commit_on_tap`). It ends on
+  `release_stance()`, on a second request of the same id (toggle), when
+  another stance is requested (the old one returns, then the new one
+  starts), `wheelie_grace` (0.15 s) after the front wheel comes down (a
+  bounce shorter than that is forgiven), at once and twice as fast when the
+  bike leaves the ground, and immediately on a crash / bail / `recover()`.
+  The knee knock tapped twice is what `RiderInput` sends as `knee_knock`
+  then `knee_to_knee_hop`: the second replaces the first.
+* **Signals**: `stance_started(id, mirror)`,
+  `stance_ended(id, hold_time, reason)` with reason `released`,
+  `wheelie_ended`, `switched` or `reset`.
+* **State** for the scorer / HUD: `get_stance_state()` ->
+  `{ id, mirror, phase (0 idle, 1 entering, 2 held, 3 exiting), extension,
+  hold_time, time, feet_off, hands_off, com_offset }` (reused Dictionary).
+* **Tricks and stances** exclude each other: a stance is refused while a
+  trick is active; a trick requested during a stance waits until the limbs
+  are back (the stance lets go the moment the bike is airborne).
+* **What the bike is told**: `feet_off` = extension x the stance's
+  `bike_feet_off` (the larger of trick and stance), and the pose's centre-of
+  mass shift through `EBikeBody3D.set_stance_offset(offset)` (body frame,
+  +z back; the native side clamps it to 0.15 m per axis and adds it to the
+  rider CoM servo target, so telemetry `rider_offset` shows it). Sent only
+  when it changes, `Vector3.ZERO` when no stance is on, skipped on a bike
+  without the method.
+* **Pay**: low. `StuntTuning.style_modifiers` (see `stunts/README.md`,
+  "Style") multiplies the wheelie / manual / 12 o'clock seconds ridden in a
+  held stance by 1.10 - 1.25.
+* **Other players**: `apply_remote_state()` accepts `stance` and
+  `stance_mirror` next to the trick keys.
+
+`TrickDef` gained for these: anchor `GROUND` (the ankle is put on the ground
+plane under the rear contact point: the dragging foot), `seated` (the pose
+keeps its own hip height instead of standing on the pegs) and `feet_flat`.
+
+## Grind stances
+
+On a rail the rig reads the grind controller's `get_grind_state()` (a method
+on the bike, a child of the bike, or a node in group `grind_controller` whose
+`bike` is this bike) and blends a posture over 0.20 s per stance: `grinding`
+switches it, `stance` picks it, the sign of `roll_error_deg` picks the side.
+Posture only - feet stay on the pegs, hands on the bars, nothing is told to
+the bike:
+
+| stance | posture |
+|---|---|
+| `fifty_fifty` | centred slight crouch, knees a little out |
+| `feeble` | low, hips and shoulders 7 cm and 0.16 rad to the high side of the leaning bike, head down the rail |
+| `smith` | tall and upright, slightly to the high side, head turned the other way |
+
+`get_grind_pose_state()` -> `{ grinding, stance, weight (0..1), side (-1..1) }`.
+`grind_stances = false` switches the layer off. The offsets are small on
+purpose: on a long bike the arms are close to straight already, and larger
+ones fought the reach limiter (a pelvis pop in the joint sweep).
+
 ## Leg-out
 
 `LegOutController` (see the header of `leg_out.gd` for the numbers):
@@ -381,10 +489,25 @@ velocity inheritance, settling, cleanup; with the real bike: a clean
 one-footer off the kicker, a superman held into the landing (bail +
 ragdoll), a loop-out crash (ragdoll, automatic recover).
 
+Stances, peg snap and limb state: `rider_logic_test.gd` covers the stance
+state machine (refusals, tap, release, toggle, switch, knee tap-tap, wheelie
+end with grace, airborne, reset, mirror), every stance on the rig in both
+variants (pose landmarks, limb state, `feet_off`, the offset sent and
+cleared, crash, a trick waiting for a stance), one-footer / no-footer / seat
+grab / leg-out told apart from the limbs, the peg snap in the four
+mode x handling combinations and the ray predictor against a floor, and the
+three grind postures. `rider_body_test.gd` runs all eight stances through
+the joint sweep. `rider_ride_test.tscn`, real bike: the superman held into
+the kicker landing snaps back and completes in Arcade (0.29 s before the
+ground) and bails in Realistic; a balance-point wheelie with all five
+stances in turn - limbs, `feet_off`, `get_stance_offset()` as sent, zero
+afterwards, no crash.
+
 Also by `rider_body_test.gd`: every body part has a bone and skin, segment
 lengths in adult ranges, both LODs within budget; over a 40 s sweep of lean,
 steer, pitch, weight shift, brake, throttle, bumps, jumps, all seven tricks,
-leg-out and stops on three bike geometries: elbows 34..154 degrees, knees
+the five wheelie and three grind stances, leg-out and stops on three bike
+geometries: elbows 34..154 degrees, knees
 47..154, none bent the wrong way, no joint step above 0.11 m per tick and no
 change of step above 5.2 cm (a knee, when the swing limiter engages); the
 response numbers quoted above; 60 / 120 / 240 Hz give the same motion; 60 s
@@ -398,6 +521,14 @@ They read as the intended poses.
 
 Not verified:
 
+* the stances in motion and in play: they were looked at as still frames on
+  a posed proxy bike (`build/feel_shots/`), not on the garage bikes and not
+  moving; whether the 2-8 cm CoM shifts *feel* like anything on the balance
+  point is untested - the ride test only shows the wheelie survives them
+  under a PD throttle / brake controller;
+* the peg snap's lead on steep landings and on moving ground (the ray sees
+  static and moving colliders on `peg_snap_mask`, but only the kicker was
+  tried);
 * motion quality - nobody has watched it move: trick transitions, the
   body springs over whoops, head motion, leg-out timing in real corners;
   the spring rates and gains are by calculation and still frames;
@@ -410,9 +541,9 @@ Not verified:
 * the trick input on a real controller (no pad attached): thresholds, how
   the stick flicks feel, the mapping itself. Only exercised through
   `Input.action_press()`;
-* the effect of `feet_off` / `hands_off` / `leg_out` on the physics: the core
-  did not have those properties when this was written, so they were only
-  written to fake bikes;
+* how much `feet_off` / `hands_off` / `leg_out` change the handling (the
+  core has them now and the ride test sees a held trick bail with
+  `feet_off` 1.0; the size of the softer effects was not measured here);
 * a replacement character through `skeleton_path` (the code path exists and
   is exercised by the placeholder, but no imported skeleton was tried);
 * ragdoll joint limits by eye (they hold and nothing explodes; whether the

@@ -1,0 +1,188 @@
+# Packaging, versioning, tests and CI
+
+How a playable Linux build is made, what is in it, how the version gets into
+the game, how to run every test suite, and what CI does.
+
+## 1. Packaged build
+
+```sh
+scripts/build.sh release                 # the release GDExtension (once, and after native/ changes)
+scripts/package.sh --check               # says what is missing, prints the command to get it
+scripts/package.sh                       # distributable build
+scripts/package.sh --with-user-assets    # PRIVATE build with your local models and map data
+```
+
+Output, with `NAME = ebike-sim-<version>-<commit>-linux-x86_64[-private]`:
+
+| Path | What |
+|---|---|
+| `build/dist/NAME/ebike-sim.x86_64` | Godot release export template (the engine, 76 MB) |
+| `build/dist/NAME/ebike-sim.pck` | scripts, scenes, shaders, committed assets, `build_info.json` |
+| `build/dist/NAME/libebike.linux.template_release.x86_64.so` | the GDExtension (physics core) |
+| `build/dist/NAME/ebike-sim.sh` | launcher |
+| `build/dist/NAME/install-desktop.sh`, `ebike-sim.png`, `ebike-sim.svg` | menu entry / shortcut installer and the icon |
+| `build/dist/NAME/licenses/` | engine and third-party licence texts, `ATTRIBUTION.md` |
+| `build/dist/NAME/README.txt`, `VERSION` | |
+| `build/dist/NAME.tar.zst` | the folder, compressed (`--no-archive` skips it) |
+
+`build/` is git-ignored. The project folder is never modified: `game/` is
+copied to `build/package/stage`, the client preset
+(`scripts/export_presets.client.cfg`, no secrets, nothing signed or
+encrypted) is placed there as `export_presets.cfg`, and the export runs on
+the copy with a private `XDG_DATA_HOME`, so the editor does not touch your
+saves or settings. The dedicated-server presets in
+`deploy/export_presets.server.cfg` are independent of this.
+
+### Two flavours
+
+* **Default (distributable).** Only files that are, or could be, committed go
+  in: the staging copy is made from `git ls-files --cached --others
+  --exclude-standard`. No user models, no downloaded map data, no fetched
+  textures. The game runs on its procedural fallbacks (procedural bikes, cars,
+  pedestrians and audio; the testbed instead of maps whose data is missing).
+  About 80 MB as a folder.
+* **`--with-user-assets` (private).** Additionally copies everything under
+  `game/assets/` and `game/addons/` as it is on this machine (links are
+  followed). Those files include third-party models whose licences have not
+  been recorded and which show real makers' badges (`docs/USER_MODELS.md`), so
+  the build is named `-private`, reports `private` in its version text and
+  carries `PRIVATE_BUILD_DO_NOT_SHARE.txt`. Folders marked `.gdignore` (raw
+  height and surface tiles, chunk sidecars) cannot go into the pack; they are
+  copied loose to `NAME/assets/...`, where `res://` finds them because the
+  launcher starts the game from its own folder. About 1.5 GB as a folder. It is for the owner's machine
+  only: do not upload it or hand it on.
+
+### Export templates
+
+`package.sh` needs the Linux release template of the same Godot version as
+the editor binary. It looks in `$EBIKE_TEMPLATES_DIR`,
+`~/.local/share/godot/export_templates/<version>/` and
+`assets_cache/export_templates/<version>/`. When it is missing the script
+stops and prints the command:
+
+```sh
+scripts/fetch_export_templates.sh            # into ~/.local/share/godot/export_templates/4.8.stable/
+scripts/fetch_export_templates.sh --local    # into assets_cache/ (git-ignored), nothing outside the project
+```
+
+That downloads the official 1.3 GB `.tpz` from the engine's GitHub release,
+compares its SHA-512 with the release's `SHA512-SUMS.txt`, keeps the two
+Linux x86_64 templates (150 MB) and deletes the archive. No sudo.
+
+### Start scene and launcher
+
+Official release templates refuse a scene path on the command line. The scene
+the build starts with is therefore fixed at packaging time, in the *staged*
+`project.godot`: the project's main scene, unless that is still the physics
+testbed, in which case `res://maps/map_launcher.tscn`. `--scene=res://...`
+overrides it.
+
+```sh
+./ebike-sim.sh                                  # default map
+./ebike-sim.sh --map=oran_park --env=dusk       # arguments go to the game
+./ebike-sim.sh --headless --quit-after 600 -- --map=testbed   # before "--": engine, after: game
+```
+
+### Menu entry and desktop shortcut
+
+```sh
+build/dist/NAME/install-desktop.sh              # ~/.local/share/applications/ebike-sim.desktop + icon
+build/dist/NAME/install-desktop.sh --desktop    # also "E-Bike Sim.desktop" on the desktop
+build/dist/NAME/install-desktop.sh --uninstall
+```
+
+The entry points at the folder it was run from. The icon is drawn by
+`scripts/gen_icon.py` (pure Python, shapes only: no fonts, logos or marks).
+
+`scripts/desktop-shortcut.sh final` (the "one final shortcut, test builds
+removed" command) now prefers a packaged build: without a commit argument it
+copies the newest folder under `build/dist/` to `~/Games/ebike-sim/final` and
+points the shortcut at its launcher; it warns when that package is not from
+the current commit. With a commit argument, or when no package exists, it
+makes a frozen checkout as before.
+
+## 2. Version stamp
+
+`package.sh` writes `res://build_info.json` into the pack:
+
+```json
+{"version": "0.3.0", "commit": "af475dc", "dirty": false, "date": "2026-12-23T05:57:20Z", "flavour": "release"}
+```
+
+`version` is `application/config/version` from `project.godot`; `commit` and
+`dirty` come from git at packaging time; `flavour` is `release` or `private`.
+
+For menus (`game/core/build_info.gd`, class `BuildInfo`, static, no autoload):
+
+```gdscript
+BuildInfo.version_string()   # "0.3.0 (af475dc)"; "0.3.0 (af475dc+)" from a modified tree;
+                             # "0.3.0 (af475dc, dev)" when run from the project folder;
+                             # "0.3.0 (af475dc, private)" for a --with-user-assets build
+BuildInfo.about_text()       # several lines: name + version, build date, engine, credits pointer
+BuildInfo.info()             # {version, commit, dirty, date, flavour, packaged, engine}
+```
+
+A run from the project folder has no stamp: the commit is read from
+`../.git` (no git process), the flavour is `dev`.
+
+## 3. Tests
+
+```sh
+scripts/test_all.sh                 # every suite, in parallel, summary table
+scripts/test_all.sh --ci            # what CI runs
+scripts/test_all.sh --list          # the plan, and test files nobody registered
+scripts/test_all.sh --only=garage   # by name;  --tag=core / --skip-tag=net by tag
+scripts/test_headless.sh            # the quick "core" set, serial, logs printed
+```
+
+Suites live in `scripts/tests.manifest`, one line each:
+`name | tags | pass regex | command`. A suite passes when the command exits
+0, prints no engine `ERROR:` / `SCRIPT ERROR:` line and prints its pass
+marker. Every suite runs with its own `XDG_DATA_HOME`, so parallel runs
+cannot collide on `user://` and the player's save is never touched. Logs:
+`build/test_logs/<suite>.log`; the tail of every failing log is printed after
+the table.
+
+Tags that matter: `assets` (needs git-ignored models or map data), `gpu`
+(needs a display), `perf` (asserts on wall-clock time: run alone after the
+rest), `alone` (real-time multi-process runs that misbehave on a loaded
+machine: also run alone, but not skipped in CI), `netns` (unprivileged user namespaces), `native` (needs a CMake build
+tree). `--ci` skips `assets`, `gpu`, `perf` and `netns` and lists each skipped
+suite with the reason. Tests that can use local assets but do not need them
+print `SKIP: <reason>` for the parts they leave out; the table shows that in
+the NOTE column.
+
+**Adding a test:** put it under `game/tests/`, print a clear `...: PASS`
+marker, exit non-zero on failure, make it pass in a fresh clone (or tag it
+`assets`), and add a manifest line. `scripts/test_all.sh --list` names test
+files that no line mentions.
+
+## 4. CI
+
+`.github/workflows/ci.yml`, on every push and pull request. Each step is a
+call into `scripts/ci.sh`, so the same commands run on any machine.
+
+| Job | Command | What |
+|---|---|---|
+| Lint | `scripts/ci.sh lint` | shellcheck (`scripts/lint.sh`: no warnings in `scripts/`, no errors elsewhere), workflow rules (`scripts/check_workflows.py`; actionlint too when installed) |
+| Python unit tests | `scripts/ci.sh python` | `python3 -m unittest discover -s scripts/assets/tests` (numpy, Pillow, shapely >= 2.1 and pyproj from `scripts/assets/requirements-ci.txt` in a venv; Ubuntu's own shapely is too old) |
+| Native core | `scripts/ci.sh native` | CMake build of the core and feedback libraries without the extension, `ctest` |
+| GDExtension + headless suites | `scripts/ci.sh godot`, `extension`, `tests` | official Godot binary (SHA-512 checked by `deploy/fetch-godot.sh`), debug extension against godot-cpp 10.0.1-stable (objects cached with ccache), project import, `scripts/test_all.sh --ci` |
+
+Properties: `permissions: contents: read`, no secrets, no deploy or upload
+steps, actions pinned to commit SHAs, checkout without persisted credentials,
+superseded runs cancelled.
+
+Skipped in CI, by design: suites tagged `assets` / `gpu` / `perf` / `netns`
+(printed by the run), every screenshot tool (`*_shots`), the packaged build
+(needs the 1.3 GB templates) and anything on the dedicated-server deploy path.
+
+Reproduce a CI run in a clean copy without git-ignored files:
+
+```sh
+scripts/ci.sh local /tmp/ebike-ci     # copies tracked + new files only, then lint, python, native, godot, extension, tests
+```
+
+GitHub Actions itself cannot be run locally; `ci.yml` was checked with
+actionlint and the repository's own rules, and the commands were run in such
+a clean copy.

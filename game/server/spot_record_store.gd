@@ -32,7 +32,8 @@ const REASON_DURATION := 3         ## zero, longer than max_duration_s, or too s
 const REASON_SPEED := 4            ## average, entry or peak speed above max_speed
 const REASON_XP := 5               ## XP above the cap for that distance
 const REASON_POSITION := 6         ## the player's last validated position is not near the spot
-const REASON_NAMES: PackedStringArray = ["ok", "unknown_spot", "distance", "duration", "speed", "xp", "position"]
+const REASON_COMBO := 7            ## an XP claim without a recent validated combo that listed a grind and paid at least that much (ServerCore)
+const REASON_NAMES: PackedStringArray = ["ok", "unknown_spot", "distance", "duration", "speed", "xp", "position", "combo_not_validated"]
 
 var min_distance_m := 1.0          ## a shorter slide is not a record attempt
 var length_factor := 1.05          ## distance <= spot length x this + length_slack_m

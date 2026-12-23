@@ -56,6 +56,18 @@ func _snap(x: float, trick: StringName, phase: int, seq: int, time_ms: int) -> N
 	s.extension = 0.8 if phase > 0 else 0.0
 	s.seq = seq
 	s.time_ms = time_ms
+	# protocol 4 rider block
+	s.front_brake = 0.8
+	s.rear_brake = 0.2
+	s.body_lat = -0.5
+	s.body_fore = 0.25
+	s.steer_input = 0.4
+	s.susp_speed = 1.0
+	s.kit = 4                                          # RiderMeshBuilder.KITS[3]
+	if phase > 0:
+		s.grinding = true
+		s.grind_stance = P.GRIND_STANCES.find(&"feeble")
+		s.grind_left = true
 	return s
 
 
@@ -89,7 +101,8 @@ func _process(delta: float) -> bool:
 			_browser.visible = false
 
 			t.begin("NetWorldView spawns proxies from snapshots")
-			_client.roster[7] = {"id": 7, "name": "Bo", "bike_id": "light_emoto", "spec": {"geo": {"wheelbase": 1.3}}}
+			_client.roster[7] = {"id": 7, "name": "Bo", "bike_id": "light_emoto", "spec": {"geo": {"wheelbase": 1.3}},
+				"mode": P.MODE_ARCADE, "level": 9, "title": P.title_to_index(&"scrub_pro")}
 			for i: int in 6:
 				_client.bike_snapshot.emit(7, _snap(10.0 + i * 0.16, &"", 0, i, now - 100 + i * 16))
 			var n := NetNpcState.new()
@@ -137,6 +150,36 @@ func _process(delta: float) -> bool:
 				else:
 					t.check(not rig.is_in_group(&"player_rider"), "remote rig is not in player_rider")
 					t.check(get_nodes_in_group(&"player_rider").is_empty(), "no remote rig claims the local-player group")
+				t.begin("protocol 4: the rider's inputs, kit and name tag on a remote bike")
+				t.near(_proxy.front_brake, 0.8, 0.04, "front brake input")
+				t.near(_proxy.rear_brake, 0.2, 0.04, "rear brake input")
+				t.near(_proxy.body_lat, -0.5, 0.01, "weight shift")
+				t.near(_proxy.steer, 0.4, 0.01, "bar input")
+				t.eq(_proxy.kit, 3, "kit index")
+				var tel2 := _proxy.get_telemetry()
+				t.near(absf(float(tel2.get(&"front_susp_velocity", 0.0))) + absf(float(tel2.get(&"rear_susp_velocity", 0.0))), 1.0, 0.02, "suspension speed is the owner's, not the 8-bit travel's derivative")
+				if rig != null:
+					t.check(rig.has_method(&"apply_remote_state"), "RiderRig has the apply_remote_state hook")
+					t.eq(rig.get(&"kit_preset"), 3, "the remote rig wears the replicated kit")
+				var tag := _view.get_name_tag(7)
+				if t.check(tag != null, "a name tag exists"):
+					t.eq(tag.text, "Bo [A] Lv 9\n" + P.title_text(P.title_to_index(&"scrub_pro")).to_upper(), "tag text: name, handling, level, title")
+					_view._fade_tags()
+					t.check(tag.visible and is_equal_approx(tag.modulate.a, 1.0), "visible and opaque at %.0f m" % _proxy.global_position.length())
+					_view.name_tag_full_m = 5.0
+					_view.name_tag_end_m = 15.0
+					_view._fade_tags()
+					t.check(not tag.visible, "hidden beyond the fade distance")
+					_view.name_tag_full_m = 45.0
+					_view.name_tag_end_m = 70.0
+					_view._tags_on = false                 # what GameSettings `hud_name_tags` = false does
+					_view._fade_tags()
+					t.check(not tag.visible, "hidden when the setting is off")
+					_view._tags_on = true
+					_client.roster[7]["level"] = 10
+					_client.roster[7]["title"] = 0
+					_client.player_info_changed.emit(7, 10, 0)
+					t.eq(tag.text, "Bo [A] Lv 10", "PLAYER_INFO updates the tag")
 			if k == 60:
 				var rig2 := _proxy.get_node_or_null("RiderRig")
 				t.eq(_proxy.trick, &"superman", "trick id replicated")
@@ -144,6 +187,15 @@ func _process(delta: float) -> bool:
 				if rig2 != null and rig2.has_method(&"get_trick_state"):
 					var st: Dictionary = rig2.call(&"get_trick_state")
 					t.note("remote rig adopted the trick: %s (rig state: trick=%s phase=%s)" % [st.get("trick") == &"superman", st.get("trick"), st.get("phase")])
+				t.begin("protocol 4: replicated grind drives the remote rig's grind posture")
+				t.check(_proxy.grinding and _proxy.grind_stance == &"feeble" and _proxy.grind_side < 0.0, "proxy: grinding, feeble, leaning left")
+				t.eq(_proxy.get_grind_state().get("stance"), &"feeble", "get_grind_state()")
+				if rig2 != null and rig2.has_method(&"get_grind_pose_state"):
+					var gp: Dictionary = rig2.call(&"get_grind_pose_state")
+					t.check(bool(gp.get(&"grinding", false)) and gp.get(&"stance") == &"feeble" and float(gp.get(&"weight", 0.0)) > 0.02,
+							"rig grind layer follows it: %s" % [gp])
+					# The side eases over at 6 /s of frame time: how far it got depends on the frame rate.
+					t.check(float(gp.get(&"side", 1.0)) < 0.98, "and is leaning over to the replicated side (%.2f, from +1 towards -1)" % float(gp.get(&"side", 1.0)))
 				t.begin("VfxDirector hand-off (forced on in headless)")
 				if ResourceLoader.exists(NetWorldView.VFX_SCRIPT):
 					_view._vfx_script = load(NetWorldView.VFX_SCRIPT)

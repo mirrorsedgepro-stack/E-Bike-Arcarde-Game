@@ -64,6 +64,38 @@ lobby_grace_s=60
 map=""
 sim_bundle=""
 
+; Map data directory: the server-side files of a streamed map (Oran Park).
+;   chunks/rails/index.json              named rail spots (records, section 12b)
+;   server/heightfields/index.json,
+;     *.h16, *.s8                        terrain for police line of sight
+;   chunks/collision/chunk_XX_YY_bld.json   building footprints (same)
+; 19 MiB in all; the 1.5 GB of visuals are never needed here.
+; Leave rail_dir at its default: a development tree has the data under
+; res://assets/map_data; a deployed pack does not, and the server then uses
+; the folder map_data/ NEXT TO the pack (its working directory, /home/container
+; under Pterodactyl), which `scripts/server-sync.sh push` fills. The start-up
+; log line evt=map_data says which one was taken (source=project |
+; beside_pack | config | none). Set a path here only to keep the data
+; somewhere else. Without the data the server still runs every map: Oran Park
+; then has no rail records and police see through hills and buildings
+; (evt=world_collision_missing).
+;rail_dir="/home/container/map_data"
+; Rail spot table to use while NO map is loaded on a map_select="fixed"
+; server (demo cars, npc_mode="off"). A loaded map always uses its own table,
+; so this is normally left empty.
+rail_map=""
+
+; Stunt combos and progression (docs/NETWORK.md 12c, 12d).
+; Every banked combo is checked against what its stunt list could have paid
+; with the server's own heat / bike tier / observed air time. combo_purse_cap
+; is the most cash one venue purse may add to a combo.
+combo_purse_cap=5000
+; One small JSON ledger per player id under <state_dir>/players/ (XP, level,
+; mastery, cash earned, titles). The id is a random number from the player's
+; save, not an account: LAN trust is assumed. false = keep no ledgers.
+progression=true
+progression_max_players=4096
+
 ; World
 time_of_day=43200.0
 day_rate=24.0

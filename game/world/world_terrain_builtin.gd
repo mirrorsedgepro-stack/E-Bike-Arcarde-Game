@@ -56,6 +56,7 @@ func setup(p_data: WorldData) -> bool:
 			_averages[key] = fallback
 		else:
 			_averages[key] = _average(tex, fallback)
+			tex = WorldMaterials.limited(tex)          # quality ladder: 1k textures on MINI_PC_LOW
 		_textures[key] = tex
 	_macro = _macro_texture()
 	stats["setup_ms"] = (Time.get_ticks_usec() - t0) / 1000.0

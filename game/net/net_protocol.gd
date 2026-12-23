@@ -5,7 +5,7 @@ extends RefCounted
 ## file and net_codec.gd are its implementation. Bump PROTOCOL_VERSION on any
 ## layout change: peers with a different version are rejected at the handshake.
 
-const PROTOCOL_VERSION := 3            ## 3: named-spot rail records (SPOT_RESULT, SPOT_RECORDS). 2: map id + lobby / map selection, handling modes, session scoreboard, HEAT pursuit view
+const PROTOCOL_VERSION := 4            ## 4: validated combo summaries, player id + bike tier + level + title in HELLO, PLAYER_INFO, PROGRESSION, 60-byte bike body (rider controls). 3: named-spot rail records. 2: map id + lobby / map selection, handling modes, session scoreboard, HEAT pursuit view
 const HELLO_MAGIC := 0x314B4245          ## "EBK1" little-endian
 const DEFAULT_PORT := 42421              ## game, UDP (ENet)
 const DISCOVERY_PORT := 42420            ## beacon, UDP broadcast
@@ -45,6 +45,8 @@ const MSG_PLAYER_MODE := 0x15    # C>S and S>C  CH_EVENT (handling mode: realist
 const MSG_SCOREBOARD := 0x16     # S>C  CH_EVENT (best banked combo of every player this map session)
 const MSG_SPOT_RESULT := 0x17    # C>S  CH_EVENT (one finished grind on a named rail spot)
 const MSG_SPOT_RECORDS := 0x18   # S>C  CH_BULK (rail spot records: one on change, the whole table in pages on join / map load)
+const MSG_PLAYER_INFO := 0x19    # C>S and S>C  CH_EVENT (name-tag data: rider level, active title)
+const MSG_PROGRESSION := 0x1A    # S>C  CH_BULK (the server's own progression ledger of this player id)
 const MSG_BIKE_STATE := 0x20     # C>S  CH_STATE
 const MSG_BIKE_BATCH := 0x21     # S>C  CH_STATE
 const MSG_NPC_BATCH := 0x22      # S>C  CH_NPC, and agent C>S  CH_NPC
@@ -97,18 +99,18 @@ const RACE_INVALID := 3
 
 # --- sizes and limits (validated on receive; never trust a length field) -----
 const HEADER_SIZE := 2
-const BIKE_BODY_SIZE := 53
+const BIKE_BODY_SIZE := 60                ## 53 (protocol 1-3) + 7 rider-control bytes (protocol 4)
 const BIKE_IK_SIZE := 36                 ## optional raw IK block: 6 targets x 3 x i16
 const BIKE_IK_TARGETS := 6               ## hand L, hand R, foot L, foot R, pelvis, head
 const BIKE_STATE_HEADER := 8             ## ver, type, seq u16, time u32
-const BIKE_STATE_SIZE := BIKE_STATE_HEADER + BIKE_BODY_SIZE          # 61
+const BIKE_STATE_SIZE := BIKE_STATE_HEADER + BIKE_BODY_SIZE          # 68
 const BATCH_HEADER := 9                  ## ver, type, seq u16, time u32, count u8
 const BIKE_RECORD_PREFIX := 4            ## entity id u16, age i16
-const BIKE_RECORD_SIZE := BIKE_RECORD_PREFIX + BIKE_BODY_SIZE        # 57
+const BIKE_RECORD_SIZE := BIKE_RECORD_PREFIX + BIKE_BODY_SIZE        # 64
 const NPC_RECORD_SIZE := 19
 const RADAR_RECORD_SIZE := 9
 const MAX_PAYLOAD := 1200                ## unreliable packets stay under this (no IP fragmentation)
-const MAX_BIKES_PER_BATCH := 20
+const MAX_BIKES_PER_BATCH := 18           ## 9 + 18 x 64 = 1161 <= MAX_PAYLOAD
 const MAX_NPCS_PER_BATCH := 62           ## (MAX_PAYLOAD - BATCH_HEADER) / NPC_RECORD_SIZE
 const MAX_RADAR_PER_PACKET := 64
 const MAX_NAME_BYTES := 24
@@ -128,6 +130,11 @@ const MAX_SPOT_RECORDS_PER_PACKET := 11  ## 4 + 11 x 100 = 1104 bytes worst case
 const MAX_SPOT_DISTANCE_CM := 1_000_000  ## 10 km: far above any rail, keeps values exact in a float
 const SPOT_FULL_BEGIN := 1 << 0          ## SPOT_RECORDS flags: first page of a whole table (forget what you had)
 const SPOT_FULL_END := 1 << 1            ## last page of a whole table
+const PLAYER_UID_BYTES := 16             ## client-generated random player id (HELLO); all zero = anonymous, nothing persisted
+const MAX_COMBO_STUNTS := 96             ## stunt ids in one COMBO_BANKED (= ComboBankValidator.max_stunts)
+const MAX_LEVEL := 50                    ## rider level shown on name tags (0 = unknown)
+const MAX_BIKE_TIER := 4                 ## garage tier 1..4 (0 = unknown)
+const MASTERY_TRACKS := 4                ## PROGRESSION: street_balance, mx_air, freestyle_leg, rail_spot
 
 # --- entity ids (u16) --------------------------------------------------------
 const ID_NONE := 0
@@ -191,6 +198,38 @@ const TRICK_IDS: Array[StringName] = [
 ]
 const TRICK_UNKNOWN := 255
 
+## Wire ids of the stunts a COMBO_BANKED may list (index = u8 on the wire).
+## APPEND ONLY: the order is the protocol. Catalog ids (data/stunts), the
+## support stunts and the three bonus ids of ComboBankValidator.BONUS_IDS.
+## tests/net_codec_test.gd fails when the catalog has an id that is not here.
+const STUNT_IDS: Array[StringName] = [
+	&"wheelie", &"manual", &"one_footer", &"grind_5050", &"stoppie", &"no_footer", &"leg_out_drift",
+	&"grind_feeble", &"twelve_oclock", &"nac_nac", &"whip", &"rail_transfer", &"scrub", &"superman",
+	&"spin_360", &"backflip", &"frontflip", &"combo_finisher", &"air", &"spin", &"drift", &"burnout",
+	&"near_miss", &"time_trial", &"pursuit_escape",
+]
+const STUNT_UNKNOWN := 255
+
+## Allow-list of title ids a client may show next to its name (index = u8 on
+## the wire, 0 = no title). APPEND ONLY. The badge text is looked up locally
+## from the id; no title text ever crosses the wire.
+const TITLE_IDS: Array[StringName] = [&"", &"wheelie_king", &"scrub_pro", &"rail_shredder", &"thylacine_master"]
+const TITLE_TEXT: PackedStringArray = ["", "[WHEELIE KING]", "[SCRUB PRO]", "[RAIL SHREDDER]", "[THYLACINE MASTER]"]
+
+## Grind stance on the wire (bike body byte 59, bits 1-2).
+const GRIND_STANCES: Array[StringName] = [&"", &"fifty_fifty", &"feeble", &"smith"]
+# Bike body byte 59 (protocol 4).
+const RB_GRINDING := 1 << 0
+const RB_GRIND_STANCE_SHIFT := 1         ## 2 bits: GRIND_STANCES index
+const RB_GRIND_LEFT := 1 << 3            ## rail on the rider's left
+const RB_STANCE_SHIFT := 4               ## 3 bits: STANCE_IDS index (wheelie stance being shown)
+const RB_STANCE_MIRROR := 1 << 7         ## left-hand variant of the stance
+# Bike body byte 57 (protocol 4): crouch (2 bits) << 6 | flags | kit (4 bits).
+const RC_STUNTING := 1 << 5              ## the client's stunt detector is busy (police: HeatSystem `stunting`)
+const RC_COVERED := 1 << 4               ## roof / bridge above the rider (police helicopter: `covered`)
+## Wheelie stances on the wire (StanceLibrary.WHEELIE_IDS; index 0 = none). APPEND ONLY, at most 8.
+const STANCE_IDS: Array[StringName] = [&"", &"foot_drag", &"knee_knock", &"knee_to_knee_hop", &"side_saddle", &"seat_stander"]
+
 
 static func trick_to_id(trick: StringName) -> int:
 	var i := TRICK_IDS.find(trick)
@@ -199,6 +238,25 @@ static func trick_to_id(trick: StringName) -> int:
 
 static func trick_from_id(id: int) -> StringName:
 	return TRICK_IDS[id] if id >= 0 and id < TRICK_IDS.size() else &""
+
+
+static func stunt_to_id(stunt: StringName) -> int:
+	var i := STUNT_IDS.find(stunt)
+	return i if i >= 0 else STUNT_UNKNOWN
+
+
+static func stunt_from_id(id: int) -> StringName:
+	return STUNT_IDS[id] if id >= 0 and id < STUNT_IDS.size() else &""
+
+
+## Wire index of a title id; 0 (no title) for anything not on the allow-list.
+static func title_to_index(title: StringName) -> int:
+	var i := TITLE_IDS.find(title)
+	return i if i > 0 else 0
+
+
+static func title_text(index: int) -> String:
+	return TITLE_TEXT[index] if index > 0 and index < TITLE_TEXT.size() else ""
 
 
 static func game_version() -> String:

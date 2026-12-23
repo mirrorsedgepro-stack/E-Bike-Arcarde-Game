@@ -60,6 +60,7 @@ public:
         CRASH_ENDO,
         CRASH_IMPACT,
         CRASH_TRICK_BAIL,   // landed with feet / hands off the bike
+        CRASH_FORCED,       // force_crash() without a better reason
     };
     enum Wheel {
         WHEEL_FRONT = 0,
@@ -113,6 +114,11 @@ public:
     double get_hands_off() const { return input_.hands_off; }
     void set_leg_out(double v);
     double get_leg_out() const { return input_.leg_out; }
+    // Stance CoM shift (body frame metres, x right, y up, z BACK; +-0.15 m).
+    void set_stance_offset(const godot::Vector3 &p_offset);
+    godot::Vector3 get_stance_offset() const;
+    // Crash the bike from outside (NPC impact, scripted bail): emits `crashed`.
+    void force_crash(CrashReason p_reason = CRASH_FORCED);
     void set_power_map(PowerMapMode p_map);
     PowerMapMode get_power_map() const { return static_cast<PowerMapMode>(input_.power_map); }
     void set_regen_level(int p_level);
@@ -186,7 +192,7 @@ private:
     bool events_primed_ = false;
     // The telemetry counters are monotonic for the life of the node: counts of
     // sims replaced by rebuild_sim() are carried here.
-    int count_base_[3] = { 0, 0, 0 };   // landing, bottom_out, crash
+    int count_base_[4] = { 0, 0, 0, 0 };   // landing, bottom_out, crash, kerb_strike
 
     double sim_usec_ = 0.0;
     double sim_usec_avg_ = 0.0;

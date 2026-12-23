@@ -47,6 +47,7 @@ func rebuild() -> void:
 	_build_colliders(spec)
 	_build_visuals(spec)
 	_update_visuals()
+	BikeVisuals.refresh(self)   # game/vehicles: procedural / model bike over the placeholder boxes
 
 
 func _physics_process(_delta: float) -> void:

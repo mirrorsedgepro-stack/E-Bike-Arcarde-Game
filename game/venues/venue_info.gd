@@ -100,5 +100,8 @@ func apply_transform(xf: Transform3D) -> void:
 		for e: Dictionary in road_graph_patch.edges:
 			e["points"] = xf * (e["points"] as PackedVector3Array)
 	for f in features:
-		if f.has("position"):
-			f["position"] = xf * (f["position"] as Vector3)
+		for key: String in ["position", "run_start", "landing"]:
+			if f.has(key):
+				f[key] = xf * (f[key] as Vector3)
+		if f.has("heading"):
+			f["heading"] = xf.basis * (f["heading"] as Vector3)

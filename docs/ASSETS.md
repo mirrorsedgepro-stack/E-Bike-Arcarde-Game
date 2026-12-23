@@ -759,3 +759,137 @@ A script then `load()`ed all 15 generated `.tres` files and printed their
 types and texture formats (table in §2). The other 14 texture slots and 3
 HDRIs were resolved against the APIs by `--dry-run` (ids exist, sizes known)
 but not downloaded.
+
+---
+
+## 10. Player bike visuals (procedural, no assets)
+
+Nothing downloaded. `game/vehicles/procedural_bike_mesh.gd`
+(`ProceduralBikeMesh`) builds every roster bike in code as one rigid-skinned
+`ArrayMesh`: one surface, one shader material (vertex colour = albedo, alpha =
+roughness, UV = metallic / emission, CUSTOM0 = rest position + paint mask), so
+a bike is one draw call and 3,600 - 6,300 triangles (budget 8,000). Paint,
+accent and the wrap pattern are shader uniforms, so one mesh serves every
+livery; meshes are cached per geometry. `ProceduralBikeVisual` poses its six
+bones from the physics wheels; `BikeVisuals` chooses between it and a user
+model (`ModelBikeVisual`) and supplies the rider's grips / pegs / seat.
+Details, the per-bike table and the garage hook-up: `game/garage/README.md`,
+"Bike visuals". Test: `game/tests/bike_visuals_test.gd` (headless);
+pictures: `game/tests/bike_visual_shots.sh` -> `build/asset_shots/bikes/`.
+
+---
+
+## Audio (procedural, no asset files)
+
+All game sound is synthesised at run time by `game/audio` (`AudioBank` +
+`AudioSynthLib`): 35 short mono 16 bit buffers (motor loops per drive type,
+tyre roll per surface, skids, wind, chain, impacts, UI clicks, city / suburb
+ambience, generic wail / yelp / two-tone sirens), about 1.2 MB in memory,
+built lazily on worker threads. Nothing is downloaded, stored or committed as
+a binary, so there is no licence entry. The mixer layout is
+`game/default_bus_layout.tres` (Master / Music / SFX / Ambience). Details,
+budgets and the menu API: `game/audio/README.md`. To inspect the sounds as
+files, `godot --headless --path game -s res://audio/tools/render_audio_preview.gd`
+writes WAVs to `build/audio_preview/` (git-ignored). None of it has been
+listened to yet.
+
+---
+
+## Procedural NPC looks: crowd pedestrians and fallback traffic cars
+
+Nothing downloaded: both are built in code at load time, so a fresh clone
+draws them and nothing here is git-ignored.
+
+### Pedestrians (`game/ai/pedestrians/`)
+
+`PedFigureMesh.build_smooth(girth, skirt, hat)` replaces the box figure as the
+default crowd skin (this supersedes the "box figure, 168 triangles" wording in
+`docs/PEDESTRIANS.md` "Renderer"; instance channels, poses and the
+`PedCrowdRenderer` / `PedSkin` API are unchanged). Technique of
+`RiderMeshBuilder`: tubes of elliptical rings with smooth normals, but rigid
+parts instead of a skeleton - every limb segment ends in a dome around its
+joint, so the vertex shader can rotate parts without opening gaps.
+
+| Default skin (one MultiMesh each) | Triangles | Vertices |
+|---|---:|---:|
+| 0 average build | 714 | 439 |
+| 1 slim build + skirt + long hair geometry | 794 | 502 |
+| 2 stocky build | 714 | 439 |
+| `PedCrowdRenderer.box_skins()` (the old figure, still available) | 168 | 504 |
+
+Per vertex: `UV.x` body part (12: the ten of before + two feet), `UV2.x`
+material class (8: skin, shirt, trousers, shoes, hair, sleeve, shin, hat),
+`UV2.y` optional geometry group (hat, skirt, long hair). The shader
+(`ped_crowd.gdshader`) derives the look of an instance from its appearance
+seed (`COLOR.a`, quantised to 1024 steps so `floor(seed * 1024)` is exact;
+`PedCrowdRenderer.outfit_of()` mirrors it):
+
+- outfit (table of 16): tee + trousers, tee + shorts, hoodie + trousers,
+  hi-vis worker (yellow or orange top with two reflective bands drawn in the
+  fragment stage, navy trousers, boots, hard hat), dress, top + skirt. Dress /
+  skirt only exist on the skin with the skirt geometry (`PedSkin.has_skirt`,
+  the `has_skirt` uniform); elsewhere they become trousers / shorts;
+- cap (about a quarter of the others), long or short hair, and as before skin
+  tone, trouser, shoe and hair colours; shirt colour stays `COLOR.rgb`;
+- geometry an instance does not wear is collapsed to a point inside the body
+  (zero-area triangles), so one batch holds every outfit of a build.
+
+Draw calls are unchanged: three MultiMeshes. Heights are now 1.60 - 1.85 m
+(scale 0.915 - 1.057 of the 1.75 m figure; was 1.58 - 1.92 m).
+
+Walk cycle (same instance data as before): the legs follow a rounded triangle
+wave so the stance foot travels back at constant speed (step = stride / 2, no
+sliding at the default `stride_m` 1.45), the knee folds on the swing, the shoe
+counter-rotates at the ankle to stay level, and the hips drop by exactly what
+the bent stance leg loses, so the lower foot stays on the ground. The skirt
+hem follows the leading and trailing thigh. Idle, wait, cheer, jump, film,
+point, dodge, stumble, angry, knocked, get-up, sit and lie poses are the ones
+of before.
+
+### Fallback traffic cars (`game/vehicles/traffic_car_mesh.gd`)
+
+`TrafficCarMesh`: five generic body styles (sedan, hatch, SUV / wagon, ute,
+van) from a side profile with wheel arches extruded across the width with
+chamfered edges, a tapered glasshouse, glass / light / grille panels and four
+wheels.
+
+| Style | Triangles (body + 4 wheels) |
+|---|---:|
+| sedan | 478 (238 + 4 x 60) |
+| hatch | 470 |
+| suv | 474 |
+| ute | 488 |
+| van | 466 |
+
+One shared `ShaderMaterial` for every car and wheel; parts are a class in
+`UV.x`; paint is per instance (`paint` instance uniform on a MeshInstance3D,
+or the MultiMesh instance colour), lights likewise (`lights` instance uniform
+or `INSTANCE_CUSTOM.xy`). `build_into(parent, info, paint)` gives a body and
+four wheel nodes named like the processed models (`Wheel_FL` ...);
+`combined_mesh(info, style)` gives one mesh for a MultiMesh.
+`style_for(info, paint)` maps the registry `kind` to a style and turns some
+sedans into hatches and some SUVs into vans so three ids give five shapes.
+
+`TrafficModels.set_assets_disabled(true)` (or `-- --no-car-models` on the
+command line) makes every model report "not installed", to look at / test the
+fallback with the user's models in place.
+
+**Wiring.** `TrafficCarVisual._build_placeholder()` still draws its box: that
+file belongs to another work stream. The drop-in is three lines
+(`TrafficCarMesh.build_into` there, `TrafficCarMesh.set_lights` at the end of
+`set_lights`); `game/tests/npc_assets_test.gd` prints which of the two it
+found.
+
+### Checks
+
+```
+godot --headless --path game -s res://tests/npc_assets_test.gd                              # NPC ASSETS: PASS
+godot --headless --path game --fixed-fps 120 res://tests/npc_traffic_models_test.tscn       # NPC TRAFFIC MODELS: PASS
+godot --headless --path game --fixed-fps 120 res://tests/npc_traffic_models_test.tscn -- --no-car-models
+game/tests/npc_asset_shots.sh                                                               # PNGs in build/asset_shots/npc (GPU)
+```
+
+`npc_traffic_models_test` loads every installed map with a living world and
+checks each car visual the presenter builds: with the user's car models
+installed all of them must be drawn with their model, without them none may
+claim one.

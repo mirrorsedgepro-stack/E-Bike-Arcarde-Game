@@ -142,6 +142,13 @@ const TUNING := {
 	"near_miss_bonus_xp": 150.0, "near_miss_bonus_cash": 0.0,
 	"near_miss_max_distance": 1.2, "near_miss_min_speed_kmh": 40.0,
 	"min_paid_seconds": 0.25,
+	# M_style: wheelie stance -> multiplier on the balance seconds ridden in it
+	# (low pay; the wheelie itself is the stunt).
+	"style_modifiers": {
+		&"foot_drag": 1.10, &"knee_knock": 1.10, &"knee_to_knee_hop": 1.15,
+		&"side_saddle": 1.20, &"seat_stander": 1.25,
+	},
+	"style_category": &"balance", "style_min_hold_s": 0.3,
 	# Rider level: XP_next = base x level ^ exponent
 	"level_cap": 50, "level_xp_base": 500.0, "level_xp_exponent": 1.45,
 	# Discipline mastery

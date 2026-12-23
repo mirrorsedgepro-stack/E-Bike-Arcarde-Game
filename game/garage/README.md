@@ -5,13 +5,15 @@ lives in two data files; the code here only indexes, validates and applies it.
 
 | File | What |
 |---|---|
-| `game/data/bikes.gd` (`BikeData`) | Roster: 9 bikes over 4 tiers, stock component table |
+| `game/data/bikes.gd` (`BikeData`) | Roster: 9 bikes over 4 tiers, stock component table; `MODEL_BIKES` (2 optional rows that need a user model), `VISUALS` (procedural style per bike) |
 | `game/data/parts.gd` (`PartData`) | 83 parts, slot order, shop categories, spec limits, sell fractions |
 | `garage_catalog.gd` (`GarageCatalog`) | Index + validation + spec building + compatibility rules (pure, no save/cash) |
 | `garage_stats.gd` (`GarageStats`) | Display numbers derived from a spec |
 | `garage.gd` (`Garage`, group `garage`) | Ownership, loadouts, buy/sell/equip, persistence, `apply_to_bike()` |
 | `garage_menu.gd` (`GarageMenu`) | Controller-first shop UI built in code |
+| `game/vehicles/bike_visuals.gd` (`BikeVisuals`) | What the bike looks like: procedural mesh or user model, rider mounts (see "Bike visuals") |
 | `game/tests/garage_logic_test.gd` | Catalog / economy / persistence / stats (headless) |
+| `game/tests/bike_visuals_test.gd` | Roster with / without model bikes, dormant saves, mesh budgets, wheel alignment, mounts (headless) |
 | `game/tests/garage_menu_test.gd` | UI flows driven by synthetic pad + keyboard events (headless) |
 | `game/tests/garage_ride_test.tscn` | Real physics in the testbed: stability, upgrades, gearing |
 
@@ -72,8 +74,9 @@ Notes for the wiring:
   across: rider assists are a difficulty setting, not garage data, and
   `build_spec()` never contains an `assist` key.
 - It also sets node metadata: `garage_bike_id`, `garage_flags`,
-  `garage_cosmetics`, and moves `power_map` onto a map the fitted controller
-  offers.
+  `garage_cosmetics`, `garage_loadout`, and moves `power_map` onto a map the
+  fitted controller offers. Last it calls `BikeVisuals.refresh(bike)`, which
+  shows the bike (procedural or model) and gives the `RiderRig` its mounts.
 - Input layer: `garage.get_flags()` → `power_maps: Array[int]` (selectable
   `POWER_MAP_*`; a basic controller has only `[3]`), `regen_adjustable: bool`,
   `left_hand_rear_brake: bool` (stock on the tier-1 bicycle conversions, the
@@ -304,6 +307,72 @@ Stats are `GarageStats` estimates of the stock build.
 | 3 | `brickfielder_25` | Brickfielder 25 | 25 kW performance e-moto, 84 V | $32,000 | 26.6 | 121 | 457 | 93.0 | 4200 |
 | 4 | `thylacine_mx60` | Thylacine MX60 | 60 kW full-size MX e-moto, 360 V | $55,000 | 64.7 | 138 | 955 | 118.0 | 6480 |
 
+Optional rows (`BikeData.MODEL_BIKES`): in the roster only while their
+user-supplied model is installed under `game/assets/models/bikes/<model>/`
+(git-ignored, `docs/USER_MODELS.md`). Merged in by tier, then price; a fresh
+clone has exactly the nine bikes above. With both, every bike costs $191,300.
+
+| Tier | Id | Name | Model | Class | Price | Peak kW | Top km/h | Wheel N m | Bike kg | Wh | Rider level |
+|---:|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 2 | `wombat_rx7` | Wombat RX7 | `ronny` | 7 kW light e-moto, 60 V mid-drive | $9,800 | 8.3 | 80 | 284 | 61.0 | 2280 | 6 |
+| 3 | `nullarbor_gt22` | Nullarbor GT22 | `moto_e` | 22 kW hub-steer street e-moto, 72 V | $28,000 | 22.8 | 110 | 406 | 132.0 | 4320 | 15 |
+
+Their geometry overrides are the values measured on the models (wheelbase
+1.2475 m and wheel radii 0.3219 / 0.3338 m; wheelbase 1.600 m, radii 0.2953 /
+0.2952 m, head angle 62 deg, fork offset 0.03 m), so the drawn axles sit on the
+physics wheels. Both scales come from an **assumed** wheelbase
+(`scripts/models/bikes/*.json`: 1.26 m and 1.60 m), not a confirmed one. They
+take the tier's parts and level gate like any other bike. A save that owns
+one keeps it while the model is absent: `Garage` holds the entry dormant
+(not listed, not selectable; the active bike falls back to the starter) and
+writes it back unchanged, and it returns with its parts when the model is
+installed again.
+
+## Bike visuals
+
+`BikeVisuals.refresh(bike)` (called by `Garage.apply_to_bike()` and by
+`PlayerBike.rebuild()`, so a bike without a garage is covered too) puts one
+of two nodes on the bike and hides PlayerBike's placeholder boxes:
+
+- `ModelBikeVisual` (`ModelBike`) for a `MODEL_BIKES` row whose model is
+  installed. Rider mounts come from the model's json with the row's
+  hand-tuned `mounts` on top.
+- `ProceduralBikeVisual` (`ProcBike`) for everything else: one skinned mesh,
+  **one surface, one material, one draw call**, built by
+  `ProceduralBikeMesh` from the spec (wheelbase, wheel radii, tyre widths and
+  type, head angle, fork offset, travel, com height) and `BikeData.VISUALS`
+  (`style` mtb / light / cruiser / perf / mx, `variant`). Six bones: chassis,
+  steering, fork lowers, both wheels, swingarm - wheels spin, the fork steers
+  and telescopes, the swingarm follows the axle. Without garage metadata the
+  style follows the native preset and the paint is `PlayerBike.frame_color`.
+
+| Bike | Style | Triangles | Surfaces |
+|---|---|---:|---:|
+| `bodgie_500` | mtb, bottle pack | 3,728 | 1 |
+| `yakka_1000` | mtb, triangle pack | 3,584 | 1 |
+| `shedline_1500` | mtb, box pack in a steel cradle | 3,664 | 1 |
+| `quokka_lx6` | light | 6,116 | 1 |
+| `esplanade_8` | cruiser | 5,104 | 1 |
+| `currawong_12` / `southerly_20` | perf | 5,168 | 1 |
+| `brickfielder_25` | perf + hand guards and belly fairing | 5,328 | 1 |
+| `thylacine_mx60` | mx | 6,320 | 1 |
+
+What the garage changes on the procedural bike: `cosmetics.frame` / `accent`
+are the paint and accent colours, `cosmetics.pattern` (`factory`, `solid`,
+`stripe`, `two_tone`, `camo`, `stars`) is drawn by the shader on the painted
+panels; flag `scrape_bar` adds the titanium loop and skid block under the
+tail; flag `stunt_pegs` adds knurled axle pegs (rear; both axles on the MTBs)
+and longer foot pegs; the fitted `bars` part widens (`bars_wide`), raises
+(`bars_stunt`) or fattens (`bars_damper`) the bars, and the grips the rider
+holds move with them. Tyre type shows as tread (knobs on knobbies). The
+budget (8,000 triangles, 3 surfaces) is checked by `bike_visuals_test.gd`.
+`BikeVisuals.enabled = false` leaves the placeholder boxes alone;
+`BikeVisuals.models_enabled = false` simulates a clone without user models.
+
+Pictures: `game/tests/bike_visual_shots.sh` (needs a GPU; private virtual
+compositor) writes every roster bike with the rider mounted to
+`build/asset_shots/bikes/`.
+
 ### Parts
 
 | Slot | Id | Name | Tiers | Price |
@@ -414,7 +483,14 @@ func rider_level() -> int
 New with the gates: slot `scrape_bar` (stock steel bar on every bike,
 `scrape_bar_ti` upgrade, flag `scrape_bar`), flag `waxed_pegs` on
 `pegs_waxed`, the two pro MX valving parts and two flagship liveries.
-The flags are data only so far: the core does not read them.
+What the two flags do (`Garage.apply_to_bike()`, also callable alone as
+`apply_part_flags(bike, flags)`): `waxed_pegs` sets the grind controller's
+one friction hook to `PartData.WAXED_PEG_GRIND_FRICTION` (0.6, stock 1.0;
+`docs/GRIND_RAILS.md`, "Part hook"); `scrape_bar` writes
+`geo.scrape_bar = PartData.SCRAPE_BAR_SPEC_VALUE` (1.0, stock 0.0) into the
+spec when the native build has that key, and the scrape sparks take the
+brighter, denser, whiter bar look from telemetry `tail_scrape_bar` (or from
+the flag on a build without the key).
 
 ## Tests
 
@@ -422,6 +498,7 @@ The flags are data only so far: the core does not read them.
 tools/godot --headless --path game --import     # after adding class_names
 tools/godot --headless --path game -s res://tests/garage_logic_test.gd
 tools/godot --headless --path game -s res://tests/garage_menu_test.gd
+tools/godot --headless --path game -s res://tests/bike_visuals_test.gd     # "BIKE VISUALS TEST: PASS"
 tools/godot --headless --path game --fixed-fps 120 res://tests/garage_ride_test.tscn
 tools/godot --headless --path game --fixed-fps 120 res://tests/garage_ride_test.tscn -- --sweep   # +1 min: every part on every bike
 ```
@@ -436,8 +513,18 @@ a real display.
 - Pad feel (repeat rate of the stick in lists, X as "sell") is untested on a
   real controller; flows are tested with synthetic events only.
 - Prices assume the earn rate above; nothing has been played end to end.
-- Wraps only recolour `PlayerBike.frame_color`; `pattern` / `accent` are ids
-  for the art pipeline.
+- Wraps: on the procedural bikes `frame`, `accent` and `pattern` are all
+  drawn (see "Bike visuals"); the patterns are simple shader graphics in the
+  side projection, not authored liveries. On the model bikes a wrap does
+  nothing visible yet: `ronny` is a baked photo texture (not tintable) and
+  `moto_e`'s tintable bodywork is not wired to the wrap (its texture is a
+  complete livery already).
+- The procedural bike does not take the testbed's mud / dust accumulation
+  material (`Testbed._apply_dirt_materials` only re-skins the hidden
+  placeholder boxes), and other players' bikes (`game/net/net_bike_visual.gd`)
+  still draw the boxes.
+- The two model bikes' handling numbers (mass, power, suspension) are
+  invented around the measured geometry; nobody has ridden them by hand.
 - `GarageStats` and `PartData.TIRE_GRIP` mirror core constants
   (`powertrain.cpp`, `surfaces.cpp`); if those change, update the mirrors
   (the ride test catches a drifting top-speed estimate).

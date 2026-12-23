@@ -43,7 +43,7 @@ func _make(args: Array = []) -> void:
 		a.append(x)
 	cfg.load_all(a, false)
 	tr = MockTransport.new()
-	ServerLog.quiet = true
+	ServerLog.quiet = not OS.has_environment("P4_VERBOSE")
 	core = ServerCore.new(cfg, tr)
 	now = 1000
 	core.now_ms = now
@@ -358,39 +358,47 @@ func _test_scoreboard() -> void:
 	t.eq(rows.size(), 2, "the joiner gets the whole board")
 	var mark := tr.sent.size()
 	_wait(0.5)
-	core.packet(1, NetMessages.encode_combo_banked(12000, 120, 3.0, 4, 8.5, P.MODE_REALISTIC))
+	core.packet(1, NetTestUtil.combo(12000, 120, 8.5, P.MODE_REALISTIC))
 	rows = _best(2, mark)
 	t.eq([rows[0].id, rows[0].best, rows[1].id, rows[1].best, rows[1].mode], [a, 12000, b, 0, P.MODE_ARCADE], "Ana leads, modes attached")
 	t.eq(tr.of_type(1, P.MSG_SCOREBOARD, mark).size(), 1, "one broadcast for the change")
 	mark = tr.sent.size()
 	_wait(0.5)
-	core.packet(1, NetMessages.encode_combo_banked(9000, 90, 2.0, 3, 5.0, P.MODE_REALISTIC))
+	core.packet(1, NetTestUtil.combo(9000, 90, 5.0, P.MODE_REALISTIC))
 	t.eq(tr.of_type(2, P.MSG_SCOREBOARD, mark).size(), 0, "a lower combo changes nothing: no broadcast")
 	t.eq(core.session_of_player(a).best_score, 12000, "best kept")
 	_wait(0.5)
-	core.packet(2, NetMessages.encode_combo_banked(30000, 300, 5.0, 9, 20.0, P.MODE_ARCADE))
+	core.packet(2, NetTestUtil.combo(30000, 300, 40.0, P.MODE_ARCADE))
 	rows = _best(1, mark)
 	t.eq([rows[0].id, rows[0].best, rows[1].id], [b, 30000, a], "Bo overtakes: sorted best first")
 
 	t.begin("scoreboard: bounds, rate limit, leavers, reset on map change")
 	mark = tr.sent.size()
-	for bad: PackedByteArray in [NetMessages.encode_combo_banked(0, 0, 2.0, 1, 1.0, 0),
-			NetMessages.encode_combo_banked(core.boards.max_combo_score + 1, 0, 2.0, 1, 1.0, 0),
-			NetMessages.encode_combo_banked(4000000000, 0, 2.0, 1, 1.0, 0),
-			NetMessages.encode_combo_banked(50000, 0, 400.0, 1, 1.0, 0),
-			NetMessages.encode_combo_banked(50000, 0, 2.0, 0, 1.0, 0)]:
-		_wait(0.5)
+	var rejected := core.stat_combo_rejected
+	for bad: PackedByteArray in [NetMessages.encode_combo_banked(0, 0, 2.0, 0, [&"wheelie"]),
+			NetMessages.encode_combo_banked(core.boards.max_combo_score + 1, 0, 2.0, 0, [&"wheelie"]),
+			NetMessages.encode_combo_banked(4000000000, 0, 2.0, 0, [&"wheelie"]),
+			NetMessages.encode_combo_banked(50000, 0, 4.0, 0, [&"wheelie", &"stoppie"]),
+			NetMessages.encode_combo_banked(50000, 0, 2.0, 0, [&"backflip", &"spin_360", &"superman"])]:
+		_wait(1.5)
 		core.packet(1, bad)
-	t.eq(core.session_of_player(a).best_score, 12000, "zero / above the cap / u32 max / absurd multiplier / no stunts: refused")
+	t.eq(core.session_of_player(a).best_score, 12000, "zero / above the cap / u32 max / more than the list can pay / flips nobody saw: refused")
+	t.eq(core.stat_combo_rejected - rejected, 5, "each one counted")
 	t.eq(tr.of_type(2, P.MSG_SCOREBOARD, mark).size(), 0, "nothing broadcast")
+	t.eq(tr.of_type(1, P.MSG_NOTICE, mark).size(), 5, "the sender is told every time")
+	core.boards.max_combo_score = 12500
+	_wait(1.5)
+	core.packet(1, NetTestUtil.combo(13000, 0, 20.0))
+	t.eq(core.session_of_player(a).best_score, 12000, "a believable combo above Leaderboards.max_combo_score is still refused")
+	_wait(1.5)
+	core.packet(1, NetTestUtil.combo(12400, 0, 20.0))
+	t.eq(core.session_of_player(a).best_score, 12400, "and one below it counts")
 	core.boards.max_combo_score = 5_000_000
-	_wait(0.5)
-	core.packet(1, NetMessages.encode_combo_banked(3_000_000, 0, 2.0, 1, 1.0, 0))
-	t.eq(core.session_of_player(a).best_score, 3_000_000, "the bound is one number (Leaderboards.max_combo_score)")
 	_wait(3.0)
 	var limited := core.stat_rate_limited
+	var flood := NetTestUtil.stunts_for(31000, 40.0, 0, 1)
 	for i: int in 30:
-		core.packet(2, NetMessages.encode_combo_banked(31000 + i, 0, 2.0, 1, 1.0, 1))
+		core.packet(2, NetMessages.encode_combo_banked(31000 + i, 0, 40.0, 1, flood))
 	t.check(core.stat_rate_limited - limited >= 20, "a combo flood is rate-limited (%d dropped)" % (core.stat_rate_limited - limited))
 	t.check(core.session_of_player(b).best_score < 31029, "so the flood's last score did not land")
 	mark = tr.sent.size()
@@ -407,11 +415,11 @@ func _test_scoreboard() -> void:
 	var d := _join(4, "Ana")
 	rows = _best(4)
 	t.eq([rows.size(), rows[0].best], [1, 0], "same name, new session: best is 0 again")
-	core.packet(4, NetMessages.encode_combo_banked(700, 7, 2.0, 1, 1.0, 0))
+	core.packet(4, NetTestUtil.combo(700, 7, 2.0))
 	now += 400
 	mark = tr.sent.size()
 	core.packet(4, NetMessages.encode_map_select("grid"))
 	rows = _best(4, mark)
 	t.eq([rows.size(), rows[0].best], [1, 0], "choosing the map resets the board (lobby scores do not carry over)")
-	t.check(core.boards.get_value("best_combo", "Ana") >= 3_000_000, "the persistent all-time board is untouched by resets")
+	t.check(core.boards.get_value("best_combo", "Ana") >= 12400, "the persistent all-time board is untouched by resets")
 	t.check(d > 0 and c > 0, "ids")

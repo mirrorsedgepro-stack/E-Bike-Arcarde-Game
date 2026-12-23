@@ -29,6 +29,8 @@ const GLOBAL_KEYS: PackedStringArray = [
 	"battery_current", "phase_current", "soc", "motor_temp", "motor_temp_norm",
 	"ctrl_temp", "thermal_derate", "power_map", "regen_level", "rider_offset",
 	"tail_contact", "tail_scrape_speed", "tail_surface", "crashed", "crash_reason",
+	"tail_scrape_bar", "rider_english", "tuck", "lift_control",
+	"kerb_strike_count", "kerb_strike_speed", "kerb_strike_side", "kerb_contact",
 ]
 const WHEEL_KEYS: PackedStringArray = [
 	"grounded", "surface", "load", "slip_ratio", "slip_angle", "spin", "long_force",

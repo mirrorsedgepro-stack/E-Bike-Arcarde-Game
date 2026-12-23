@@ -82,6 +82,14 @@ const MODE_NAMES: PackedStringArray = ["Chase", "Far", "Low Wheelie", "Helmet", 
 ## wheel rotates the piece there).
 var drone_wheel_fov := true
 
+## Impact feel (0 disables): a short shake on touchdowns, kerb strikes and
+## crashes, and a little extra field of view while the bike is in the air.
+@export_range(0.0, 2.0) var shake_gain := 1.0
+## Largest shake rotation, deg (a hard landing / crash).
+@export var shake_max_deg := 0.7
+## Extra FOV at 1 s of air time and more, deg.
+@export var air_fov := 4.0
+
 var mode := Mode.CHASE
 
 var _target: RigidBody3D
@@ -107,6 +115,12 @@ var _rider: Node
 var _rider_poll := 0.0
 var _head_bone := 4
 var _cycle_ms := -1000
+var _shake := 0.0
+var _shake_t := 0.0
+var _air_kick := 0.0
+var _prev_landings := -1
+var _prev_kerbs := -1
+var _prev_crashed := false
 
 
 func _ready() -> void:
@@ -200,7 +214,39 @@ func _process(delta: float) -> void:
 		wide = maxf(max_fov, handlebar_fov + 12.0)
 	var target_fov := lerpf(narrow, wide, clampf(speed / fov_speed, 0.0, 1.0))
 	_fov = lerpf(_fov, target_fov, 1.0 - exp(-3.0 * delta))
-	fov = _fov
+	_update_impact_feel(delta)
+	fov = _fov + _air_kick
+
+
+## Shake and air FOV from the bike's telemetry counters (no signals needed).
+func _update_impact_feel(delta: float) -> void:
+	if shake_gain <= 0.0 or not _target.has_method(&"get_telemetry"):
+		_air_kick = 0.0
+		return
+	var t: Dictionary = _target.call(&"get_telemetry")
+	var landings := int(t.get("landing_count", 0))
+	var kerbs := int(t.get("kerb_strike_count", 0))
+	var crashed := bool(t.get("crashed", false))
+	if _prev_landings >= 0:
+		if landings != _prev_landings:
+			_shake = maxf(_shake, clampf((float(t.get("landing_impact", 0.0)) - 1.5) / 6.0, 0.0, 1.0))
+		if kerbs != _prev_kerbs:
+			_shake = maxf(_shake, clampf(0.2 + float(t.get("kerb_strike_speed", 0.0)) / 4.0, 0.0, 0.6))
+		if crashed and not _prev_crashed:
+			_shake = 1.0
+	_prev_landings = landings
+	_prev_kerbs = kerbs
+	_prev_crashed = crashed
+	var air := clampf((float(t.get("air_time", 0.0)) - 0.25) / 0.75, 0.0, 1.0) if bool(t.get("airborne", false)) else 0.0
+	_air_kick = lerpf(_air_kick, air * air_fov, 1.0 - exp(-4.0 * delta))
+	if _shake > 0.001:
+		_shake_t += delta
+		var amp := deg_to_rad(shake_max_deg) * _shake * shake_gain
+		rotate_object_local(Vector3.RIGHT, amp * sin(_shake_t * 71.0))
+		rotate_object_local(Vector3.FORWARD, amp * 0.6 * sin(_shake_t * 53.0 + 1.3))
+		_shake *= exp(-9.0 * delta)
+	else:
+		_shake = 0.0
 
 
 func _update_free_look(delta: float) -> void:

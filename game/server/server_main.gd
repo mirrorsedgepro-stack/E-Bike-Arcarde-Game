@@ -98,6 +98,15 @@ func _ready() -> void:
 	if core.boards.load_file(_state_dir.path_join("leaderboards.json")):
 		ServerLog.info("leaderboards_loaded", {"boards": core.boards.board_names().size()})
 	core.boards.path = _state_dir.path_join("leaderboards.json")
+	ServerLog.info("map_data", {"dir": cfg.s("rail_dir"), "source": cfg.map_data_source,
+			"rails": FileAccess.file_exists(cfg.s("rail_dir").path_join("chunks/rails/index.json")),
+			"collision": FileAccess.file_exists(cfg.s("rail_dir").path_join("server/heightfields/index.json"))})
+	if cfg.b("progression"):
+		if core.progress.open(_state_dir):
+			ServerLog.info("progression_ready", {"dir": core.progress.dir, "players": core.progress.known,
+					"limit": core.progress.max_players})
+		else:
+			ServerLog.warn("progression_unavailable", {"state_dir": _state_dir, "effect": "ledgers live in memory only"})
 	var venues := core.gates.load_json(_state_dir.path_join("venues.json"))
 	if venues == 0:
 		venues = core.gates.load_json("res://server/venues.default.json")
@@ -210,6 +219,8 @@ func _finish_shutdown() -> void:
 
 
 func _save() -> void:
+	if core.progress.has_dirty():
+		ServerLog.debug("progression_saved", {"files": core.progress.save_dirty()})
 	if core.boards.dirty:
 		if core.boards.save_file():
 			ServerLog.debug("leaderboards_saved", {"path": core.boards.path})
@@ -244,6 +255,8 @@ func _log_stats(interval: float) -> void:
 		"rejected_handshake": core.stat_rejected_handshake,
 		"spot_results": core.stat_spot_results, "spot_rejected": core.stat_spot_rejected,
 		"spot_records": core.stat_spot_records,
+		"combos": core.stat_combo_accepted, "combo_rejected": core.stat_combo_rejected,
+		"ledgers": core.progress.known, "ledger_saves": core.progress.saved,
 		"mem_mb": OS.get_static_memory_usage() / 1048576.0,
 	})
 	_tick_usec_sum = 0

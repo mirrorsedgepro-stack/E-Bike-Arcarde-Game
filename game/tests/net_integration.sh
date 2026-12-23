@@ -142,10 +142,10 @@ scenario_main() {
     check "interpolated remote position error <= 0.25 m (A: $(field "${a}" err_max_m) m)" fle "$(field "${a}" err_max_m)" 0.25
     check "A interpolated (not extrapolated) nearly always" fle "$(field "${a}" extrap_frames)" "$(( $(field "${a}" interp_frames) / 20 ))"
 
-    # Bandwidth vs. docs/NETWORK.md §7: upload = hz x (61 B payload + 13 B ENet/Godot framing), +28 B IP/UDP not counted by ENet.
+    # Bandwidth vs. docs/NETWORK.md §7: upload = hz x (68 B payload + 13 B ENet/Godot framing), +28 B IP/UDP not counted by ENet.
     local hz up; hz="$(field "${a}" upload_hz)"; up="$(field "${a}" wire_out_bps)"
-    check "upload bytes/s matches the documented estimate (measured ${up} B/s at ${hz} Hz, doc: 74 B/packet + ping)" \
-        within "${up}" "$(awk -v h="${hz}" 'BEGIN{print h*74*0.95}')" "$(awk -v h="${hz}" 'BEGIN{print h*74*1.15+60}')"
+    check "upload bytes/s matches the documented estimate (measured ${up} B/s at ${hz} Hz, doc: 81 B/packet + ping)" \
+        within "${up}" "$(awk -v h="${hz}" 'BEGIN{print h*81*0.95}')" "$(awk -v h="${hz}" 'BEGIN{print h*81*1.15+60}')"
 
     # Active chunks: (A,B,D) 12 + C far away 9 = 21 -> 105 NPCs. While C's old
     # chunks linger (1 s) after it teleports next to A, its 3 new ones add 15.

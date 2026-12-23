@@ -97,12 +97,20 @@ void visit_telemetry(const ebike::BikeTelemetry &t, F &f) {
     f("tail_surface", static_cast<int>(t.tail_surface));
     f("crashed", t.crashed);
     f("crash_reason", static_cast<int>(t.crash_reason));
+    f("tail_scrape_bar", t.tail_scrape_bar);
+    f("rider_english", t.rider_english);
+    f("tuck", t.tuck);
+    f("lift_control", t.lift_control);
+    f("kerb_strike_count", t.kerb_strike_count);
+    f("kerb_strike_speed", t.kerb_strike_speed);
+    f("kerb_strike_side", t.kerb_strike_side);
+    f("kerb_contact", t.kerb_contact);
 }
 
 // Tripwire: a field added to the telemetry structs in api.hpp changes their
 // size and fails here until it is added to the visitors above (then update
 // the expected size). Keeps the Dictionary contract complete.
-static_assert(sizeof(ebike::WheelTelemetry) == 216 && sizeof(ebike::BikeTelemetry) == 712,
+static_assert(sizeof(ebike::WheelTelemetry) == 216 && sizeof(ebike::BikeTelemetry) == 776,
         "telemetry structs changed in api.hpp: update visit_wheel()/visit_telemetry() in ebike_body_3d.cpp");
 
 struct KeyCollector {
@@ -170,6 +178,7 @@ void EBikeBody3D::rebuild_sim() {
         count_base_[0] += old.landing_count;
         count_base_[1] += old.bottom_out_count;
         count_base_[2] += old.crash_count;
+        count_base_[3] += old.kerb_strike_count;
     }
     sim_ = std::make_unique<ebike::BikeSim>(spec_, config_);
     needs_reset_ = true;
@@ -269,6 +278,7 @@ ebike::BikeTelemetry EBikeBody3D::counted_telemetry() const {
     t.landing_count += count_base_[0];
     t.bottom_out_count += count_base_[1];
     t.crash_count += count_base_[2];
+    t.kerb_strike_count += count_base_[3];
     return t;
 }
 
@@ -401,6 +411,18 @@ void EBikeBody3D::set_trick_input(double p_feet_off, double p_hands_off, double 
 void EBikeBody3D::set_feet_off(double v) { input_.feet_off = clamp_finite(v, 0.0, 1.0); }
 void EBikeBody3D::set_hands_off(double v) { input_.hands_off = clamp_finite(v, 0.0, 1.0); }
 void EBikeBody3D::set_leg_out(double v) { input_.leg_out = clamp_finite(v, -1.0, 1.0); }
+void EBikeBody3D::set_stance_offset(const Vector3 &p_offset) {
+    input_.stance_offset = { clamp_finite(p_offset.x, -0.15, 0.15), clamp_finite(p_offset.y, -0.15, 0.15),
+        clamp_finite(p_offset.z, -0.15, 0.15) };
+}
+Vector3 EBikeBody3D::get_stance_offset() const {
+    return Vector3(input_.stance_offset.x, input_.stance_offset.y, input_.stance_offset.z);
+}
+void EBikeBody3D::force_crash(CrashReason p_reason) {
+    const int r = static_cast<int>(p_reason);
+    sim_->force_crash(r > 0 && r <= static_cast<int>(CRASH_FORCED) ? static_cast<ebike::CrashReason>(r) : ebike::CrashReason::Forced);
+    telemetry_dirty_ = true;
+}
 
 void EBikeBody3D::set_power_map(PowerMapMode p_map) {
     input_.power_map = static_cast<ebike::PowerMap>(
@@ -574,6 +596,9 @@ void EBikeBody3D::_bind_methods() {
     ClassDB::bind_method(D_METHOD("is_crashed"), &EBikeBody3D::is_crashed);
     ClassDB::bind_method(D_METHOD("reset_bike", "transform"), &EBikeBody3D::reset_bike);
     ClassDB::bind_method(D_METHOD("clear_crash"), &EBikeBody3D::clear_crash);
+    ClassDB::bind_method(D_METHOD("force_crash", "reason"), &EBikeBody3D::force_crash, DEFVAL(CRASH_FORCED));
+    ClassDB::bind_method(D_METHOD("set_stance_offset", "offset"), &EBikeBody3D::set_stance_offset);
+    ClassDB::bind_method(D_METHOD("get_stance_offset"), &EBikeBody3D::get_stance_offset);
     ClassDB::bind_method(D_METHOD("set_state_of_charge", "soc"), &EBikeBody3D::set_state_of_charge);
     ClassDB::bind_method(D_METHOD("get_state_of_charge"), &EBikeBody3D::get_state_of_charge);
     ClassDB::bind_method(D_METHOD("get_sim_time_usec"), &EBikeBody3D::get_sim_time_usec);
@@ -645,6 +670,7 @@ void EBikeBody3D::_bind_methods() {
     BIND_ENUM_CONSTANT(CRASH_ENDO);
     BIND_ENUM_CONSTANT(CRASH_IMPACT);
     BIND_ENUM_CONSTANT(CRASH_TRICK_BAIL);
+    BIND_ENUM_CONSTANT(CRASH_FORCED);
 
     BIND_ENUM_CONSTANT(WHEEL_FRONT);
     BIND_ENUM_CONSTANT(WHEEL_REAR);
@@ -656,3 +682,4 @@ static_assert(static_cast<int>(EBikeBody3D::PRESET_COUNT) == static_cast<int>(eb
 static_assert(static_cast<int>(EBikeBody3D::POWER_MAP_COUNT) == static_cast<int>(ebike::PowerMap::Count));
 static_assert(static_cast<int>(EBikeBody3D::CRASH_IMPACT) == static_cast<int>(ebike::CrashReason::Impact));
 static_assert(static_cast<int>(EBikeBody3D::CRASH_TRICK_BAIL) == static_cast<int>(ebike::CrashReason::TrickBail));
+static_assert(static_cast<int>(EBikeBody3D::CRASH_FORCED) == static_cast<int>(ebike::CrashReason::Forced));

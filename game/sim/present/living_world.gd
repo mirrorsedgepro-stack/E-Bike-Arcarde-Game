@@ -57,6 +57,8 @@ var menu: ChoiceMenu
 var auto_join := false
 var overlay: Label
 var safehouse_root: Node3D
+## Offline line of sight of a streamed map (null: occluder boxes / none).
+var world_collision: WorldCollision
 ## Why there is no living world (empty = running).
 var note := ""
 var hits := 0
@@ -77,6 +79,7 @@ var _map_warning := ""
 var _menu_kind := ""               ## "map" | "mode" | ""
 var _mode_asked := false           ## the mode picker was shown for this connection
 var _wait_text := ""
+var _crowd_wired := false
 
 
 func _init() -> void:
@@ -190,8 +193,15 @@ func is_online() -> bool:
 	return client != null and client.is_online()
 
 
+## The local WorldSim (null online). The tick runs on the host's sim thread:
+## this waits for the tick in flight, so the caller may touch the sim until
+## the next physics frame. Tools and tests only; game code uses host.post(),
+## host.mirror and host.stats (see WorldSimHost).
 func sim() -> WorldSim:
-	return host.sim if host != null else null
+	if host == null or host.sim == null:
+		return null
+	host.sync()
+	return host.sim
 
 
 # ------------------------------------------------------------------ modes ----
@@ -201,13 +211,54 @@ func _go_offline() -> bool:
 		note = "the world sim could not start"
 		return false
 	var s := host.sim
+	_hook_world_collision(s)
 	presenter.set_source(host.loopback)
 	pursuit.local_player_id = LOCAL_PLAYER
-	pursuit.bind_heat_system(s.heat, LOCAL_PLAYER)
-	if scorer != null and s.peds != null:
-		s.peds.connect_scorer(scorer, func() -> Vector3: return session.bike.global_position, LOCAL_PLAYER)
+	pursuit.bind_heat_mirror(host.mirror, LOCAL_PLAYER)
+	if scorer != null and s.peds != null and not _crowd_wired:
+		# What PedDirector.connect_scorer does, routed through the host: the
+		# crowd lives on the sim thread.
+		_crowd_wired = true
+		scorer.stunt_scored.connect(func(_id: Variant, points: Variant, _detail: Variant) -> void:
+			_crowd(PedDirector.intensity_from_points(float(points)), false))
+		scorer.combo_banked.connect(func(_cash: Variant, score: Variant, _mult: Variant) -> void:
+			_crowd(clampf(float(score) / 1500.0, 0.4, 1.0), false))
+		scorer.combo_lost.connect(func(_score: Variant, reason: Variant) -> void:
+			if str(reason) == "crash":
+				_crowd(0.5, true))
 	mode_changed.emit(false)
 	return true
+
+
+# A streamed map (Oran Park) has no occluder boxes in its sim data: police and
+# helicopter line of sight comes from the map's headless collision subset
+# (height fields + building footprints, docs/WORLD_STREAMING.md 10), the same
+# data the dedicated server uses. Lazy: a chunk is read (57 KiB, ~6 ms) the
+# first time a sight line crosses it, on the sim thread - the only thread that
+# ever touches `world_collision` after this call.
+func _hook_world_collision(s: WorldSim) -> void:
+	world_collision = null
+	if session.map_def == null or session.map_def.id != "oran_park" or not data.occluder_rects.is_empty():
+		return
+	var wc := WorldCollision.new()
+	if not wc.open(MapRegistry.ORAN_PARK_DIR):
+		return
+	wc.lazy = true
+	world_collision = wc
+	s.ctx.los_override = wc.line_of_sight
+
+
+func _crowd(intensity: float, crash: bool) -> void:
+	if host == null or not host.is_running():
+		return
+	var s := host.sim
+	if s.peds == null:
+		return
+	var pos := session.bike.global_position
+	if crash:
+		host.post(func() -> void: s.peds.on_world_event(&"crash", pos, {"intensity": intensity, "player_id": LOCAL_PLAYER}))
+	else:
+		host.post(func() -> void: s.peds.crowd_reaction(pos, intensity, LOCAL_PLAYER))
 
 
 func _on_connected(welcome: Dictionary) -> void:
@@ -402,7 +453,9 @@ func _process(delta: float) -> void:
 			_busted_t -= delta
 			if _busted_t < 0.0:
 				_grace_t = RELEASE_GRACE_S
-				session.reset_bike(session.spawn_transform)
+				# A streamed map's spawn can be kilometres away (and its chunks
+				# unloaded): the rider is let go where they were stopped.
+				session.reset_bike(session.upright_here() if "streamer" in session else session.spawn_transform)
 	if _log_every > 0.0:
 		_log_t -= delta
 		if _log_t <= 0.0:
@@ -452,11 +505,10 @@ func _on_near_miss(speed: float, gap: float) -> void:
 func _on_stunt_scored(_id: StringName, _points: int, _detail: Dictionary) -> void:
 	# Pedestrians hear the scorer through PedDirector.connect_scorer; the
 	# police hear it here (not through the context: no double crowd reaction).
-	var s := sim()
-	if s != null and s.heat != null:
-		_event.clear()
-		_event[&"player"] = LOCAL_PLAYER
-		s.heat.on_event(&"stunt", session.bike.global_position, _event)
+	if host != null and host.is_running():
+		var s := host.sim
+		var pos := session.bike.global_position
+		host.post(func() -> void: s.heat.on_event(&"stunt", pos, {&"player": LOCAL_PLAYER}))
 
 
 func _on_busted(fine: int) -> void:
@@ -626,7 +678,7 @@ func debug_text() -> String:
 	var bike := session.bike
 	var pos := bike.global_position
 	var lines := PackedStringArray()
-	var s := sim()
+	var s: WorldSim = host.sim if host != null else null    # presence only: numbers come from the host's copies
 	var online := is_online()
 	lines.append("WORLD  %s   map %s%s" % ["ONLINE " + client.server_name if online else "offline", data.map_id,
 			("   handling " + HandlingMode.title(handling.mode)) if handling != null else ""])
@@ -641,11 +693,12 @@ func debug_text() -> String:
 		lines.append("! " + _map_warning)
 	var c := presenter.counts
 	if s != null:
-		s.counts_into(_counts)
-		c = _counts
-		var ts := s.tick_stats()
-		lines.append("sim tick  mean %.2f ms  p99 %.2f ms  (30 Hz, budget 1.0)" % [float(ts.mean_us) / 1000.0, float(ts.p99_us) / 1000.0])
-		lines.append("awake %d   published/tick %d" % [s.world.awake_count(), host.loopback.last_published])
+		if not host.counts.is_empty():
+			c = host.counts
+		var ts := host.stats
+		lines.append("sim tick  mean %.2f ms  p99 %.2f ms  (30 Hz, %s; main thread %.2f ms)" % [float(ts.mean_us) / 1000.0, float(ts.p99_us) / 1000.0,
+				"sim thread" if host.threaded else "inline, budget 1.0", host.main_usec / 1000.0])
+		lines.append("awake %d   published/tick %d" % [host.awake_count, host.loopback.last_published])
 	var row := ""
 	for i: int in mini(c.size(), TYPE_NAMES.size()):
 		if c[i] > 0 or i < 4:

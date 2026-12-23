@@ -322,7 +322,7 @@ func _test_relay_and_interest() -> void:
 	t.check(batches.size() >= 85 and batches.size() <= 90, "one batch per fresh snapshot: %d" % batches.size())
 	t.eq(batches[0][3], false, "unreliable")
 	t.eq(batches[0][2], P.CH_STATE, "state channel")
-	t.eq((batches[5][1] as PackedByteArray).size(), P.BATCH_HEADER + P.BIKE_RECORD_SIZE, "66 bytes per single-bike batch")
+	t.eq((batches[5][1] as PackedByteArray).size(), P.BATCH_HEADER + P.BIKE_RECORD_SIZE, "%d bytes per single-bike batch" % (P.BATCH_HEADER + P.BIKE_RECORD_SIZE))
 	var radar := tr.of_type(1, P.MSG_RADAR)
 	t.check(radar.size() >= 1 and radar.size() <= 2, "~1 Hz radar in 1.5 s: %d" % radar.size())
 	t.eq(NetCodec.batch_count(radar[0][1], P.MSG_RADAR), 1, "radar lists the one far player")
@@ -495,17 +495,17 @@ func _test_events() -> void:
 	tr.sent.clear()
 	now += 5000
 	core.now_ms = now
-	core.packet(2, NetMessages.encode_combo_banked(12500, 125, 3.5, 4))
+	core.packet(2, NetTestUtil.combo(12500, 125, 6.0))
 	t.eq(core.boards.get_value("best_combo", "Bo"), 12500, "recorded")
-	t.eq(tr.of_type(1, P.MSG_LEADERBOARD).size(), 2, "total_score + best_combo broadcast")
+	t.eq(tr.of_type(1, P.MSG_LEADERBOARD).size(), 3, "total_score + best_combo + lan_xp broadcast")
 	now += 5000
 	core.now_ms = now
-	core.packet(2, NetMessages.encode_combo_banked(999999999, 1, 3.0, 2))
+	core.packet(2, NetMessages.encode_combo_banked(999999999, 1, 3.0, 0, [&"wheelie", &"stoppie"]))
 	t.eq(core.boards.get_value("best_combo", "Bo"), 12500, "absurd score refused")
 	now += 5000
 	core.now_ms = now
-	core.packet(2, NetMessages.encode_combo_banked(5000, 1, 900.0, 2))
-	t.eq(core.boards.get_value("total_score", "Bo"), 12500, "absurd multiplier refused")
+	core.packet(2, NetMessages.encode_combo_banked(5000, 1, 4.0, 0, [&"wheelie"]))
+	t.eq(core.boards.get_value("total_score", "Bo"), 12500, "5000 XP for a 4 s wheelie refused")
 
 	t.begin("heat: change is broadcast with the shared pursuit group")
 	_state(1, 500.0, 500.0)

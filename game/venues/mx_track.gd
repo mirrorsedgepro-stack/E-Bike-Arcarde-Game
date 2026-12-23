@@ -28,6 +28,14 @@ const BERM: Array[float] = [0.7, 1.0, 1.0, 1.0, 1.0, 0.6, 0.7, 0.0, 0.4, 0.8]
 const CAMBER: Array[float] = [6, 10, 10, 10, 10, 5, 6, -6, 3, 7]
 const RUT: Array[float] = [0, 0, 0, 1, 1, 1, 0, 0, 0, 1]
 
+## Tabletop set: S (0.9 m lip @ 18 deg, 5 m table, ~0.7 s of air at 10 m/s),
+## M (1.4 m @ 20 deg, 9 m table, ~1.0 s at 12.5 m/s) and L below (~1.25 s at
+## 14.4 m/s). JUMP_SPEEDS = the take-off speeds (m/s along the face) the
+## landings are matched to; venue_build_test checks the predicted landings.
+const TABLETOP_L := {"lip_height": 2.6, "lip_angle_deg": 24.0, "radius": 14.0, "design_speed": 14.4, "knuckle_radius": 8.0,
+		"table_drop": 0.1, "back_angle_deg": 40.0}
+const JUMP_SPEEDS := {"Tabletop S": [9.6, 10.0], "Tabletop M (scrub)": [12.2, 12.8], "Tabletop L": [14.4]}
+
 ## Scripted-rider reference laps (s) per tier, from `venue_ride_test -- --refs`;
 ## medal targets are gold 0.97x, silver 1.08x, bronze 1.25x of these.
 const REF_LAPS := {1: 202.4, 2: 152.5, 3: 140.1, 4: 124.5}
@@ -82,7 +90,7 @@ func _build(info: VenueInfo) -> void:
 	# --- features (distances from the exit of a corner)
 	_add("Tabletop S", TrackProfile.tabletop(0.9, 18.0, 5.0, 12.0), _straight(0, 105.0))
 	_add("Whoops", TrackProfile.rollers(12, 3.4, 0.42, 1.0), _straight(2, 22.0))
-	_add("Tabletop M (scrub)", TrackProfile.tabletop(1.4, 20.0, 9.0, 12.0), _straight(2, 86.0))
+	_add("Tabletop M (scrub)", TrackProfile.tabletop(1.4, 20.0, 9.0, 15.0), _straight(2, 86.0))
 	var dbl := TrackProfile.double_jump(2.0, 26.0, 13.0, 1.8, 14.0)
 	_add("Big double", dbl, _straight(4, 50.0), -99.0, 1.7, TrackProfile.rollers(2, dbl.length * 0.5, 0.55))
 	_add("Step-down", TrackProfile.step_down(1.7, 8.0, 6.0, 0.7, 14.0), _straight(4, 108.0))
@@ -90,7 +98,8 @@ func _build(info: VenueInfo) -> void:
 	var su_ramp := TrackProfile.from_points(PackedVector2Array([Vector2(0, 0), Vector2(0.6, 0), Vector2(float(su.marks.clear), 2.2),
 			Vector2(float(su.marks.land_end), 2.2), Vector2(su.length - 1.1, 0), Vector2(su.length, 0)]), PackedFloat32Array([0, 8, 8, 12, 14, 0]))
 	_add("Step-up", su, _straight(5, 18.0), -99.0, 1.7, su_ramp)
-	_add("Tabletop L", TrackProfile.tabletop(2.0, 24.0, 12.0, 14.0), _straight(8, 36.0))
+	# the big one: landing fitted to the tier 4 lap speed (JumpKit), 15 m table
+	_add("Tabletop L", JumpKit.track_profile(JumpKit.fit_landing(TABLETOP_L, 10.0, 0.5, 0.5), &"tabletop"), _straight(8, 26.0))
 	_add("Downhill kicker", TrackProfile.kicker(0.9, 14.0, 10.0, 30.0, 0.3), _straight(9, 6.0))
 	_add("Triple", TrackProfile.triple(1.4, 22.0, 8.5, 14.0), _straight(9, 100.0))
 	sand_s0 = _straight(6, 14.0)

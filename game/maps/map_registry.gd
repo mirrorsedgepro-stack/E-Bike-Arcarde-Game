@@ -114,5 +114,7 @@ static func _ensure() -> void:
 	oran.fallback_note = "Oran Park map data is not installed: build it (docs/ORAN_PARK.md section 2), then tools/install_oran_park.sh --link && godot --headless --path game --import"
 	oran.world_scale = 1.0
 	oran.left_hand_traffic = true
+	oran.sim = OranParkSimData.sim_config().to_dict()     # 6 + 1 + 1 traffic, 6 pedestrians, 6 police; focused on the riders
+	oran.sim_builder = "res://maps/oran_park/oran_park_sim_data.gd"
 	_maps[oran.id] = oran
 	Venues.register_maps()      # pump_track, race_circuit, mx_track

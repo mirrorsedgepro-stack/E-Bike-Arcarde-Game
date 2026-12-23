@@ -20,6 +20,8 @@ it is the same code as `python3 tools/extract_oran_park_rails.py --chunks ...`, 
 Inputs : raw_data/osm/oran_park_16km.osm.pbf, optional raw_data/footprints/ms_buildings.geojson,
          raw_data/work/height_conformed.npy (tools/build_oran_park_terrain.py)
 Outputs: assets_cache/oran_park/map_data/chunks/visual/chunk_XX_YY.glb        LOD0 + LOD1 per cell, LOD2 per chunk
+         assets_cache/oran_park/map_data/chunks/visual_lod/chunk_XX_YY_lod{0,1,2}.glb  the same, one file per LOD
+                                                                               (--lod-split, default on)
          assets_cache/oran_park/map_data/chunks/collision/chunk_XX_YY_col.glb  prisms only, no materials
          assets_cache/oran_park/map_data/chunks/collision/chunk_XX_YY_bld.json footprints + heights
          assets_cache/oran_park/map_data/chunks/buildings_index.json           counts, triangles, roof methods
@@ -271,6 +273,8 @@ def main(argv=None) -> int:
     ap.add_argument("--cells", type=int, help="visual cells per chunk side (overrides the config)")
     ap.add_argument("--rails", action=argparse.BooleanOptionalAction, default=True,
                     help="after the buildings, build the grindable rails of the same chunks (default: on)")
+    ap.add_argument("--lod-split", action=argparse.BooleanOptionalAction, default=True,
+                    help="after the buildings, write chunks/visual_lod/chunk_XX_YY_lod{0,1,2}.glb (default: on)")
     ap.add_argument("--worker", help=argparse.SUPPRESS)
     a = ap.parse_args(argv)
     if a.writer == "blender" and not IN_BLENDER:
@@ -356,6 +360,11 @@ def main(argv=None) -> int:
         f"collision {tot['tris_collision']}; visual {human(tot['visual_bytes'])}, collision {human(tot['collision_bytes'])}, "
         f"footprint JSON {human(tot['bld_json_bytes'])}")
     log(f"roof methods: {dict(methods)}")
+    if a.lod_split:
+        # Stage: one file per LOD (FAR chunks load lod2 alone, LOD0 / LOD1 upload separately). Skips chunks
+        # whose split files are newer than the combined file. Same code as tools/split_oran_park_lods.py.
+        import oranpark_lodsplit
+        oranpark_lodsplit.run(cfg, chunks, jobs=a.jobs, force=a.force)
     if a.rails:
         # Stage: grindable rails (stairs, guardrails, ledges, benches). Skips chunks that are up to date.
         import oranpark_rails

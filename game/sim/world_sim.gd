@@ -32,6 +32,8 @@ const VEHICLE_MASK := ((1 << NetProtocol.NPC_TYPE_COUNT) - 1) & ~(1 << NetProtoc
 const STAT_WINDOW := 256
 ## Ticks between two player-centred population moves (5 per second).
 const FOCUS_PERIOD := 6
+## Farthest an agent of a rider's own 3 x 3 chunks can be from that rider.
+const FOCUS_REACH_M := NetProtocol.CHUNK_SIZE * 3.0
 
 var data: SimMapData
 var config: SimConfig
@@ -324,19 +326,22 @@ func _focus_population() -> void:
 		if a.owner != 0 or NpcWorld.is_idle_slot(ty, a.state):
 			continue
 		var far := far_ped if is_ped else far_car
-		if _nearest_player_d2(a.gx, a.gz) < far * far:
+		var pd2 := _nearest_player_d2(a.gx, a.gz)
+		# Beyond any rider's 3 x 3 chunks: a lingering chunk of a rider who left
+		# or rode away. Its agents hibernate with it; they are nobody's to take.
+		if pd2 < far * far or pd2 > FOCUS_REACH_M * FOCUS_REACH_M:
 			continue
 		if is_ped:
 			want_ped = false
 			var pa := a as PedAgent
 			if pa != null and pa.mode == PedAgent.MODE_PATH and (pa.st == PedState.WALK or pa.st == PedState.IDLE):
-				if _focus_spot(config.ped_focus_m, RoadGraph.MASK_FOOTPATH, -1):
+				if _focus_spot(config.ped_focus_m, RoadGraph.MASK_FOOTPATH, -1, _nearest_player_index(a.gx, a.gz)):
 					pa.enter_path(graph.near_edge, graph.near_s, 1 if _focus_rng.randf() < 0.5 else -1)
 					stat_focus_moves += 1
 		else:
 			want_car = false
 			var ca := a as TrafficCarAgent
-			if ca != null and not ca.emergency and _focus_spot(config.traffic_focus_m, RoadGraph.MASK_ROAD, a.home_chunk):
+			if ca != null and not ca.emergency and _focus_spot(config.traffic_focus_m, RoadGraph.MASK_ROAD, a.home_chunk, _nearest_player_index(a.gx, a.gz)):
 				if ca.relocate_to(graph.near_edge, graph.near_s):
 					stat_focus_moves += 1
 
@@ -351,12 +356,27 @@ func _nearest_player_d2(x: float, z: float) -> float:
 	return best
 
 
-# A lane point between 2/3 * radius and radius from one rider and no closer
-# than that to any other; leaves it in graph.near_edge / near_s. Cars stay
-# within tether range of their home chunk (`home` >= 0) and off connectors.
-func _focus_spot(radius: float, mask: int, home: int) -> bool:
+# The rider an agent belongs to: riders kilometres apart (a streamed map) each
+# keep the population of their own chunks instead of taking each other's.
+func _nearest_player_index(x: float, z: float) -> int:
+	var best := INF
+	var out := 0
+	for i: int in ctx.player_count():
+		var p := ctx.player_position_at(i)
+		var d2 := (p.x - x) * (p.x - x) + (p.z - z) * (p.z - z)
+		if d2 < best:
+			best = d2
+			out = i
+	return out
+
+
+# A lane point between 2/3 * radius and radius from one rider (`around`: its
+# index, -1 = any) and no closer than that to any other; leaves it in
+# graph.near_edge / near_s. Cars stay within tether range of their home chunk
+# (`home` >= 0) and off connectors.
+func _focus_spot(radius: float, mask: int, home: int, around: int = -1) -> bool:
 	var np := ctx.player_count()
-	var p := ctx.player_position_at(_focus_rng.randi() % np)
+	var p := ctx.player_position_at(around if around >= 0 and around < np else _focus_rng.randi() % np)
 	var ang := _focus_rng.randf() * TAU
 	var r := radius * lerpf(0.67, 1.0, _focus_rng.randf())
 	var at := Vector3(p.x + cos(ang) * r, p.y, p.z + sin(ang) * r)

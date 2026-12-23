@@ -1,6 +1,7 @@
 class_name PauseMenu
 extends CanvasLayer
-## Minimal pause menu: Resume, Controls, Handling, Quit. Built in code,
+## Pause menu: Resume, Map, Garage, Settings, Controls, Handling, Return to
+## the main menu, Quit. Built in code,
 ## usable with mouse, keyboard (arrows / Enter / Esc) and pad (D-pad, A, B).
 ## It does not pause anything itself: the owner (RideControls) pauses the tree
 ## offline and only cuts the rider's inputs online. The pointer is VISIBLE
@@ -8,6 +9,9 @@ extends CanvasLayer
 
 signal resumed
 signal controls_requested
+signal settings_requested
+signal garage_requested
+signal map_requested
 signal handling_toggled
 signal quit_to_menu
 signal quit_to_desktop
@@ -24,7 +28,7 @@ var handling_text := "":
 		if _handling != null:
 			_handling.text = value
 			_handling.visible = not value.is_empty()
-## False: no "Quit to map menu" row.
+## False: no "Return to main menu" row.
 var has_menu_scene := true:
 	set(value):
 		has_menu_scene = value
@@ -38,7 +42,23 @@ var note := "":
 			_note.text = value
 			_note.visible = not value.is_empty()
 
+## False: no "Garage" row (scenes without a garage).
+var has_garage := false:
+	set(value):
+		has_garage = value
+		if _garage != null:
+			_garage.visible = value
+## False: no "Map" row (maps without a ride map).
+var has_map := false:
+	set(value):
+		has_map = value
+		if _map != null:
+			_map.visible = value
+
 var _root: Control
+var _garage: Button
+var _map: Button
+var _last_focus: Button
 var _note: Label
 var _handling: Button
 var _to_menu: Button
@@ -85,10 +105,15 @@ func _ready() -> void:
 	_note.visible = not note.is_empty()
 	col.add_child(_note)
 	_button(col, "Resume", func() -> void: resumed.emit())
+	_map = _button(col, "Map", func() -> void: map_requested.emit())
+	_map.visible = has_map
+	_garage = _button(col, "Garage", func() -> void: garage_requested.emit())
+	_garage.visible = has_garage
+	_button(col, "Settings", func() -> void: settings_requested.emit())
 	_button(col, "Controls", func() -> void: controls_requested.emit())
 	_handling = _button(col, handling_text, func() -> void: handling_toggled.emit())
 	_handling.visible = not handling_text.is_empty()
-	_to_menu = _button(col, "Quit to map menu", func() -> void: quit_to_menu.emit())
+	_to_menu = _button(col, "Return to main menu", func() -> void: quit_to_menu.emit())
 	_to_menu.visible = has_menu_scene
 	_button(col, "Quit to desktop", func() -> void: quit_to_desktop.emit())
 	_hint = InputPromptBar.new()
@@ -110,6 +135,7 @@ func _button(parent: Control, text: String, on_press: Callable) -> Button:
 	focus.set_corner_radius_all(6)
 	b.add_theme_stylebox_override(&"focus", focus)
 	b.pressed.connect(on_press)
+	b.focus_entered.connect(func() -> void: _last_focus = b)
 	parent.add_child(b)
 	_buttons.append(b)
 	return b
@@ -137,7 +163,17 @@ func close() -> void:
 func set_covered(covered: bool) -> void:
 	_root.modulate.a = 0.0 if covered else 1.0
 	if not covered and is_open():
-		_buttons[1].grab_focus.call_deferred()
+		var back_to := _last_focus if _last_focus != null and _last_focus.visible else _buttons[0]
+		back_to.grab_focus.call_deferred()
+
+
+## Labels of the visible rows, top to bottom (tests).
+func row_texts() -> PackedStringArray:
+	var out := PackedStringArray()
+	for b: Button in _buttons:
+		if b.visible:
+			out.append(b.text)
+	return out
 
 
 func _input(event: InputEvent) -> void:

@@ -122,6 +122,84 @@ static func medals_from(reference: Dictionary, gold := 0.97, silver := 1.08, bro
 	return out
 
 
+## A free-standing JumpKit jump (not part of a ribbon): one StaticBody3D under
+## the venue root, counted in the build stats. `xform`: venue-local, riding
+## direction -Z, origin at the foot of the take-off on the ground.
+func add_jump(jump_name: String, xform: Transform3D, jump_spec: Dictionary) -> StaticBody3D:
+	var surface := int(JumpKit.spec(jump_spec).surface)
+	var mat := StandardMaterial3D.new()
+	mat.albedo_color = builder.palette[surface]
+	mat.roughness = 0.9
+	var body := JumpKit.build(builder.root, jump_name, xform, jump_spec, mat)
+	var tris := ((body.get_node(^"Collision") as CollisionShape3D).shape as ConcavePolygonShape3D).get_faces().size() / 3
+	builder.stats.colliders += 1
+	builder.stats.collision_tris += tris
+	builder.stats.tris += tris
+	builder.stats.meshes += 1
+	builder.tris_by_surface[surface] += tris
+	return body
+
+
+## A flat rectangular slab of `surface` (run-up lane, apron): `xform` origin at
+## the middle of its near edge, top face at the origin's height, running
+## `length` m along -Z, `width` wide. One two-triangle collider.
+func add_pad(pad_name: String, xform: Transform3D, length: float, width: float, surface: int) -> void:
+	var hw := width * 0.5
+	var a := xform * Vector3(-hw, 0.0, 0.0)
+	var b := xform * Vector3(hw, 0.0, 0.0)
+	var c := xform * Vector3(hw, 0.0, -length)
+	var d := xform * Vector3(-hw, 0.0, -length)
+	var faces := PackedVector3Array([a, d, c, a, c, b])      # clockwise seen from above = front
+	var normals := PackedVector3Array()
+	normals.resize(6)
+	normals.fill(xform.basis.y)
+	var arrays := []
+	arrays.resize(Mesh.ARRAY_MAX)
+	arrays[Mesh.ARRAY_VERTEX] = faces
+	arrays[Mesh.ARRAY_NORMAL] = normals
+	var mesh := ArrayMesh.new()
+	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	var mat := StandardMaterial3D.new()
+	mat.albedo_color = builder.palette[surface]
+	mat.roughness = 0.9
+	mesh.surface_set_material(0, mat)
+	var body := StaticBody3D.new()
+	body.name = pad_name
+	body.collision_layer = JumpKit.LAYER_WORLD
+	body.collision_mask = 0
+	body.set_meta(&"surface", surface)
+	var mi := MeshInstance3D.new()
+	mi.name = "Mesh"
+	mi.mesh = mesh
+	body.add_child(mi)
+	var shape := ConcavePolygonShape3D.new()
+	shape.backface_collision = false
+	shape.set_faces(faces)
+	var cs := CollisionShape3D.new()
+	cs.name = "Collision"
+	cs.shape = shape
+	body.add_child(cs)
+	builder.root.add_child(body)
+	builder.stats.colliders += 1
+	builder.stats.collision_tris += 2
+	builder.stats.tris += 2
+	builder.stats.meshes += 1
+	builder.tris_by_surface[surface] += 2
+
+
+## Feature-table row of a free-standing jump built with add_jump().
+static func jump_row(feature_name: String, xform: Transform3D, jump_spec: Dictionary, runup: float) -> Dictionary:
+	var a := JumpKit.anchors(xform, jump_spec, runup)
+	var pr := JumpKit.profile(jump_spec)
+	var v: float = JumpKit.spec(jump_spec).design_speed
+	var hit := JumpKit.predict(jump_spec, v)
+	return {"name": feature_name, "kind": &"jump_box", "free_standing": true, "position": a.lip, "run_start": a.run_start, "landing": a.landing_mid,
+			"heading": a.heading, "height": float(pr.lip_h), "length": float(pr.x_end), "lip_deg": float(pr.lip_angle_deg), "lip_h": float(pr.lip_h),
+			"gap": float(pr.x_knuckle) - float(pr.x_lip), "land_deg": float(pr.landing_angle_deg), "v_design": v,
+			"v_approach": sqrt(v * v + 2.0 * JumpKit.G * float(pr.lip_h)), "air_s": hit.air_time,
+			"impact_angle_to_slope_deg": hit.impact_angle_to_slope_deg, "zone": hit.zone, "spec": JumpKit.spec(jump_spec)}
+
+
 func feature_row(feature_name: String, prof: TrackProfile, s0: float, pos: Vector3, extra := {}) -> Dictionary:
 	var row := {"name": feature_name, "kind": prof.kind, "s": s0, "length": prof.length, "position": pos,
 			"height": prof.max_height(), "s_lip": s0 + float(prof.marks.get("lip", 0.0))}

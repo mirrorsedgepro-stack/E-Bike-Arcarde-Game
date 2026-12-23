@@ -671,6 +671,110 @@ func _initialize() -> void:
 		t.note("unit samples while rider 2 hid: %d on the visible rider, %d searching; %d unit(s) distracted" % [on1, on2, took])
 	_collect(s)
 
+	t.begin("stationary rider: units brake to a crawl, nobody drives into them, also after the bust")
+	# A rider who rides 260 m, stops (on the lane, beside it, on the centre
+	# line, in a junction) and waits for the bust and 15 s beyond it, while a
+	# pursuit of every size arrives at full speed.
+	var st_cases := 0
+	var st_busts := 0
+	var st_contact := 0                 # ticks with the rider inside a moving unit's outline (+ 0.45 m)
+	var st_contact_v := 0.0
+	var st_near_pursuit := 0.0          # speed of pursuing units within 7 m of a rider stopped for 2 s or more, rider not behind them
+	var st_near_any := 0.0
+	var st_near_early := 0.0            # the same in the first 2 s after a hard stop (16 -> 0 m/s at 7 m/s^2): brake limited
+	var st_prev: Dictionary = {}
+	for st_heat: int in [2, 3, 5]:
+		for st_off: float in [0.0, 1.0, 3.0, -1.65, -3.5]:
+			for st_junction: bool in [false, true]:
+				s = _sim(7, 6, 0)
+				_spotter(s)
+				var sp0 := s.on_vertical(3, s.grid.line_z(3) if st_junction else 60.0, true) + Vector3(st_off, 0, 0)
+				r = s.add_rider(1, PackedVector3Array([sp0 + Vector3(0, 0, -260), sp0, sp0 + Vector3(0, 0, 200)]), 16.0, false)
+				s.pursuit.set_heat(1, st_heat)
+				var st_bust_t := -1.0
+				var st_still := 0.0             # how long the rider has been below 1 m/s
+				for i: int in int(75.0 / PoliceSim.DT):
+					st_prev.clear()
+					for u: PoliceUnit in s.director.units:
+						st_prev[u] = u.pos
+					s.step()
+					if r.seg >= 1 or r.done:
+						r.stopped = true
+					if st_bust_t < 0.0 and s.has_event("busted"):
+						st_bust_t = s.time_s
+					st_still = st_still + PoliceSim.DT if r.speed < 1.0 else 0.0
+					if r.speed < 3.0:
+						for u: PoliceUnit in s.director.units:
+							if u.kind == K.HELI or u.kind == K.ROADBLOCK or not st_prev.has(u) or not u.on_duty:
+								continue
+							var sdx := r.pos.x - u.pos.x
+							var sdz := r.pos.z - u.pos.z
+							var sv := ((u.pos - (st_prev[u] as Vector3)) / PoliceSim.DT).length()
+							var slon := sdx * u.heading.x + sdz * u.heading.z
+							var slat := sdz * u.heading.x - sdx * u.heading.z
+							if sv > 0.5 and absf(slon) < u.length * 0.5 + 0.45 and absf(slat) < u.width * 0.5 + 0.45:
+								st_contact += 1
+								st_contact_v = maxf(st_contact_v, sv)
+							if st_still > 0.0 and st_still <= 2.0 and u.group_id != 0 and sdx * sdx + sdz * sdz < 49.0 and slon > 0.0:
+								st_near_early = maxf(st_near_early, sv)
+							if st_still > 2.0 and sdx * sdx + sdz * sdz < 49.0 and slon > -(u.length * 0.5 + 1.0):
+								st_near_any = maxf(st_near_any, sv)
+								if u.group_id != 0:
+									st_near_pursuit = maxf(st_near_pursuit, sv)
+					if st_bust_t > 0.0 and s.time_s > st_bust_t + 15.0:
+						break
+				st_cases += 1
+				if st_bust_t > 0.0:
+					st_busts += 1
+				s.free_refs()
+				sims.erase(s)
+	t.eq(st_contact, 0, "ticks in contact with a moving unit (fastest %.1f m/s)" % st_contact_v)
+	t.check(st_near_pursuit <= 4.0, "pursuing unit at %.1f m/s within 7 m of the stopped rider" % st_near_pursuit)
+	t.check(st_near_any <= 7.5, "unit at %.1f m/s within 7 m of the stopped rider" % st_near_any)
+	t.check(st_near_early <= 8.0, "pursuing unit still at %.1f m/s within 7 m in the 2 s after the rider's hard stop" % st_near_early)
+	t.eq(st_busts, st_cases, "busted in every case")
+	t.note("%d cases: no contact; within 7 m of the stopped rider pursuing units do at most %.1f m/s (%.1f m/s while still braking in the 2 s after the rider's own hard stop), released ones driving by %.1f m/s" % [
+			st_cases, st_near_pursuit, st_near_early, st_near_any])
+
+	t.begin("stationary rider: the units box in on different sides and stay clear of each other")
+	for bx_heat: int in [2, 3, 5]:
+		s = _sim(11, 6, 0)
+		_spotter(s)
+		s.tuning.bust_time_s = 1e9      # watch the formation settle instead of ending at the bust
+		s.tuning.box_time_s = 1e9
+		s.tuning.escalate_after_s = PackedFloat32Array([0, 1e9, 1e9, 1e9, 1e9, 1e9])
+		var bp := s.on_vertical(3, 60.0, true)
+		r = s.add_rider(1, PackedVector3Array([bp + Vector3(0, 0, -200), bp, bp + Vector3(0, 0, 200)]), 14.0, false)
+		s.pursuit.set_heat(1, bx_heat)
+		for i: int in int(75.0 / PoliceSim.DT):
+			s.step()
+			_watch_cars(s)
+			if r.seg >= 1:
+				r.stopped = true
+		var sides := {}
+		var boxed: Array[PoliceUnit] = []
+		for u: PoliceUnit in s.director.units:
+			if u.kind == K.HELI or u.kind == K.ROADBLOCK or u.group_id == 0:
+				continue
+			var blon := u.pos.z - r.pos.z        # the rider faces +z
+			var blat := -(u.pos.x - r.pos.x)     # + = the rider's right
+			if u.v > 0.3 or u.dist_to(r.pos) > 9.0:
+				continue
+			boxed.append(u)
+			if u.kind != K.BIKE:
+				sides["rear" if blon < -3.0 else ("front" if blon > 3.0 else ("right" if blat > 0.0 else "left"))] = true
+		t.check(boxed.size() >= 2 and sides.size() >= 2, "heat %d: %d units stopped around the rider, car sides %s" % [bx_heat, boxed.size(), sides.keys()])
+		t.check(sides.has("rear") or sides.has("front"), "heat %d: nobody closes the lane (%s)" % [bx_heat, sides.keys()])
+		var overlap := 0
+		for i: int in boxed.size():
+			for j: int in range(i + 1, boxed.size()):
+				if boxed[i].dist_to(boxed[j].pos) < 1.9:
+					overlap += 1
+		t.eq(overlap, 0, "heat %d: units parked inside each other" % bx_heat)
+		t.check(s.min_approach >= 2.0, "heat %d: closest unit centre %.2f m" % [bx_heat, s.min_approach])
+		t.note("heat %d: %d units stopped within 9 m, cars on %s" % [bx_heat, boxed.size(), sides.keys()])
+		_collect(s)
+
 	t.begin("units never teleport and never close on the rider deliberately")
 	t.check(worst_step <= 1.06, "max per-tick displacement %.3f x class speed" % worst_step)
 	t.check(worst_approach >= 2.0, "min centre distance while a unit moves toward a rider %.2f m" % worst_approach)

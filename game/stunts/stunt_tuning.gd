@@ -56,6 +56,16 @@ extends Resource
 @export var near_miss_max_distance := 1.2
 @export var near_miss_min_speed_kmh := 40.0
 
+@export_group("Style (M_style)")
+## Wheelie stance (rider get_stance_state().id) -> multiplier on the seconds
+## of a `style_category` per-second stunt ridden in that stance. Low pay on
+## purpose: a stance is style on top of the wheelie, not a stunt of its own.
+@export var style_modifiers := {}
+## Category whose per-second stunts take the style multiplier.
+@export var style_category: StringName = &"balance"
+## A stance counts once it has been fully held this long.
+@export var style_min_hold_s := 0.3
+
 @export_group("Scoring limits")
 ## Per-second stunts shorter than this pay nothing.
 @export var min_paid_seconds := 0.25
@@ -130,6 +140,19 @@ func risk_multiplier(heat: int, police_los: bool, wet: bool) -> float:
 	if wet:
 		m *= wet_multiplier
 	return m
+
+
+## M_style of one stance (1.0 = none / unknown).
+func style_multiplier(stance: StringName) -> float:
+	return maxf(float(style_modifiers.get(stance, 1.0)), 1.0)
+
+
+## The largest M_style any stance gives.
+func style_multiplier_max() -> float:
+	var best := 1.0
+	for key: Variant in style_modifiers:
+		best = maxf(best, float(style_modifiers[key]))
+	return best
 
 
 func freshness(repeats: int) -> float:

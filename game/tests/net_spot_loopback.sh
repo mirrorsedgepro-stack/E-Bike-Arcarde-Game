@@ -136,7 +136,7 @@ wait_pid "${po}" 25; client_ok old $? "a protocol-2 client is refused with REJEC
 echo "      P2: $(banner P2)"
 echo "      P3: $(banner P3)"
 check "server logged the protocol mismatch" grep -q "evt=handshake_rejected.*protocol version mismatch" "${SERVER_LOG}"
-check "the protocol-2 client was told the server speaks protocol 3" grep -q "server protocol 3" "${OUT}/old.log"
+check "the protocol-2 client was told the server speaks protocol 4" grep -q "server protocol 4" "${OUT}/old.log"
 stop_server; check "server exits 0" test "$?" = "0"
 check "no script errors in the server log" no_script_errors "${SERVER_LOG}"
 

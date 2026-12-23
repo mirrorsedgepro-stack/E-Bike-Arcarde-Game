@@ -27,12 +27,21 @@ const CELL_SIZE := CELL_QUADS * WorldData.SPACING      ## 125 m
 const PRIORITY_DROP: PackedFloat32Array = [0.006, 0.006, 0.005, 0.005, 0.003, 0.002, 0.0, 0.001, 0.007, 0.004]
 
 
-## Set to true ONLY once native/gdextension/ground_query.cpp reads the collider
-## meta `surface_provider` (patch in docs/WORLD_STREAMING.md section 6.3):
-## mixed cells then become one plain height field whose surface is looked up
-## per hit, instead of one masked height field per surface. With the flag on
-## and an unpatched library every mixed cell reports its first sample's surface.
-static var native_provider := false
+## Per-hit surfaces: with a libebike that has the feature `surface_grid`
+## (native/gdextension/ground_query.h, probed through EBikeWorldNative) every
+## cell is ONE plain height field; a mixed cell carries its 64 x 64 raster as
+## the collider meta `surface_grid` and the bike's ground rays read the cell
+## under the hit point. 64 bodies per chunk instead of ~200, no masking loops
+## on the worker (1.5 of 3.2 s of worker time at the Oran Park spawn), no
+## priority trick, exactly the raster. With an older library the flag is off
+## and the masked scheme above is used. Tests may set it either way.
+static var native_provider := _probe_native()
+
+
+static func _probe_native() -> bool:
+	if not ClassDB.class_exists(&"EBikeWorldNative"):
+		return false
+	return bool(ClassDB.class_call_static(&"EBikeWorldNative", &"has_feature", "surface_grid"))
 
 
 ## Worker-thread part. `heights`: 513 x 513, `surf`: 512 x 512 raster or empty
@@ -62,8 +71,10 @@ static func build(heights: PackedFloat32Array, surf: PackedByteArray) -> Array:
 			var first := cell_s[0]
 			if native_provider:
 				# One unmasked body; the bike asks WorldSurface at the hit position.
-				out.append({"x": cx, "z": cz, "surface": WorldData.surface_from_raw(first), "data": cell_h,
-						"provider": cell_s.count(first) != cell_s.size()})
+				var cell := {"x": cx, "z": cz, "surface": WorldData.surface_from_raw(first), "data": cell_h}
+				if cell_s.count(first) != cell_s.size():
+					cell["grid"] = cell_s
+				out.append(cell)
 				continue
 			if cell_s.count(first) == cell_s.size():
 				out.append({"x": cx, "z": cz, "surface": WorldData.surface_from_raw(first), "data": cell_h})
@@ -123,6 +134,24 @@ static func build_flat(y: float) -> Array:
 	return [{"x": WorldData.CHUNK * 0.5, "z": WorldData.CHUNK * 0.5, "surface": WorldData.SURFACE_GRASS, "data": d, "flat": true}]
 
 
+## ebike::Surface of a ray hit on any world collider, the way the native
+## ground query resolves it: the collider's `surface_grid` at the hit position
+## when it has one, else its `surface` meta (-1 = none). For scripts and tests.
+static func surface_of_hit(collider: Object, hit_position: Vector3) -> int:
+	if collider == null:
+		return -1
+	if collider.has_meta(&"surface_grid") and collider is Node3D:
+		var grid: PackedByteArray = collider.get_meta(&"surface_grid")
+		var extent := float(collider.get_meta(&"surface_grid_extent", CELL_SIZE))
+		var n := roundi(sqrt(float(grid.size())))
+		if n > 0 and n * n == grid.size():
+			var local := hit_position - (collider as Node3D).global_position
+			var ix := clampi(floori((local.x + extent * 0.5) * n / extent), 0, n - 1)
+			var iz := clampi(floori((local.z + extent * 0.5) * n / extent), 0, n - 1)
+			return WorldData.surface_from_raw(grid[iz * n + ix])
+	return int(collider.get_meta(&"surface", -1))
+
+
 ## Main-thread part: the collider of one cell.
 static func make_body(cell: Dictionary, layer: int) -> StaticBody3D:
 	var shape := HeightMapShape3D.new()
@@ -136,8 +165,10 @@ static func make_body(cell: Dictionary, layer: int) -> StaticBody3D:
 	body.collision_mask = 0
 	body.set_meta(&"surface", int(cell["surface"]))
 	body.set_meta(&"kind", &"terrain")
-	if cell.get("provider", false):
-		body.set_meta(&"surface_provider", Callable(WorldSurface, &"surface_at"))
+	if cell.has("grid"):
+		# Mixed cell: raster values row-major, read per hit by the native ground query.
+		body.set_meta(&"surface_grid", cell["grid"])
+		body.set_meta(&"surface_grid_extent", CELL_SIZE)
 	var cs := CollisionShape3D.new()
 	cs.shape = shape
 	var s := WorldData.CHUNK if flat else WorldData.SPACING

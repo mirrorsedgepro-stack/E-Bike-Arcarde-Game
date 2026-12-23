@@ -647,6 +647,55 @@ static void test_mixer() {
         HapticsMixer l(loud);
         for (int k = 0; k < 2880; ++k) { demo::ride(k * kDt, t, in); CHECK(frame_in_range(l.update(t, in, kDt))); }
     }
+    // core v3 kerb strike + game-side events (pulse, grind)
+    {
+        HapticsMixer h;
+        BikeInput in;
+        BikeTelemetry t = riding(15.0);
+        const HapticsFrame base = run(h, t, in, 1.0);
+        t.kerb_strike_count = 1; t.kerb_strike_speed = 1.2; t.kerb_strike_side = 1;
+        const HapticsFrame hit = h.update(t, in, kDt);
+        CHECK(hit.high_rumble > base.high_rumble + 0.5);        // a sharp knock ...
+        CHECK(h.kerb_level() > 0.7);
+        const HapticsFrame after = run(h, t, in, 0.5);
+        CHECK(std::fabs(after.high_rumble - base.high_rumble) < 0.02);   // ... that is gone in half a second
+        CHECK(h.kerb_level() < 0.01);
+        BikeTelemetry soft = t; soft.kerb_strike_count = 2; soft.kerb_strike_speed = 0.2;
+        h.update(soft, in, kDt);
+        CHECK(h.kerb_level() > 0.3 && h.kerb_level() < 0.5);    // scaled by the closing speed
+        run(h, soft, in, 0.5);
+
+        // landing verdict pulse: decays with its own time constant, the stronger one wins
+        h.pulse(0.9f, 0.4f, 0.20);
+        h.pulse(0.3f, 0.3f, 0.05);
+        const HapticsFrame p0 = h.update(soft, in, kDt);
+        CHECK(p0.low_rumble > base.low_rumble + 0.8);
+        const HapticsFrame p1 = run(h, soft, in, 0.2);
+        CHECK(p1.low_rumble > base.low_rumble + 0.25 && p1.low_rumble < base.low_rumble + 0.40);   // ~e^-1
+        run(h, soft, in, 1.5);
+        CHECK(h.event_level() < 0.01);
+
+        // grind: steel = light motor only, concrete = both and stronger; off when released
+        auto mean = [&](double seconds) {
+            double lo = 0, hi = 0; int n = int(seconds / kDt);
+            for (int i = 0; i < n; ++i) { const HapticsFrame f = h.update(soft, in, kDt); lo += f.low_rumble; hi += f.high_rumble; CHECK(frame_in_range(f)); }
+            return std::pair<double, double>(lo / n, hi / n);
+        };
+        const auto none = mean(0.5);
+        h.set_grind(1.0f, 0.0f); run(h, soft, in, 0.3);
+        const auto steel = mean(1.0);
+        h.set_grind(1.0f, 1.0f); run(h, soft, in, 0.3);
+        const auto concrete = mean(1.0);
+        h.set_grind(0.0f, 1.0f); run(h, soft, in, 0.6);
+        const auto off = mean(0.5);
+        CHECK(steel.second > none.second + 0.15 && steel.first < none.first + 0.02);
+        CHECK(concrete.first > steel.first + 0.12);
+        CHECK(std::fabs(off.first - none.first) < 0.01 && std::fabs(off.second - none.second) < 0.01);
+        h.pulse(NAN, 2.0f, NAN); h.set_grind(NAN, NAN);
+        CHECK(frame_in_range(h.update(soft, in, kDt)));
+        h.reset();
+        CHECK(h.kerb_level() == 0 && h.event_level() == 0);
+    }
     // from_spec normalisation
     {
         BikeSpec spec;

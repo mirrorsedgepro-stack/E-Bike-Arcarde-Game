@@ -121,6 +121,9 @@ func _multimesh(mesh: Mesh, colours: bool) -> MultiMesh:
 	var mmi := MultiMeshInstance3D.new()
 	mmi.multimesh = mm
 	mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	# Lamps switch at 5 Hz from _process and never move: no physics interpolation
+	# (it would keep two transform sets per instance and warn on every refresh).
+	mmi.physics_interpolation_mode = Node.PHYSICS_INTERPOLATION_MODE_OFF
 	add_child(mmi)
 	return mm
 

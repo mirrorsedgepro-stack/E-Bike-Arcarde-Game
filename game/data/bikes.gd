@@ -355,3 +355,116 @@ const BIKES: Array[Dictionary] = [
 		"stock_equiv": [&"tire_fs_f_knobby", &"tire_fs_r_knobby"],
 	},
 ]
+
+## Optional roster rows that exist only while their user-supplied 3D model is
+## installed under res://assets/models/bikes/<model>/ (git-ignored, see
+## docs/USER_MODELS.md). Same fields as BIKES plus:
+##   model    folder name of the processed model (ModelBikeVisual.model_id)
+##   mounts   hand-tuned rider mounts in the MODEL frame (y = 0 ground, z = 0
+##            midway between the axles, -Z forward): keys grip_left/right,
+##            peg_left/right, seat, tail - each replaces the measured one
+## GarageCatalog.load_default() merges the available ones into the roster
+## (tier, then price); on a fresh clone the roster is exactly BIKES. A save
+## that owns one keeps it (dormant) while the model is absent.
+## Geometry overrides are MEASURED on the models; the scale of both comes from
+## an ASSUMED wheelbase (scripts/models/bikes/*.json), not a confirmed one.
+const MODEL_BIKES: Array[Dictionary] = [
+	{
+		"id": &"wombat_rx7", "name": "Wombat RX7", "tier": 2, "preset": 1, "price": 9800,
+		"model": "ronny",
+		"class_name_text": "7 kW light e-moto, 60 V mid-drive",
+		"description": "A well-used trail bike straight out of somebody's shed, scuffs and all: a hotter controller than the showroom lightweights, slightly bigger rear wheel, and every scratch earned.",
+		"paint": {"frame": "#59615a", "rider": "#2f2f33"},
+		"tags": ["moto"],
+		"overrides": {
+			"bike_mass": 61.0,
+			"geo.wheelbase": 1.2475,
+			"front_wheel.radius": 0.3219,
+			"rear_wheel.radius": 0.3338,
+			"power.battery_amps_max": 125.0,
+			"power.phase_amps_max": 330.0,
+			"power.motor_thermal_mass": 4800.0,
+		},
+		"stock": {
+			"controller": {"name": "125 A sine-wave controller", "mass": 2.1},
+			"motor": {"name": "7 kW mid-drive", "mass": 7.4},
+		},
+		"stock_equiv": [&"batt_60v38", &"tire_lm_f_knobby", &"tire_lm_r_knobby"],
+		"mounts": {"peg_left": [-0.15, 0.43, 0.10], "peg_right": [0.15, 0.43, 0.10]},
+	},
+	{
+		"id": &"nullarbor_gt22", "name": "Nullarbor GT22", "tier": 3, "preset": 2, "price": 28000,
+		"model": "moto_e",
+		"class_name_text": "22 kW hub-steer street e-moto, 72 V",
+		"description": "A long, low concept machine with hub-centre steering and wide road rubber. 1.6 m between the axles: unshakeable in a straight line and through fast sweepers, reluctant to wheelie and hard work in tight stuff.",
+		"paint": {"frame": "#d8d8dc", "rider": "#1e1e1e"},
+		"tags": ["moto"],
+		"overrides": {
+			"bike_mass": 132.0,
+			"geo.wheelbase": 1.60,
+			"geo.head_angle_deg": 62.0,
+			"geo.fork_offset": 0.03,
+			"geo.com_height": 0.56,
+			"geo.com_rear_bias": 0.52,
+			"geo.steer_inertia": 0.34,
+			"geo.steer_damping": 2.6,
+			"geo.drag_area": 0.50,
+			"front_susp.travel": 0.12,
+			"front_susp.spring_rate": 15000.0,
+			"front_susp.damp_compression": 800.0,
+			"front_susp.damp_rebound": 1400.0,
+			"rear_susp.travel": 0.12,
+			"rear_susp.spring_rate": 24000.0,
+			"rear_susp.damp_compression": 1300.0,
+			"rear_susp.damp_rebound": 2100.0,
+			"front_wheel.radius": 0.2953,
+			"front_wheel.unsprung_mass": 11.0,
+			"front_wheel.tire": 0,
+			"front_wheel.tire_width": 0.115,
+			"front_wheel.brake_torque_max": 560.0,
+			"rear_wheel.radius": 0.2952,
+			"rear_wheel.unsprung_mass": 14.0,
+			"rear_wheel.tire": 0,
+			"rear_wheel.tire_width": 0.13,
+			"rear_wheel.brake_torque_max": 340.0,
+			"power.pack_capacity_ah": 60.0,
+			"power.pack_resistance": 0.020,
+			"power.battery_amps_max": 300.0,
+			"power.phase_amps_max": 600.0,
+			"power.gear_ratio": 5.2,
+			"power.motor_thermal_mass": 8500.0,
+			"power.motor_cooling": 24.0,
+			"rider.shift_fore": 0.14,
+			"rider.shift_aft": 0.18,
+			"rider.shift_vert": 0.08,
+		},
+		"stock": {
+			"battery": {"name": "72 V 60 Ah structural pack", "mass": 24.0},
+			"controller": {"name": "300 A FOC controller", "mass": 3.6},
+			"motor": {"name": "22 kW mid-drive", "mass": 12.0},
+			"fork": {"name": "Hub-centre front arm, 120 mm", "mass": 11.0},
+			"shock": {"name": "Twin monoshocks, 120 mm", "mass": 4.2},
+			"tire_front": {"name": "Wide sport tyre", "mass": {"front_unsprung": 5.0}},
+			"tire_rear": {"name": "Wide sport tyre", "mass": {"rear_unsprung": 6.5}},
+		},
+		"stock_equiv": [],
+		"mounts": {"seat": [0.0, 0.27, 0.30], "peg_left": [-0.21, 0.22, -0.28], "peg_right": [0.21, 0.22, -0.28]},
+	},
+]
+
+## How ProceduralBikeVisual draws each roster bike (ProceduralBikeMesh.STYLES;
+## `variant` picks the battery on the MTBs and the trim on the e-motos).
+## Bikes not listed (and bikes without a garage) follow their native preset.
+const VISUALS := {
+	&"bodgie_500": {"style": "mtb", "variant": 0},
+	&"yakka_1000": {"style": "mtb", "variant": 1},
+	&"shedline_1500": {"style": "mtb", "variant": 2},
+	&"quokka_lx6": {"style": "light", "variant": 0},
+	&"esplanade_8": {"style": "cruiser", "variant": 0},
+	&"currawong_12": {"style": "perf", "variant": 0},
+	&"southerly_20": {"style": "perf", "variant": 1},
+	&"brickfielder_25": {"style": "perf", "variant": 2},
+	&"thylacine_mx60": {"style": "mx", "variant": 0},
+	&"wombat_rx7": {"style": "light", "variant": 1},
+	&"nullarbor_gt22": {"style": "perf", "variant": 1},
+}

@@ -75,6 +75,12 @@ func _ready() -> void:
 	session.add_to_group(&"map_session")
 	add_child(session)
 	bike = session.bike
+	if session.streamer == null and session.graph == null and not str(session.asset_note).is_empty():
+		# Playable, but on its empty fallback pad: the git-ignored map data is absent.
+		print("SKIP  world_ride_test: %s" % session.asset_note)
+		get_tree().quit(0)
+		set_physics_process(false)
+		return
 	if bike == null or session.graph == null or session.spawn_edge < 0 or session.streamer == null:
 		print("FAIL  world_ride_test: the map did not come up (bike %s, graph %s, spawn edge %d): %s" % [bike != null, session.graph != null, session.spawn_edge, session.asset_note])
 		get_tree().quit(1)

@@ -28,13 +28,21 @@ const SCENARIOS := [
 	["jump", [&"air"]],
 	["leg_trick", [&"one_footer", &"no_footer", &"can_can"]],
 	["whip", [&"whip"]],
+	["backflip", [&"backflip"]],
+	["frontflip", [&"frontflip"]],
 	["scrub", [&"scrub"]],
+	["spin360", [&"spin_360"]],
+	["grind", [&"grind_5050", &"grind_feeble"]],
 	["twelve", [&"twelve_oclock"]],
 ]
-## Whip and scrub are attempted and reported, not required: with rider inputs
-## alone the bike reaches about 35 deg of controlled whip off this kicker (the
-## stunt needs 55 deg out and back inside 15 deg).
-const REQUIRED: PackedStringArray = ["wheelie", "manual", "stoppie", "drift", "jump", "leg_trick", "twelve"]
+## Handling mode each air scenario is ridden in (AirStuntPilot on the testbed
+## jump line; success rates over many attempts: air_stunt_ride_test.gd).
+## Scrub and 360 have no Realistic technique that works (see the README).
+const ARCADE_SCENARIOS: PackedStringArray = ["scrub", "spin360"]
+## The grind is a drop onto the start of a testbed rail at riding speed (the
+## way the grind tests start one), not a ridden approach.
+const REQUIRED: PackedStringArray = ["wheelie", "manual", "stoppie", "drift", "jump", "leg_trick", "twelve",
+		"whip", "backflip", "frontflip", "scrub", "spin360", "grind"]
 
 var _testbed: Testbed
 var _bike: EBikeBody3D
@@ -62,7 +70,7 @@ var _done := false
 var _flag := false
 var _flag_reset := false
 var _saved_target := 0.0
-var _p1 := 0.45
+var _p1 := 0.35
 var _w_speed := 17.0
 var _w_z := 2.0
 var _w_steer := 0.9
@@ -71,9 +79,14 @@ var _w_kl := 6.0
 var _thrown := false
 var _w_t1 := 0.7
 var _w_t2 := 1.2
-var _p2 := 1.5
+var _p2 := 3.0
 var _p3 := 1.2
 var _mem := 0.0
+var _pilot := AirStuntPilot.new()
+var _grind_dir := Vector3.FORWARD
+var _drift_prev := 0.0
+var _pk := 3.0
+var _pd := 0.5
 
 
 func _ready() -> void:
@@ -105,6 +118,10 @@ func _ready() -> void:
 			_w_t2 = float(arg.trim_prefix("--t2="))
 		elif arg.begins_with("--p2="):
 			_p2 = float(arg.trim_prefix("--p2="))
+		elif arg.begins_with("--pk="):
+			_pk = float(arg.trim_prefix("--pk="))
+		elif arg.begins_with("--pd="):
+			_pd = float(arg.trim_prefix("--pd="))
 		elif arg.begins_with("--only="):
 			_only = arg.trim_prefix("--only=")
 	_testbed = (load("res://testbed/testbed.tscn") as PackedScene).instantiate() as Testbed
@@ -271,7 +288,11 @@ func _run_drift(t: Dictionary, xf: Transform3D, _pitch: float, _pitch_rate: floa
 			# a little less throttle (never shut) when it steps out too far.
 			var turn_in := dt < _p3
 			var steer := -0.4 if turn_in else clampf(-0.4 + _p2 * (mag - want * 0.5), -0.4, 0.6)
-			var throttle := 0.15 if turn_in else clampf(_p1 + 1.0 * (want - mag), _p1 * 0.6, _p1 + 0.2)
+			# The slide has to stay inside the paying window (18..55 deg): a
+			# spin-out voids it. Throttle follows the slip angle and its rate.
+			var rate := (mag - _drift_prev) * 120.0
+			_drift_prev = mag
+			var throttle := 0.15 if turn_in else clampf(_p1 + _pk * (want - mag) - _pd * rate, 0.0, _p1 + 0.2)
 			_bike.set_input(steer, throttle, 0.0, 0.0, -1.0, 0.3)
 			if dt > 4.5 or t.crashed:
 				_go(3)
@@ -294,43 +315,86 @@ func _run_leg_trick(t: Dictionary, xf: Transform3D, pitch: float, _pitch_rate: f
 			_rig.release_trick())
 
 
-## Whip: the bars and the rider's weight are thrown just before the lip so
-## the bike leaves the ground yawing; opposite input brings it back.
-func _run_whip(t: Dictionary, xf: Transform3D, pitch: float, _pitch_rate: float, dt: float) -> bool:
-	if _step == 1 and not t.airborne and _mem == 0.0 and xf.origin.z < KICKER_Z - _w_z and xf.origin.z > KICKER_Z - 8.0:
-		# Carve across the take-off face so the bike leaves the lip turning.
-		_bike.set_input(-_w_steer, 0.6, 0.0, 0.0, -1.0, 0.0)
-		return false
-	return _kicker_run(t, xf, pitch, dt, _w_speed, func() -> void:
-		if not _flag:
-			_peak[_name] = maxf(_peak.get(_name, 0.0), maxf(rad_to_deg(_scorer.detector.whip_angle), rad_to_deg(absf(t.lean_angle))))
-			_flag = xf.origin.y < 1.0 and float(t.air_time) > 0.6
-		# Throw it until it is past 55 deg, then bring yaw and roll back to
-		# the flight path with the bars and the rider's weight.
-		var v: Vector3 = _bike.linear_velocity
-		var f := -xf.basis.z
-		var yaw := Vector2(f.x, f.z).angle_to(Vector2(v.x, v.z))
-		var lean: float = t.lean_angle
-		if not _thrown and (_peak.get(_name, 0.0) >= 57.0 or float(t.air_time) > _w_t1):
-			_thrown = true
-		if _thrown:
-			_bike.steer = clampf(_w_ky * yaw, -1.0, 1.0)
-			_bike.body_lat = clampf(_w_kl * lean, -1.0, 1.0)
-		else:
-			_bike.steer = -_w_steer
-			_bike.body_lat = -1.0)
+func _run_whip(_t: Dictionary, _xf: Transform3D, _pitch: float, _pitch_rate: float, _dt: float) -> bool:
+	return _pilot_run("whip")
 
 
-## Scrub: laid over off the lip (bars + weight thrown on the take-off face).
-func _run_scrub(t: Dictionary, xf: Transform3D, pitch: float, _pitch_rate: float, dt: float) -> bool:
-	if _step == 1 and not t.airborne and _mem == 0.0 and xf.origin.z < KICKER_Z - 2.5 and xf.origin.z > KICKER_Z - 8.0:
-		_bike.set_input(0.7, 0.2, 0.0, 0.0, 1.0, 1.0, -1.0)
-		return false
-	return _kicker_run(t, xf, pitch, dt, 15.0, func() -> void:
-		if not _flag:
-			_peak[_name] = maxf(_peak.get(_name, 0.0), rad_to_deg(absf(t.lean_angle)))
-			_flag = xf.origin.y < 1.0 and float(t.air_time) > 0.6
-		_bike.body_lat = clampf(6.0 * float(t.lean_angle), -1.0, 1.0) if float(t.air_time) > 0.25 else 1.0)
+func _run_backflip(_t: Dictionary, _xf: Transform3D, _pitch: float, _pitch_rate: float, _dt: float) -> bool:
+	return _pilot_run("backflip")
+
+
+func _run_frontflip(_t: Dictionary, _xf: Transform3D, _pitch: float, _pitch_rate: float, _dt: float) -> bool:
+	return _pilot_run("frontflip")
+
+
+func _run_scrub(_t: Dictionary, _xf: Transform3D, _pitch: float, _pitch_rate: float, _dt: float) -> bool:
+	return _pilot_run("scrub")
+
+
+func _run_spin360(_t: Dictionary, _xf: Transform3D, _pitch: float, _pitch_rate: float, _dt: float) -> bool:
+	return _pilot_run("spin360")
+
+
+## One attempt by the scripted skilled rider on the testbed jump line.
+func _pilot_run(stunt: String) -> bool:
+	var arcade := ARCADE_SCENARIOS.has(stunt)
+	if _step == 0:
+		_set_handling(HandlingMode.ARCADE if arcade else HandlingMode.REALISTIC)
+		_pilot.trace = _trace
+		_pilot.start(stunt, _bike, arcade, Testbed.JUMPS)
+		_go(1)
+	elif _pilot.tick(1.0 / float(Engine.physics_ticks_per_second)):
+		var r := _pilot.result
+		_notes[_name] = "%s, %s jump, air %.2f s, flip %+.0f, spin %+.0f, yaw %.0f, roll %.0f deg%s" % ["Arcade" if arcade else "Realistic",
+				_pilot.P.jump, r.air_time, r.flip_deg, r.spin_deg, r.yaw_max_deg, r.roll_max_deg, ", CRASHED" if r.crashed else ""]
+		_set_handling(HandlingMode.REALISTIC)
+		return true
+	return false
+
+
+## Drop onto the start of the first flat testbed rail at 8 m/s and slide it.
+func _run_grind(t: Dictionary, _xf: Transform3D, _pitch: float, _pitch_rate: float, dt: float) -> bool:
+	var ctl := get_tree().get_first_node_in_group(GrindController.GROUP) as GrindController
+	match _step:
+		0:
+			if ctl == null:
+				_notes[_name] = "no GrindController in the testbed"
+				return true
+			var pts := PackedVector3Array()
+			for rail in get_tree().get_nodes_in_group(&"grind_rail"):
+				if rail is GrindRail3D and (rail as GrindRail3D).kind == GrindMaterials.KIND_FLAT:
+					pts = GrindRailData.world_points(rail)
+					_notes[_name] = "rail %s (%s)" % [(rail as GrindRail3D).rail_id, (rail as GrindRail3D).material_type]
+					break
+			if pts.size() < 2:
+				_notes[_name] = "no flat rail in the testbed"
+				return true
+			var at := RailCatalog.point_at(pts, 0.6)
+			var dir := (RailCatalog.point_at(pts, 1.1) - at).normalized()
+			var up0 := (Vector3.UP - dir * dir.y).normalized()
+			var right0 := dir.cross(up0)
+			var basis := Basis(right0, up0, -dir)
+			_bike.set_input(0.0, 0.0, 0.0, 0.0)
+			_bike.clear_crash()
+			_bike.reset_bike(Transform3D(basis, at + Vector3(0.0, 0.2, 0.0) + right0 * ctl.peg_offset - basis * ctl.peg_local()))
+			_grind_dir = dir
+			_go(1)
+		1:
+			_bike.set_input(0.0, 0.0, 0.0, 0.0)
+			if dt > 2.0 / 120.0:
+				_bike.linear_velocity = _grind_dir * 8.0 + Vector3(0.0, -0.8, 0.0)
+				_bike.angular_velocity = Vector3.ZERO
+				_go(2)
+		2:
+			_bike.set_input(0.0, 0.0, 0.0, 0.0)
+			var grinding: bool = ctl.get_grind_state().get("grinding", false)
+			_flag = _flag or grinding
+			if (_flag and not grinding and not t.airborne and dt > 0.5) or dt > 8.0 or t.crashed:
+				_go(3)
+		3:
+			_bike.set_input(0.0, 0.0, 0.2, 0.2)
+			return dt > 1.5
+	return false
 
 
 ## 12 o'clock: the same coasting wheelie taken further back, onto the scrape
@@ -359,7 +423,7 @@ func _kicker_run(t: Dictionary, xf: Transform3D, pitch: float, dt: float, speed:
 			if t.airborne:
 				# Fly it like a rider: throttle and weight hold the nose.
 				var error := deg_to_rad(4.0) - pitch
-				_bike.set_input(0.0, clampf(error * 6.0, 0.0, 1.0), 0.0, 0.0, 0.0, clampf(error * 5.0, -1.0, 1.0), 0.0)
+				_bike.set_input(0.0, clampf(error * 6.0, 0.0, 1.0), 0.0, 0.0, 0.0, clampf(-error * 5.0, -1.0, 1.0), 0.0)
 				if in_air.is_valid():
 					in_air.call()
 				if float(t.air_time) > 0.3:
@@ -498,3 +562,11 @@ func _brief(detail: Dictionary) -> String:
 func _log(what: String) -> void:
 	if _trace:
 		print("[%7.2f] %s" % [_time, what])
+
+
+func _set_handling(mode: int) -> void:
+	var control := get_tree().get_first_node_in_group(&"handling_control")
+	if control != null and control.has_method(&"set_mode"):
+		control.set(&"use_save", false)
+		control.call(&"set_mode", mode, false)
+	HandlingMode.apply_to_bike(_bike, mode)

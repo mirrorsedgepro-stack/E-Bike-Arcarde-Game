@@ -28,6 +28,15 @@ extends RefCounted
 ##                             granted for this combo; default 0
 ##   cash_payout_multiplier: float   pursuit-escape multiplier the server
 ##                             granted (StuntScorer.bank_now); default 1.0
+##   max_air_s: float          longest single flight the server saw from this
+##                             rider while the combo ran (airborne flag of the
+##                             relayed bike state). When given, a flip / 360
+##                             entry counts floor(max_air_s / min_rotation_seconds)
+##                             rotations (1..max_rotations) instead of the
+##                             blanket max_rotations. Missing = not watched.
+##   air_total_s: float        all the air time seen in that window. When
+##                             given and below `min_air_seconds`, a list with
+##                             one-shot air stunts is refused (`no_air_time`).
 ##
 ## Result: { ok, reason (StringName, &"ok" when accepted), detail (String),
 ##           max_xp, max_cash, multiplier }
@@ -43,6 +52,7 @@ const R_TOO_FAST := &"too_fast"
 const R_FINISHER := &"finisher_not_earned"
 const R_XP := &"xp_too_high"
 const R_CASH := &"cash_too_high"
+const R_NO_AIR := &"no_air_time"
 
 ## Ids that are bonuses, not stunts (flat value, no multipliers).
 const BONUS_IDS: Array[StringName] = [&"near_miss", &"time_trial", &"pursuit_escape"]
@@ -57,6 +67,14 @@ var tolerance := 0.02
 var max_stunts := 96
 var max_duration := 1800.0
 var max_rotations := 3
+## Shortest believable time for one full rotation of the bike in the air:
+## 360 deg in 0.5 s is a sustained 12.6 rad/s, about twice what the bike's
+## air-control authority reaches (game/stunts/README.md, "What real physics
+## produces today"), so a 1.2 s flight carries at most a double.
+var min_rotation_seconds := 0.5
+## The shortest flight any one-shot air stunt of the catalog accepts is 0.4 s
+## (one-footer); below this much observed air time none can have happened.
+var min_air_seconds := 0.3
 ## Even a chain of instant events needs this long per listed stunt.
 var min_seconds_per_stunt := 0.15
 ## Latency / clock slack added to the duration before the time checks.
@@ -87,7 +105,8 @@ func max_xp_per_second(mode: StringName, heat: int, bike_tier: int) -> float:
 	var best := 0.0
 	for def: StuntDefinition in catalog.by_id.values():
 		if def.per_second:
-			best = maxf(best, def.base_xp * _bike_max(bike_tier, def.category))
+			var style := tuning.style_multiplier_max() if def.category == tuning.style_category else 1.0
+			best = maxf(best, def.base_xp * _bike_max(bike_tier, def.category) * style)
 	return best * tuning.combo_multiplier_max() * tuning.mode_xp_for(mode) \
 			* tuning.risk_multiplier(clampi(heat, 0, tuning.heat_max), true, true)
 
@@ -109,6 +128,9 @@ func validate(stunt_ids: Array, duration: float, mode_tag: Variant, claimed_xp: 
 	var tier := int(context.get("bike_tier", 0))
 	var risk := tuning.risk_multiplier(heat, heat > 0, bool(context.get("wet_possible", true)))
 	var time := duration + duration_slack
+	var rotations := float(max_rotations)
+	if context.has("max_air_s"):
+		rotations = float(clampi(int(floor((float(context["max_air_s"]) + 0.05) / min_rotation_seconds)), 1, max_rotations))
 
 	# Pass 1: resolve ids, count what the list itself earns.
 	var defs: Array[StuntDefinition] = []
@@ -169,6 +191,9 @@ func validate(stunt_ids: Array, duration: float, mode_tag: Variant, claimed_xp: 
 		var landing := tuning.landing_stomped if def.domain() == StuntDefinition.DOMAIN_AIR else tuning.landing_clean
 		var common := landing * combo * _bike_max(tier, def.category) * risk * fresh
 		if def.per_second:
+			# Ridden in the best-paying wheelie stance the whole time (M_style).
+			if def.category == tuning.style_category:
+				common *= tuning.style_multiplier_max()
 			best_rate_xp = maxf(best_rate_xp, def.base_xp * common * mode_xp)
 			best_rate_cash = maxf(best_rate_cash, def.base_cash * common * mode_cash)
 			continue
@@ -176,7 +201,10 @@ func validate(stunt_ids: Array, duration: float, mode_tag: Variant, claimed_xp: 
 		if def.id == StuntTable.COMBO_FINISHER:
 			units += def.param("extra_per_category", 0.25) * maxi(categories.size() - int(def.param("min_categories", 3.0)), 0)
 		elif MULTI_IDS.has(def.id):
-			units = max_rotations
+			units = rotations
+		if def.domain() == StuntDefinition.DOMAIN_AIR and context.has("air_total_s") \
+				and float(context["air_total_s"]) < min_air_seconds:
+			return _reject(R_NO_AIR, "'%s' listed, %.2f s of air time seen" % [def.id, float(context["air_total_s"])])
 		xp += def.base_xp * units * common * mode_xp
 		cash += def.base_cash * units * common * mode_cash
 	xp += best_rate_xp * time

@@ -34,6 +34,8 @@ func _init() -> void:
 	for id: StringName in Venues.IDS:
 		_venue(id)
 	_embedding()
+	_jumps()
+	_jump_kit()
 	_maps()
 	t.finish(self, "venue_build_test")
 
@@ -202,6 +204,131 @@ func _embedding() -> void:
 	t.check(moved.bounds.grow(0.5).encloses(scan.aabb), "moved colliders %s outside moved bounds %s" % [scan.aabb, moved.bounds])
 	_drop(base)
 	_drop(moved)
+	t.end()
+
+
+## Venue jumps: the MX small / medium / large tabletops and the pump track's
+## jump box exist, and at the speeds they are ridden at the predicted flight
+## (JumpKit) comes down on the landing, close to the slope.
+func _jumps() -> void:
+	t.begin("mx_track: tabletop set, landings matched")
+	var mx := _build(&"mx_track")
+	var venue := MxTrack.new()          # only for its constants
+	var kinds := {}
+	for f: Dictionary in mx.features:
+		kinds[f.kind] = int(kinds.get(f.kind, 0)) + 1
+	t.check(int(kinds.get(&"tabletop", 0)) >= 3 and kinds.has(&"step_up") and kinds.has(&"double"), "feature kinds %s" % kinds)
+	var air := []
+	for fname: String in venue.JUMP_SPEEDS:
+		var row := {}
+		for f: Dictionary in mx.features:
+			if f.name == fname:
+				row = f
+		if not t.check(not row.is_empty(), "%s missing" % fname):
+			continue
+		var prof := _mx_profile(fname)
+		var pts := JumpKit.points_of_track_profile(prof)
+		var lip := Vector2(float(prof.marks.lip), prof.height(float(prof.marks.lip)))
+		for v: float in venue.JUMP_SPEEDS[fname]:
+			var hit := JumpKit.predict_points(pts, lip, float(prof.jump.lip_deg), v)
+			print("    %-20s %.1f m/s: air %.2f s, %.1f m, lands at %.1f (landing %.1f..%.1f), flight %.0f vs slope %.0f deg (%+.0f), vn %.1f m/s" % [
+					fname, v, hit.air_time, hit.distance, hit.land_x, float(prof.marks.clear), float(prof.marks.land_end), hit.flight_angle_deg,
+					hit.slope_deg, hit.impact_angle_to_slope_deg, hit.normal_speed])
+			t.check(float(hit.land_x) >= float(prof.marks.clear) - 1.0 and float(hit.land_x) <= float(prof.marks.land_end) + 1.0,
+					"%s at %.1f m/s lands at %.1f, landing is %.1f..%.1f" % [fname, v, hit.land_x, float(prof.marks.clear), float(prof.marks.land_end)])
+			t.check(absf(float(hit.impact_angle_to_slope_deg)) <= 13.5, "%s at %.1f m/s: flight %.0f deg off the slope" % [fname, v, hit.impact_angle_to_slope_deg])
+			if v == (venue.JUMP_SPEEDS[fname] as Array).back():
+				air.append(float(hit.air_time))
+	t.check(air.size() == 3 and air[0] < air[1] and air[1] < air[2], "S / M / L air times not increasing: %s" % [air])
+	_drop(mx)
+	t.end()
+
+	t.begin("pump_track: jump box")
+	var pump := _build(&"pump_track")
+	var box := {}
+	for f: Dictionary in pump.features:
+		if f.name == "Jump box":
+			box = f
+	if t.check(not box.is_empty(), "no Jump box feature"):
+		var body := pump.root.get_node_or_null(^"JumpBox") as StaticBody3D
+		t.check(body != null and int(body.get_meta(&"surface", -1)) == TrackBuilder.PUMP, "JumpBox body / surface meta")
+		var sp: Dictionary = box.spec
+		for f: float in [0.95, 1.0, 1.05]:
+			var hit := JumpKit.predict(sp, float(sp.design_speed) * f)
+			t.check(hit.zone in [&"knuckle", &"landing", &"runout"], "jump box at %.1f m/s lands on the %s" % [float(sp.design_speed) * f, hit.zone])
+		var d := JumpKit.predict(sp, float(sp.design_speed))
+		t.check(d.zone == &"landing" and absf(float(d.impact_angle_to_slope_deg)) <= 11.0, "jump box design landing: %s, %+.0f deg" % [d.zone, d.impact_angle_to_slope_deg])
+		print("    jump box: %s" % JumpKit.describe(sp))
+		# clear of the loop: every point of it is outside the track's half width
+		var l := pump.layout()
+		var worst := INF
+		var foot: Vector3 = (box.run_start as Vector3) + (box.heading as Vector3) * (box.run_start as Vector3).distance_to(box.position)
+		for x: float in [-(box.run_start as Vector3).distance_to(foot), -7.0, 0.0, float(box.length) * 0.5, float(box.length)]:
+			var p: Vector3 = (box.run_start as Vector3) + (box.heading as Vector3) * ((box.run_start as Vector3).distance_to(foot) + x)
+			for i in l.line.size():
+				worst = minf(worst, Vector2(p.x - l.line[i].x, p.z - l.line[i].z).length() - l.half_width[i])
+		t.check(worst > 1.0, "jump box / its run-up only %.2f m from the loop" % worst)
+		t.check(pump.bounds.grow(0.5).has_point(box.run_start) and pump.bounds.grow(0.5).has_point(box.landing), "jump box run-up / landing outside the bounds")
+	_drop(pump)
+	t.end()
+
+
+func _mx_profile(fname: String) -> TrackProfile:
+	match fname:
+		"Tabletop S":
+			return TrackProfile.tabletop(0.9, 18.0, 5.0, 12.0)
+		"Tabletop M (scrub)":
+			return TrackProfile.tabletop(1.4, 20.0, 9.0, 15.0)
+	return JumpKit.track_profile(JumpKit.fit_landing(MxTrack.TABLETOP_L, 10.0, 0.5, 0.5), &"tabletop")
+
+
+## JumpKit itself: profile continuity, a collider made of the drawn triangles,
+## surface meta, and the testbed jump line's fitted landings.
+func _jump_kit() -> void:
+	t.begin("JumpKit: profile, build, predict")
+	var spec := JumpKit.fit_landing({"lip_height": 2.0, "lip_angle_deg": 25.0, "radius": 7.0, "design_speed": 9.0, "width": 5.0, "landing_width": 7.0})
+	var pr := JumpKit.profile(spec)
+	var pts: PackedVector2Array = pr.points
+	var ok := pts[0] == Vector2.ZERO and is_zero_approx(pts[pts.size() - 1].y)
+	var steepest := 0.0
+	for i in pts.size() - 1:
+		ok = ok and pts[i + 1].x >= pts[i].x - 1e-6
+		if pts[i + 1].x <= float(pr.x_lip) + 1e-4:
+			steepest = maxf(steepest, rad_to_deg(atan2(pts[i + 1].y - pts[i].y, pts[i + 1].x - pts[i].x)))
+	t.check(ok, "profile not monotonic in x / not closed on the ground")
+	t.check(absf(steepest - 25.0) < 0.5, "take-off tops out at %.1f deg, wanted 25" % steepest)
+	t.check(absf(rad_to_deg(atan2(pts[1].y, pts[1].x))) < 3.0, "take-off does not start tangent to the flat")
+	t.check(absf(JumpKit.height_at(pts, float(pr.x_lip) - 1e-3) - 2.0) < 0.01, "lip height %.2f" % JumpKit.height_at(pts, float(pr.x_lip) - 1e-3))
+	t.check(absf(JumpKit.slope_deg_at(pts, 0.5 * (float(pr.x_knuckle) + float(pr.x_slope_end)) + 0.3, 0.1) - float(pr.landing_angle_deg)) < 1.0, "landing slope angle")
+	var holder := Node3D.new()
+	root.add_child(holder)
+	var body := JumpKit.build(holder, "J", Transform3D(Basis(Vector3.UP, 0.7), Vector3(10, 0, -5)), spec)
+	t.check(body.collision_layer == 1 and int(body.get_meta(&"surface", -1)) == 4, "layer / surface meta")
+	var shape := (body.get_node(^"Collision") as CollisionShape3D).shape as ConcavePolygonShape3D
+	var mesh := (body.get_node(^"Mesh") as MeshInstance3D).mesh as ArrayMesh
+	var faces := shape.get_faces()
+	var verts: PackedVector3Array = mesh.surface_get_arrays(0)[Mesh.ARRAY_VERTEX]
+	t.check(faces.size() == verts.size() and faces.size() > 60 and hash(faces) == hash(verts), "collider is not the drawn mesh (%d vs %d vertices)" % [faces.size(), verts.size()])
+	t.check(not shape.backface_collision, "backface collision on")
+	var degenerate := 0
+	var down := 0
+	for i in range(0, faces.size(), 3):
+		var n := (faces[i + 2] - faces[i]).cross(faces[i + 1] - faces[i])
+		if n.length() < 1e-7:
+			degenerate += 1
+		elif n.normalized().y < -0.01:
+			down += 1
+	t.check(degenerate == 0 and down == 0, "%d degenerate, %d downward-facing triangles" % [degenerate, down])
+	holder.free()
+	# the testbed jump line
+	for key: String in ["small", "medium", "large", "flip"]:
+		var j: Dictionary = JumpLine.table()[key]
+		var hit := JumpKit.predict(j.spec, float(j.design_speed))
+		t.check(hit.zone == &"landing", "testbed %s: design flight lands on the %s" % [key, hit.zone])
+		t.check(absf(float(hit.impact_angle_to_slope_deg)) <= 12.5, "testbed %s: flight %+.1f deg off the slope" % [key, hit.impact_angle_to_slope_deg])
+		t.check((j.run_start as Vector3).distance_to(j.foot) >= 40.0, "testbed %s: run-up %.0f m" % [key, (j.run_start as Vector3).distance_to(j.foot)])
+	var a: Array = [JumpLine.table()["small"].air_time, JumpLine.table()["medium"].air_time, JumpLine.table()["large"].air_time, JumpLine.table()["flip"].air_time]
+	t.check(absf(a[0] - 0.8) < 0.15 and absf(a[1] - 1.2) < 0.2 and a[2] >= 1.75 and a[2] <= 2.05 and a[3] >= 1.7, "design air times %s" % [a])
 	t.end()
 
 

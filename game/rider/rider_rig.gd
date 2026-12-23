@@ -27,6 +27,13 @@ signal bailed(reason: StringName)
 signal sketchy_landing(trick: StringName, extension: float)
 signal ragdoll_started
 signal ragdoll_settled
+## A wheelie stance (StanceLibrary.WHEELIE_IDS) started / is fully gone.
+## reason: &"released", &"wheelie_ended", &"switched", &"reset".
+signal stance_started(id: StringName, mirror: bool)
+signal stance_ended(id: StringName, hold_time: float, reason: StringName)
+## Arcade only: an air trick was brought back to the pegs / bars because the
+## ground was `time_to_ground` s away.
+signal peg_snapped(trick: StringName, time_to_ground: float)
 
 const GROUP := &"player_rider"
 
@@ -165,6 +172,26 @@ const HEAD_LEN := 0.22
 @export var bail_on_bad_landing := true
 @export var auto_leg_out := true
 @export var foot_down_when_stopped := true
+## Arcade auto peg-snap: an air trick that is still open when the bike is
+## about to touch down is brought back to the pegs / bars by itself.
+## -1 = in Arcade handling only (HandlingControl, else the bike's assist
+## preset), 0 = never, 1 = always.
+@export_range(-1, 1) var peg_snap_mode := -1
+## Seconds before the predicted touchdown at which the limbs start back.
+@export var peg_snap_lead := 0.30
+## They are back on the bike this long before it (the scorer's late-feet margin is 0.12 s).
+@export var peg_snap_margin := 0.13
+## What counts as ground for the prediction ray.
+@export_flags_3d_physics var peg_snap_mask := 1
+
+@export_group("Stances")
+## Wheelie stances need the rear wheel down, the front up and at least this
+## much pitch (rad). RiderInput routes the stance keys with the same number.
+@export var stance_min_pitch := 0.07
+## Pose the rider from the grind controller's stance (fifty_fifty / feeble / smith).
+@export var grind_stances := true
+## A foot / hand counts as on its peg / grip within this distance (m, at 1.78 m).
+@export var limb_on_distance := 0.05
 
 @export_group("Ragdoll")
 @export var ragdoll_enabled := true
@@ -194,6 +221,7 @@ var _skel: Skeleton3D
 var _mesh: MeshInstance3D
 var _mesh_far: MeshInstance3D
 var _tricks: TrickController
+var _stance: StanceController
 var _leg := LegOutController.new()
 var _ik := TwoBoneIK.new()
 var _dyn := RiderBodyDynamics.new()
@@ -207,6 +235,7 @@ var _has_ang_velocity := false
 var _has_feet_off := false
 var _has_hands_off := false
 var _has_leg_out := false
+var _has_stance_offset := false  # EBikeBody3D.set_stance_offset(Vector3)
 var _has_inputs := false         # steer / throttle / brakes / body_* inputs readable
 var _has_throttle := false
 var _bike_3d := false
@@ -309,6 +338,48 @@ var _blend_time := 0.0
 var _blend_D: Array[Basis] = []
 var _blend_pelvis := Vector3.ZERO
 
+# The pose being blended in this tick: the air trick, else the wheelie stance.
+var _pose_def: TrickDef
+# Ground plane under the bike, rig space (leg-out, foot-down, foot drag).
+var _ground_p := Vector3.ZERO
+var _ground_n := Vector3.UP
+# Where each wrist / ankle is when it is on its grip / peg (rig space, last solve).
+var _mt_wrist_l := Vector3.ZERO
+var _mt_wrist_r := Vector3.ZERO
+var _mt_ankle_l := Vector3.ZERO
+var _mt_ankle_r := Vector3.ZERO
+var _limb_state := {
+	"left_foot_on": true, "right_foot_on": true, "left_hand_on": true, "right_hand_on": true,
+	"feet_on": 2, "hands_on": 2,
+	"left_foot_dist": 0.0, "right_foot_dist": 0.0, "left_hand_dist": 0.0, "right_hand_dist": 0.0,
+}
+var _stance_offset_sent := Vector3.ZERO
+# Arcade peg-snap.
+## Tests: a Callable returning the seconds until touchdown (INF = none in
+## sight) replaces the physics ray.
+var touchdown_probe: Callable
+var _snap_armed := false
+var _snapped := false
+var _ray: PhysicsRayQueryParameters3D
+# Grind stance layer (posture only): weight per StanceLibrary.GRIND_IDS, the
+# side the bike leans to, and the summed posture.
+var _grind_source: Object
+var _grind_defs: Array[StanceDef] = []
+var _gw := PackedFloat32Array([0.0, 0.0, 0.0])
+var _grind_w := 0.0
+var _g_side := 1.0
+var _g_side_raw := 1.0
+var _gl_pelvis := Vector3.ZERO
+var _gl_pitch := 0.0
+var _gl_roll := 0.0
+var _gl_yaw := 0.0
+var _gl_head_yaw := 0.0
+var _gl_knee := 0.0
+var _grind_pose := {"grinding": false, "stance": &"", "weight": 0.0, "side": 1.0}
+var _remote_trick := &""          # apply_remote_state(): what was last asked for
+var _remote_stance := &""
+var _remote_stance_mirror := false
+
 
 func _init() -> void:
 	_tricks = TrickController.new()
@@ -316,6 +387,11 @@ func _init() -> void:
 	_tricks.trick_completed.connect(_on_trick_completed)
 	_tricks.sketchy_landing.connect(_on_sketchy_landing)
 	_tricks.bailed.connect(_on_trick_bailed)
+	_stance = StanceController.new()
+	_stance.stance_started.connect(_on_stance_started)
+	_stance.stance_ended.connect(_on_stance_ended)
+	for id in StanceLibrary.GRIND_IDS:
+		_grind_defs.append(_stance.library.get_stance(id))
 
 
 func _ready() -> void:
@@ -351,6 +427,12 @@ func bind_bike(bike: Node) -> void:
 	_has_feet_off = &"feet_off" in _bike
 	_has_hands_off = &"hands_off" in _bike
 	_has_leg_out = &"leg_out" in _bike
+	_has_stance_offset = _bike.has_method(&"set_stance_offset")
+	_stance_offset_sent = Vector3.ZERO
+	_stance.reset()
+	_snap_armed = false
+	_ray = null
+	_find_grind_source()
 	# The controls the player gives the bike (EBikeBody3D properties). AI and
 	# remote bikes do not have them: the body then reads them off the motion.
 	_has_throttle = &"throttle" in _bike
@@ -425,6 +507,127 @@ func request_trick(id: StringName, mirror := false) -> bool:
 ## Input released: the limbs start coming back.
 func release_trick() -> void:
 	_tricks.release()
+
+
+## The replicated rider of a remote bike (NetWorldView calls it every frame
+## with RemoteBikeProxy.get_remote_state(); docs/NETWORK.md 8.2):
+## { trick, phase (1 entering / 2 held show it), mirror, leg_out,
+##   stance (wheelie stance id, &"" = none), stance_mirror, kit (-1 = keep) }.
+## The controls (brakes, weight shift, bars) and the grind are read off the
+## proxy like off any bike, so they need nothing here.
+func apply_remote_state(state: Dictionary) -> void:
+	if _ragdoll != null:
+		_remote_trick = &""
+		_remote_stance = &""
+		return
+	var phase := int(state.get(&"phase", 0))
+	var want: StringName = state.get(&"trick", &"") if (phase == 1 or phase == 2) else &""
+	if want != _remote_trick:
+		_remote_trick = want
+		if want == &"":
+			_tricks.release()
+		else:
+			_tricks.request(want, bool(state.get(&"mirror", false)))
+	var stance_id: StringName = state.get(&"stance", &"")
+	var stance_mirror := bool(state.get(&"stance_mirror", false))
+	if stance_id != _remote_stance or (stance_id != &"" and stance_mirror != _remote_stance_mirror):
+		if stance_id == &"":
+			_stance.release()
+		elif _stance.get_stance_id() != stance_id or _stance.mirrored != stance_mirror or _remote_stance == &"":
+			_stance.request(stance_id, stance_mirror, true)
+		_remote_stance = stance_id
+		_remote_stance_mirror = stance_mirror
+	var leg := float(state.get(&"leg_out", 0.0))
+	_leg.manual = clampf(leg, -1.0, 1.0) if absf(leg) > 0.05 else 0.0
+	var kit := int(state.get(&"kit", -1))
+	if kit >= 0 and kit != kit_preset and kit_preset >= 0:
+		set_kit(kit)
+
+
+## A wheelie stance (StanceLibrary.WHEELIE_IDS: foot_drag, knee_knock,
+## knee_to_knee_hop, side_saddle, seat_stander). Taken only while the front
+## wheel is up with the rear on the ground; it lets go by itself when the
+## wheelie ends, on a crash, on release_stance(), or when the same stance is
+## requested again while still held. Another id replaces it. `mirror` = the
+## left-hand variant. False = unknown id, not in a wheelie, or no rider.
+func request_stance(id: StringName, mirror := false) -> bool:
+	if _ragdoll != null or _bike == null or not is_instance_valid(_bike) or _tricks.is_active():
+		return false
+	return _stance.request(id, mirror, _in_wheelie(_bike.get_telemetry()))
+
+
+## Input released: the stance is shown for its min_hold, then the limbs return.
+func release_stance() -> void:
+	_stance.release()
+
+
+## { id (&"" = none), mirror, phase (0 idle, 1 entering, 2 held, 3 exiting),
+##   extension 0..1, hold_time (s held), time (s since it started),
+##   feet_off, hands_off (what the bike is told), com_offset (Vector3, what
+##   set_stance_offset() gets) }. The same Dictionary every call: read it, do
+## not keep or modify it.
+func get_stance_state() -> Dictionary:
+	return _stance.get_state()
+
+
+func get_stance_controller() -> StanceController:
+	return _stance
+
+
+func get_stance_library() -> StanceLibrary:
+	return _stance.library
+
+
+## What the grind layer is showing: { grinding, stance (&"fifty_fifty" /
+## &"feeble" / &"smith", &"" off a rail), weight 0..1, side (+1 = the bike
+## leans right) }. Reused Dictionary.
+func get_grind_pose_state() -> Dictionary:
+	return _grind_pose
+
+
+## Per-limb contact, measured on the solved pose (the ankle against its peg,
+## the wrist against its grip), not taken from the trick id:
+## { left_foot_on, right_foot_on, left_hand_on, right_hand_on: bool,
+##   feet_on, hands_on: int 0..2,
+##   left_foot_dist, right_foot_dist, left_hand_dist, right_hand_dist: m }.
+## A leg out in a corner or a foot down at a stop is off its peg too; in a
+## ragdoll everything is off. Reused Dictionary: read it, do not keep it.
+func get_limb_state() -> Dictionary:
+	var d := _limb_state
+	var tol := limb_on_distance * _scale
+	var fl := INF
+	var fr := INF
+	var hl := INF
+	var hr := INF
+	if _ragdoll == null and _pose_valid:
+		fl = _O[B.FOOT_L].distance_to(_mt_ankle_l)
+		fr = _O[B.FOOT_R].distance_to(_mt_ankle_r)
+		hl = _O[B.HAND_L].distance_to(_mt_wrist_l)
+		hr = _O[B.HAND_R].distance_to(_mt_wrist_r)
+	d[&"left_foot_on"] = fl <= tol
+	d[&"right_foot_on"] = fr <= tol
+	d[&"left_hand_on"] = hl <= tol
+	d[&"right_hand_on"] = hr <= tol
+	d[&"feet_on"] = int(fl <= tol) + int(fr <= tol)
+	d[&"hands_on"] = int(hl <= tol) + int(hr <= tol)
+	d[&"left_foot_dist"] = fl
+	d[&"right_foot_dist"] = fr
+	d[&"left_hand_dist"] = hl
+	d[&"right_hand_dist"] = hr
+	return d
+
+
+## True when the Arcade peg-snap would act on a trick started now.
+func is_peg_snap_enabled() -> bool:
+	if peg_snap_mode >= 0:
+		return peg_snap_mode > 0
+	if _remote or _bike == null or not is_instance_valid(_bike):
+		return false
+	if is_inside_tree():
+		var control := get_tree().get_first_node_in_group(&"handling_control")
+		if control != null and &"mode" in control and bool(control.get(&"managed")):
+			return int(control.get(&"mode")) == HandlingMode.ARCADE
+	return HandlingMode.bike_matches(_bike, HandlingMode.ARCADE)
 
 
 ## -1 = left leg out, +1 = right, 0 = automatic. Ground only.
@@ -541,8 +744,16 @@ func bail(reason: StringName = &"crash") -> void:
 	if _ragdoll != null:
 		return
 	_tricks.reset()
+	_stance.reset()
 	bailed.emit(reason)
 	_start_ragdoll()
+	# A bail the bike did not cause (hit by a car, scripted): the bike goes
+	# down with it - riderless it would otherwise ride on. The native core
+	# reports CRASH_FORCED; the rig is already ragdolled, so its own crash
+	# handler does nothing more.
+	if reason != &"crash" and _bike != null and is_instance_valid(_bike) and _bike.has_method(&"force_crash") \
+			and _bike.has_method(&"get_telemetry") and not bool(_bike.call(&"get_telemetry").get("crashed", false)):
+		_bike.call(&"force_crash")
 
 
 ## Delete the ragdoll and put the rider back on the bike. Call it after
@@ -567,6 +778,8 @@ func recover() -> void:
 		_skel.transform = Transform3D.IDENTITY
 		_skel_origin = Vector3.ZERO
 	_tricks.reset()
+	_stance.reset()
+	_send_stance_offset(Vector3.ZERO)
 	_leg.reset()
 	_stand = 0.0
 	_look = 0.0
@@ -648,11 +861,24 @@ func _physics_process(delta: float) -> void:
 		_prev_position = pos
 		return
 
-	_tricks.update(delta, _airborne, t.get(&"air_time", 0.0))
+	# A wheelie stance holds the limbs until it has let go: an air trick
+	# requested meanwhile waits for it.
+	_stance.update(delta, _in_wheelie(t), _airborne)
+	var stance_on := _stance.phase != StanceController.Phase.IDLE
+	_tricks.update(delta, _airborne and not stance_on, t.get(&"air_time", 0.0))
+	if _snap_armed and _airborne and not _snapped and _tricks.phase != TrickController.Phase.IDLE:
+		_update_peg_snap()
 	_leg.auto_enabled = auto_leg_out
 	_leg.dab_enabled = foot_down_when_stopped
-	_leg.update(delta, t, _tricks.is_active())
-	_write_bike(_tricks.feet_off(), _tricks.hands_off(), _leg.value)
+	_leg.update(delta, t, _tricks.is_active() or stance_on)
+	if stance_on:
+		_write_bike(maxf(_tricks.feet_off(), _stance.feet_off()), maxf(_tricks.hands_off(), _stance.hands_off()), _leg.value)
+		_send_stance_offset(_stance.com_offset())
+	else:
+		_write_bike(_tricks.feet_off(), _tricks.hands_off(), _leg.value)
+		_send_stance_offset(Vector3.ZERO)
+	if _grind_source != null or _grind_w > 0.0:
+		_update_grind(delta)
 
 	if teleported:
 		_reset_motion()
@@ -676,11 +902,157 @@ func _write_bike(feet_off: float, hands_off: float, leg_out: float) -> void:
 		_bike.leg_out = leg_out
 
 
+## The stance's centre-of-mass shift goes to the sim (body frame, +Z back);
+## only changes are sent, and zero once when it is over.
+func _send_stance_offset(offset: Vector3) -> void:
+	if offset == _stance_offset_sent:
+		return
+	_stance_offset_sent = offset
+	if _has_stance_offset:
+		_bike.call(&"set_stance_offset", offset)
+
+
+## Front wheel up, rear wheel on the ground, not crashed.
+func _in_wheelie(t: Dictionary) -> bool:
+	if t.get(&"crashed", false) or t.get(&"airborne", false):
+		return false
+	var pitch: float = t.get(&"pitch_angle", 0.0)
+	if t.has(&"front_grounded") and t.has(&"rear_grounded"):
+		return bool(t[&"rear_grounded"]) and not bool(t[&"front_grounded"]) and pitch > stance_min_pitch
+	return pitch > stance_min_pitch * 2.0
+
+
+# --------------------------------------------------------------- peg snap ---
+
+## Seconds until a wheel meets the ground on the present trajectory, looking
+## `peg_snap_lead` ahead (INF = not within that): one ray per wheel from the
+## bottom of the tyre along the ballistic chord.
+func predict_touchdown() -> float:
+	if touchdown_probe.is_valid():
+		return float(touchdown_probe.call())
+	if not (_has_velocity and _bike_3d and is_inside_tree()):
+		return INF
+	var body := _bike as Node3D
+	var space := body.get_world_3d().direct_space_state
+	if space == null:
+		return INF
+	if _ray == null:
+		_ray = PhysicsRayQueryParameters3D.new()
+		if _bike is CollisionObject3D:
+			_ray.exclude = [(_bike as CollisionObject3D).get_rid()]
+	_ray.collision_mask = peg_snap_mask
+	var horizon := peg_snap_lead + 0.05
+	var v: Vector3 = _bike.linear_velocity
+	var travel := v * horizon + Vector3(0.0, -0.5 * GRAVITY * horizon * horizon, 0.0)
+	var length := travel.length()
+	if length < 1e-3:
+		return INF
+	var xf := body.global_transform
+	var best := INF
+	for wheel in 2:
+		var from := xf.origin
+		if _has_wheel_xf:
+			from = xf * (_bike.get_wheel_transform(wheel) as Transform3D).origin
+			from.y -= float(_bike.get_wheel_radius(wheel)) if _bike.has_method(&"get_wheel_radius") else 0.3
+		_ray.from = from
+		_ray.to = from + travel
+		var hit := space.intersect_ray(_ray)
+		if not hit.is_empty():
+			best = minf(best, horizon * from.distance_to(hit[&"position"]) / length)
+	return best
+
+
+func _update_peg_snap() -> void:
+	var ttg := predict_touchdown()
+	if ttg > peg_snap_lead:
+		return
+	var id := _tricks.get_trick_id()
+	if _tricks.snap_back(maxf(ttg - peg_snap_margin, 0.04)):
+		_snapped = true
+		peg_snapped.emit(id, ttg)
+
+
+# ------------------------------------------------------------ grind layer ---
+
+func _find_grind_source() -> void:
+	_grind_source = null
+	if _bike == null or not grind_stances:
+		return
+	if _bike.has_method(&"get_grind_state"):      # also a RemoteBikeProxy: the replicated grind
+		_grind_source = _bike
+		return
+	if _remote:
+		return
+	for node in _bike.get_children():
+		if node.has_method(&"get_grind_state"):
+			_grind_source = node
+			return
+	if is_inside_tree():
+		for node in get_tree().get_nodes_in_group(&"grind_controller"):
+			if node.has_method(&"get_grind_state") and node.get(&"bike") == _bike:
+				_grind_source = node
+				return
+
+
+## The grind stance as a posture layer: each stance's weight follows the
+## controller's `stance` over ~0.2 s, the side follows the sign of the roll,
+## and the three postures are summed (so a change of stance is a blend, and
+## an air trick on the rail simply goes on top).
+func _update_grind(dt: float) -> void:
+	var grinding := false
+	var id := &""
+	var roll := 0.0
+	if _grind_source != null:
+		if not is_instance_valid(_grind_source):
+			_grind_source = null
+		elif grind_stances:
+			var st: Variant = _grind_source.call(&"get_grind_state")
+			if st is Dictionary and (st as Dictionary).get("grinding", false):
+				grinding = true
+				id = (st as Dictionary).get("stance", &"fifty_fifty")
+				roll = (st as Dictionary).get("roll_error_deg", 0.0)
+	if not grinding and _grind_w <= 0.0 and not _grind_pose[&"grinding"]:
+		return      # nothing to blend out: the usual case, kept cheap
+	if grinding and absf(roll) > 1.0:
+		_g_side_raw = move_toward(_g_side_raw, signf(roll), dt * 4.0)
+		# Eased at both ends: the counter-lean swaps sides without a jerk.
+		_g_side = _g_side_raw * (1.5 - 0.5 * _g_side_raw * _g_side_raw)
+	var total := 0.0
+	var pelvis := Vector3.ZERO
+	_gl_pitch = 0.0
+	_gl_roll = 0.0
+	_gl_yaw = 0.0
+	_gl_head_yaw = 0.0
+	_gl_knee = 0.0
+	for i in 3:
+		var def := _grind_defs[i]
+		_gw[i] = move_toward(_gw[i], 1.0 if grinding and id == def.id else 0.0, dt / maxf(def.extend_time, 0.01))
+		var w := _smooth(_gw[i])
+		if w <= 0.0:
+			continue
+		total += w
+		pelvis += Vector3(def.pelvis_offset.x * _g_side, def.pelvis_offset.y, def.pelvis_offset.z) * w
+		_gl_pitch += def.torso_pitch * w
+		_gl_roll += def.torso_roll * _g_side * w
+		_gl_yaw += def.torso_yaw * _g_side * w
+		_gl_head_yaw += def.head_yaw * _g_side * w
+		_gl_knee += def.knee_out * w
+	_gl_pelvis = pelvis
+	_grind_w = minf(total, 1.0)
+	_grind_pose[&"grinding"] = grinding
+	_grind_pose[&"stance"] = id
+	_grind_pose[&"weight"] = _grind_w
+	_grind_pose[&"side"] = _g_side
+
+
 func _housekeeping() -> void:
 	# The core stream adds these properties later; pick them up when they appear.
 	_has_feet_off = &"feet_off" in _bike
 	_has_hands_off = &"hands_off" in _bike
 	_has_leg_out = &"leg_out" in _bike
+	_has_stance_offset = _bike.has_method(&"set_stance_offset")
+	if _grind_source == null or not is_instance_valid(_grind_source):
+		_find_grind_source()
 	if mounts == null and _bike.has_method(&"get_wheel_rest_position"):
 		var front: Vector3 = _bike.get_wheel_rest_position(0)
 		if not front.is_equal_approx(_mounts.steer_pivot):
@@ -767,7 +1139,7 @@ func _rest_dir(bone: int) -> Vector3:
 func _limb_target(limb: int, base: Vector3, pelvis: Vector3, bars: Vector3, weight: float) -> Vector3:
 	if weight <= 0.0:
 		return base
-	var trick := _tricks.trick
+	var trick := _pose_def
 	var anchor := base
 	match trick.limb_anchor[limb]:
 		TrickDef.Anchor.PELVIS:
@@ -779,6 +1151,9 @@ func _limb_target(limb: int, base: Vector3, pelvis: Vector3, bars: Vector3, weig
 		TrickDef.Anchor.SEAT:
 			anchor = _mounts.seat
 	var goal := anchor + trick.limb_offset[limb] * _scale
+	if trick.limb_anchor[limb] == TrickDef.Anchor.GROUND:
+		# Dropped onto the ground under the bike, at ankle height.
+		goal -= _ground_n * ((goal - _ground_p).dot(_ground_n) - 0.10 * _scale)
 	var ctrl := (base + goal) * 0.5 + trick.limb_via[limb] * (2.0 * _scale)
 	var iw := 1.0 - weight
 	return base * (iw * iw) + ctrl * (2.0 * iw * weight) + goal * (weight * weight)
@@ -910,8 +1285,17 @@ func _solve_pose(dt: float, t: Dictionary) -> void:
 	var airborne: bool = t.get(&"airborne", false)
 	var steer: float = _bike.get_steer_angle() if _has_steer else t.get(&"steer_angle", 0.0)
 	var surface: int = t.get(&"rear_surface", 0)
+	# The pose blended in: the air trick, else the wheelie stance (never both:
+	# a trick waits until the stance has let go).
 	var trick := _tricks.trick
 	var w := _tricks.pose_weight() if trick != null else 0.0
+	var hop := 0.0
+	if trick == null and _stance.stance != null:
+		trick = _stance.stance
+		w = _stance.pose_weight()
+		hop = _stance.hop()
+	_pose_def = trick
+	var gw := _grind_w
 	var leg_out := _leg_s
 	var dab := _dab_s
 	var leg_w := _smooth(absf(leg_out))
@@ -932,7 +1316,11 @@ func _solve_pose(dt: float, t: Dictionary) -> void:
 	if is_loose and speed > 5.0:
 		stand_target = maxf(stand_target, 0.55)
 	stand_target *= 1.0 - clampf(absf(leg_out) + absf(dab), 0.0, 1.0)   # sit down to put a leg out
-	stand_target = maxf(stand_target, w)
+	if trick != null and trick.seated:
+		stand_target *= 1.0 - w
+	else:
+		stand_target = maxf(stand_target, w)
+	stand_target = maxf(stand_target, gw)
 	_stand = move_toward(_stand, stand_target, dt * 4.0)
 	var st := _smooth(_stand)
 
@@ -995,9 +1383,15 @@ func _solve_pose(dt: float, t: Dictionary) -> void:
 	var yaw := steer * 0.25 + hang * 0.12 + lat_in * 0.05 + push * 0.06
 	if trick != null:
 		pelvis += trick.pelvis_offset * (w * s)
+		pelvis.y += hop * s
 		pitch += trick.torso_pitch * w
 		roll += trick.torso_roll * w
 		yaw += trick.torso_yaw * w
+	if gw > 0.0:
+		pelvis += _gl_pelvis * s
+		pitch += _gl_pitch
+		roll += _gl_roll
+		yaw += _gl_yaw
 	pitch = clampf(pitch, -0.2, 1.45)
 	roll = clampf(roll, -0.6, 0.6)
 	_torso_pitch = pitch * 1.1
@@ -1014,13 +1408,36 @@ func _solve_pose(dt: float, t: Dictionary) -> void:
 	var sho_r := chest_rel + _D[B.CHEST] * _rest_off[B.UPPER_ARM_R]
 
 	# --- limb targets ---------------------------------------------------------
-	var wl_hand_l := _tricks.limb_weight(TrickDef.Limb.HAND_L) if trick != null else 0.0
-	var wl_hand_r := _tricks.limb_weight(TrickDef.Limb.HAND_R) if trick != null else 0.0
-	var wl_foot_l := _tricks.limb_weight(TrickDef.Limb.FOOT_L) if trick != null else 0.0
-	var wl_foot_r := _tricks.limb_weight(TrickDef.Limb.FOOT_R) if trick != null else 0.0
+	var wl_hand_l := 0.0
+	var wl_hand_r := 0.0
+	var wl_foot_l := 0.0
+	var wl_foot_r := 0.0
+	var need_ground := leg_w > 0.0 or dab_w > 0.0
+	if trick != null:
+		var off_limbs := trick.limb_off
+		wl_hand_l = w if off_limbs[TrickDef.Limb.HAND_L] != 0 else 0.0
+		wl_hand_r = w if off_limbs[TrickDef.Limb.HAND_R] != 0 else 0.0
+		wl_foot_l = w if off_limbs[TrickDef.Limb.FOOT_L] != 0 else 0.0
+		wl_foot_r = w if off_limbs[TrickDef.Limb.FOOT_R] != 0 else 0.0
+		var anchors := trick.limb_anchor
+		need_ground = need_ground or anchors[0] == TrickDef.Anchor.GROUND or anchors[1] == TrickDef.Anchor.GROUND
+	var ground_n := Vector3.UP
+	if need_ground:
+		# Ground plane under the bike, in rig space.
+		_ground_p = Vector3(0.0, m.peg_left.y - 0.38 * s, 0.0)
+		_ground_n = Vector3.UP
+		if t.get(&"rear_grounded", false) and t.has(&"rear_contact_point") and _bike_3d:
+			var inv := (_bike as Node3D).global_transform.affine_inverse()
+			_ground_p = inv * (t[&"rear_contact_point"] as Vector3)
+			_ground_n = (inv.basis * (t.get(&"rear_contact_normal", Vector3.UP) as Vector3)).normalized()
+		ground_n = _ground_n
 	var ankle_off := Vector3(0.0, 0.085 * s, 0.07 * s)
 	var peg_l := m.peg_left + ankle_off
 	var peg_r := m.peg_right + ankle_off
+	_mt_ankle_l = peg_l
+	_mt_ankle_r = peg_r
+	_mt_wrist_l = wrist_l
+	_mt_wrist_r = wrist_r
 	var arm_full := _len_upper_arm + _len_lower_arm
 	var leg_full := _len_upper_leg + _len_lower_leg
 	var arm_len := arm_full * max_limb_stretch
@@ -1075,14 +1492,19 @@ func _solve_pose(dt: float, t: Dictionary) -> void:
 	var ankle_r := _limb_target(TrickDef.Limb.FOOT_R, peg_r, pelvis, bars, wl_foot_r)
 	var free_l := wl_foot_l
 	var free_r := wl_foot_r
-	var ground_n := Vector3.UP
+	# Feet that stand on something else than the pegs stay flat on it: level
+	# with the seat, or with the ground for a dragging foot.
+	var level_l := 0.0
+	var level_r := 0.0
+	if trick != null and trick.feet_flat:
+		if trick.limb_anchor[TrickDef.Limb.FOOT_L] == TrickDef.Anchor.GROUND:
+			level_l = free_l
+		if trick.limb_anchor[TrickDef.Limb.FOOT_R] == TrickDef.Anchor.GROUND:
+			level_r = free_r
+		free_l = 0.0
+		free_r = 0.0
 	if leg_w > 0.0 or dab_w > 0.0:
-		# Ground plane under the bike, in rig space.
-		var ground_p := Vector3(0.0, m.peg_left.y - 0.38 * s, 0.0)
-		if t.get(&"rear_grounded", false) and t.has(&"rear_contact_point") and _bike_3d:
-			var inv := (_bike as Node3D).global_transform.affine_inverse()
-			ground_p = inv * (t[&"rear_contact_point"] as Vector3)
-			ground_n = (inv.basis * (t.get(&"rear_contact_normal", Vector3.UP) as Vector3)).normalized()
+		var ground_p := _ground_p
 		if leg_w > 0.0:
 			# Inside foot forward and out, skimming just above the ground.
 			var side := signf(leg_out)
@@ -1106,18 +1528,19 @@ func _solve_pose(dt: float, t: Dictionary) -> void:
 			else:
 				ankle_l = ankle_l.lerp(down, dab_w)
 	var pel := _D[B.PELVIS]
-	var knee_out := (trick.knee_out * w) if trick != null else 0.0
+	var knee_out := ((trick.knee_out * w) if trick != null else 0.0) + _gl_knee * float(gw > 0.0)
 	# The inside knee opens into the turn (hang-off, lean input).
 	var knee_l := knee_out + maxf(-hang, 0.0) * 0.55 + maxf(-lat_in, 0.0) * 0.20
 	var knee_r := knee_out + maxf(hang, 0.0) * 0.55 + maxf(lat_in, 0.0) * 0.20
-	_solve_leg(2, B.UPPER_LEG_L, ankle_l, pel * Vector3(-0.30 - knee_l, 0.25, -1.0), free_l, ground_n)
-	_solve_leg(3, B.UPPER_LEG_R, ankle_r, pel * Vector3(0.30 + knee_r, 0.25, -1.0), free_r, ground_n)
+	_solve_leg(2, B.UPPER_LEG_L, ankle_l, pel * Vector3(-0.30 - knee_l, 0.25, -1.0), free_l, ground_n, level_l)
+	_solve_leg(3, B.UPPER_LEG_R, ankle_r, pel * Vector3(0.30 + knee_r, 0.25, -1.0), free_r, ground_n, level_r)
 
 	# --- head -----------------------------------------------------------------
 	# Levelled against the bike's lean and pitch, looking into the turn; the
 	# head mass adds its own lag (nods under braking, sways after the torso).
 	var chest_pitch := pitch * 1.1
-	var head_yaw := clampf(yaw * 0.5 + _look + (trick.head_yaw * w if trick != null else 0.0), yaw - 1.1, yaw + 1.1)
+	var head_yaw := clampf(yaw * 0.5 + _look + (trick.head_yaw * w if trick != null else 0.0) + _gl_head_yaw * float(gw > 0.0),
+			yaw - 1.1, yaw + 1.1)
 	var head_roll := clampf(-lean * head_level + dyn.head_roll * dg, roll - 0.5, roll + 0.5)
 	var head_pitch := clampf(bike_pitch * 0.7 + 0.08 + (dyn.head_pitch + dyn.torso_pitch * 0.35) * dg,
 			chest_pitch - 1.0, chest_pitch + 0.35)
@@ -1187,7 +1610,7 @@ func _solve_arm(limb: int, upper: int, wrist: Vector3, pole: Vector3, hand_dir: 
 	_O[fingers] = _O[hand] + _D[hand] * _rest_off[fingers]
 
 
-func _solve_leg(limb: int, upper: int, ankle: Vector3, pole: Vector3, free: float, up: Vector3) -> void:
+func _solve_leg(limb: int, upper: int, ankle: Vector3, pole: Vector3, free: float, up: Vector3, level := 0.0) -> void:
 	var lower := upper + 1
 	var foot := upper + 2
 	var root := _O[upper]
@@ -1200,7 +1623,12 @@ func _solve_leg(limb: int, upper: int, ankle: Vector3, pole: Vector3, free: floa
 	_D[lower] = _frame(shin, _ik.bend) * _rest_frame_inv[lower]
 	# Foot: flat on the peg (toes slightly down); a free foot hangs square to the shin.
 	var flat_dir := Vector3(0.0, -0.12, -1.0)
-	if free <= 0.0:
+	if level > 0.0:
+		# Sole parallel to the ground under the bike (a dragging foot).
+		var n := _ground_n
+		var along := Vector3.FORWARD - n * Vector3.FORWARD.dot(n)
+		_D[foot] = _frame(flat_dir.lerp(along.normalized() - n * 0.05, level), up.lerp(n, level)) * _rest_frame_inv[foot]
+	elif free <= 0.0:
 		_D[foot] = _frame(flat_dir, up) * _rest_frame_inv[foot]
 	else:
 		var shin_n := shin.normalized()
@@ -1251,6 +1679,7 @@ func _on_bike_crashed(reason: int = 0) -> void:
 func _handle_crash(reason: int = 0) -> void:
 	_crash_handled = true
 	_tricks.reset()
+	_stance.reset()
 	_leg.reset()
 	# The core throws the bike when the rider lands with limbs still off it;
 	# that is a trick bail, not an ordinary crash.
@@ -1261,7 +1690,17 @@ func _handle_crash(reason: int = 0) -> void:
 
 
 func _on_trick_started(id: StringName) -> void:
+	_snapped = false
+	_snap_armed = is_peg_snap_enabled()
 	trick_started.emit(id)
+
+
+func _on_stance_started(id: StringName, mirror: bool) -> void:
+	stance_started.emit(id, mirror)
+
+
+func _on_stance_ended(id: StringName, hold_time: float, reason: StringName) -> void:
+	stance_ended.emit(id, hold_time, reason)
 
 
 func _on_trick_completed(id: StringName, hold_time: float, extension: float) -> void:
@@ -1350,6 +1789,7 @@ func _start_ragdoll() -> void:
 	_pose_from_ragdoll()
 	_skel.reset_physics_interpolation()
 	_write_bike(1.0, 1.0, 0.0)
+	_send_stance_offset(Vector3.ZERO)
 	ragdoll_started.emit()
 
 

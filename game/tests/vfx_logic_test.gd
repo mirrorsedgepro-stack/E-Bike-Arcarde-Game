@@ -380,6 +380,26 @@ func _t_sparks() -> bool:
 	var e0: float = _vfx.sparks.light.light_energy
 	_steps(1)
 	_check(_vfx.sparks.light.light_energy != e0, "spark light does not flicker")
+	# A scrape bar under the tail: denser, brighter, whiter (telemetry
+	# `tail_scrape_bar`, or the garage flag on a bike whose build has no such key).
+	var stock_k := _fx(&"sparks")
+	var stock_color: Color = _vfx.sparks.light.light_color
+	_check(not _vfx.sparks.bar_look, "bar look without a scrape bar")
+	_bike.telemetry["tail_scrape_bar"] = true
+	_steps(2)
+	_check(_vfx.sparks.bar_look and _fx(&"sparks") > stock_k * 1.5, "scrape bar: sparks %.2f, stock %.2f" % [_fx(&"sparks"), stock_k])
+	_check(_fx(&"sparks") >= VfxFxSparks.BAR_DENSITY_MIN, "scrape bar: below the minimum density")
+	_check(_vfx.sparks.light.light_color != stock_color, "scrape bar: light colour unchanged")
+	_bike.telemetry["tail_scrape_bar"] = false
+	_steps(2)
+	_check(not _vfx.sparks.bar_look and is_equal_approx(_fx(&"sparks"), stock_k) and _vfx.sparks.light.light_color == stock_color, "stock look not restored")
+	_bike.telemetry.erase("tail_scrape_bar")
+	_bike.set_meta(&"garage_flags", {&"scrape_bar": true})
+	_steps(2)
+	_check(_vfx.sparks.bar_look, "scrape bar flag from the garage not used without the telemetry key")
+	_bike.remove_meta(&"garage_flags")
+	_steps(2)
+	_check(not _vfx.sparks.bar_look, "bar look left on")
 	_bike.telemetry["tail_contact"] = false
 	_bike.telemetry["tail_scrape_speed"] = 40.0 * KMH
 	_steps(3)

@@ -91,6 +91,13 @@ var _last_grade: StringName = &""
 var _stable := true                    # both wheels down, not crashed
 var _is_crashed := false
 var _flight: Array = []                # [event id, detail] held until the landing verdict
+# M_style: seconds x (multiplier - 1) collected while a wheelie stance is held
+# during a balance stunt; spent by the stunt that ends next.
+var _rider_has_stance := false
+var _style_bonus := 0.0
+var _style_seconds := 0.0
+var _style_id: StringName = &""
+var _style_live := 1.0
 
 var _active: Array[StringName] = []
 var _state := {
@@ -99,7 +106,7 @@ var _state := {
 	# additions
 	"combo_active": false, "bonus_cash": 0, "combo_grace": 2.5, "pending_cash": 0, "stunt_count": 0,
 	"pending_xp": 0, "freshness": 1.0, "mode_tag": "[SIM]", "distinct": 0, "flow": 0,
-	"last_banked_xp": 0, "held": 0,
+	"last_banked_xp": 0, "held": 0, "style": 1.0, "style_id": &"",
 }
 
 
@@ -151,6 +158,8 @@ func _physics_process(delta: float) -> void:
 		detector.grind = _read_grind()
 		detector.update(tel, xf.basis, xf.origin, vel, trick, delta, throttle)
 	detector.get_active(_active)
+	if _rider_has_stance or _style_bonus > 0.0:
+		_update_style(delta)
 
 	# A trick in a hop too short to be a flight never gets a landing verdict.
 	if not _flight.is_empty() and not detector.landing_pending and not detector.in_flight():
@@ -191,6 +200,8 @@ func get_state() -> Dictionary:
 	_state["flow"] = engine.flow_transitions()
 	_state["last_banked_xp"] = _last_banked_xp
 	_state["held"] = _flight.size()
+	_state["style"] = _style_live
+	_state["style_id"] = _style_id if _style_live > 1.0 else &""
 	return _state
 
 
@@ -366,6 +377,7 @@ func _bind_nodes() -> void:
 		var node := get_tree().get_first_node_in_group(&"player_rider")
 		if node != null and node.has_method(&"get_trick_state"):
 			_rider = node
+			_rider_has_stance = node.has_method(&"get_stance_state")
 			if node.has_signal(&"bailed"):
 				node.connect(&"bailed", _on_bailed)
 
@@ -469,7 +481,16 @@ func _commit(id: StringName, def: StuntDefinition, detail: Dictionary, grade: St
 		units = maxf(float(detail.get("count", 1)), 1.0)
 	_refresh_context()
 	var wet := rain or _last_wet_time >= detector.time - duration - WET_MEMORY
-	var b := engine.add_stunt(id, units, grade, wet)
+	# M_style: the time-weighted stance multiplier over the paid seconds.
+	var style := 1.0
+	if _style_bonus > 0.0 and def.per_second and def.category == catalog.tuning.style_category and units > 0.0:
+		style = 1.0 + minf(_style_bonus / units, catalog.tuning.style_multiplier_max() - 1.0)
+		detail["style"] = style
+		detail["style_id"] = _style_id
+		detail["style_seconds"] = _style_seconds
+		_style_bonus = 0.0
+		_style_seconds = 0.0
+	var b := engine.add_stunt(id, units, grade, wet, style)
 	if b.is_empty():
 		return
 	_touch_combo(duration)
@@ -479,6 +500,36 @@ func _commit(id: StringName, def: StuntDefinition, detail: Dictionary, grade: St
 	detail["breakdown"] = b
 	_count_stunt(id)
 	stunt_scored.emit(id, roundi(b.xp), detail)
+
+
+## Collects M_style while the rider holds a wheelie stance during a per-second
+## balance stunt (wheelie, manual, 12 o'clock). Nothing in progress = nothing kept.
+func _update_style(delta: float) -> void:
+	_style_live = 1.0
+	var t := catalog.tuning
+	var riding := false
+	for id in _active:
+		var def := catalog.def_for_event(id)
+		if def != null and def.per_second and def.category == t.style_category:
+			riding = true
+			break
+	if not riding:
+		_style_bonus = 0.0
+		_style_seconds = 0.0
+		return
+	if not is_instance_valid(_rider) or not _rider_has_stance:
+		return
+	var st: Dictionary = _rider.call(&"get_stance_state")
+	var stance: StringName = st.get(&"id", &"")
+	if stance == &"" or int(st.get(&"phase", 0)) != 2 or float(st.get(&"hold_time", 0.0)) < t.style_min_hold_s:
+		return
+	var m := t.style_multiplier(stance)
+	if m <= 1.0:
+		return
+	_style_live = m
+	_style_id = stance
+	_style_bonus += delta * (m - 1.0)
+	_style_seconds += delta
 
 
 func _on_crashed(reason: int) -> void:

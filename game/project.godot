@@ -13,7 +13,7 @@ config_version=5
 config/name="E-Bike Sim"
 config/description="Phase-1 physics testbed"
 config/version="0.3.0"
-run/main_scene="res://testbed/testbed.tscn"
+run/main_scene="res://shell/main_menu.tscn"
 config/features=PackedStringArray("4.8", "Forward Plus")
 
 [autoload]
@@ -22,6 +22,7 @@ Quality="*res://settings/quality.gd"
 SaveGame="*res://core/save_game.gd"
 Wallet="*res://economy/wallet.gd"
 InputDeviceManager="*res://input/input_device_manager.gd"
+GameSettings="*res://settings/game_settings.gd"
 
 [display]
 

@@ -1,7 +1,7 @@
 class_name TrafficModels
 extends RefCounted
 ## Registry of traffic car models. Dimensions below are the fallback values
-## (also used for the placeholder box); when a processed model is installed
+## (also used for the procedural fallback car, TrafficCarMesh); when a processed model is installed
 ## under res://assets/models/cars/<id>/ its json overrides them.
 ##
 ## Files come from scripts/models/process_user_models.sh cars and are NOT in
@@ -31,6 +31,19 @@ const MATERIAL_HEAD := "LightHead"
 const MATERIAL_TAIL := "LightTail"
 
 static var _cache: Dictionary = {}
+static var _assets_disabled := OS.get_cmdline_user_args().has("--no-car-models")
+
+
+## Test / debug hook: true makes every model report "not installed" (the
+## procedural fallback cars of TrafficCarMesh are drawn) without touching the
+## files. The command line flag `--no-car-models` (after `--`) starts with it set.
+static func set_assets_disabled(disabled: bool) -> void:
+	_assets_disabled = disabled
+	_cache.clear()
+
+
+static func assets_disabled() -> bool:
+	return _assets_disabled
 
 
 static func ids() -> PackedStringArray:
@@ -42,6 +55,8 @@ static func ids() -> PackedStringArray:
 
 
 static func is_installed(id: String) -> bool:
+	if _assets_disabled:
+		return false
 	return ResourceLoader.exists(glb_path(id)) and FileAccess.file_exists("%s/%s/%s.json" % [CARS_DIR, id, id])
 
 

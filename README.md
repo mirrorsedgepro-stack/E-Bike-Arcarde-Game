@@ -19,7 +19,7 @@ sudo pacman -S --needed base-devel git cmake python godot sdl3 \
 scripts/build.sh
 
 # 3. Ride
-godot --path game            # or: tools/godot --path game
+godot --path game            # opens the main menu (docs/SHELL.md); or: tools/godot --path game
 ```
 
 `scripts/build.sh` fetches godot-cpp on the first run (needs network), builds
@@ -63,15 +63,34 @@ is used when present (`GODOT=/path/to/godot` overrides both).
 
 ### Tests
 
+- `scripts/test_all.sh` — every automated suite (native ctest, python unit
+  tests, shellcheck and about 55 headless Godot suites) in parallel with a
+  summary table; `--ci` is the subset CI runs (no git-ignored assets, no GPU),
+  `--list` shows the plan. Suites are listed in `scripts/tests.manifest`.
+  Details, CI and packaging: [docs/PACKAGING.md](docs/PACKAGING.md).
 - `ctest --test-dir build/template_release` — native core and feedback tests.
-- `scripts/test_headless.sh` — loads the testbed without a display, rides 20
-  simulated seconds on scripted inputs and checks the binding end to end
-  (telemetry contract, surfaces under the wheels, steering, braking, reset).
+- `scripts/test_headless.sh` — the quick core set: loads the testbed without a
+  display, rides 20 simulated seconds on scripted inputs and checks the binding
+  end to end (telemetry contract, surfaces under the wheels, steering, braking,
+  reset), then the stunt, rider and garage suites.
   For a 4 Hz state log run it directly:
   `godot --headless --path game --fixed-fps 120 res://tests/headless_ride.tscn -- --trace`.
 - `godot --path game res://tests/render_check.tscn -- --out=/tmp/shots --seconds=8`
   — needs a display: rides the surface lane with vsync off, saves three
   screenshots and prints frame-time statistics.
+
+### Packaged build
+
+```sh
+scripts/build.sh release                 # release extension
+scripts/package.sh                       # build/dist/ebike-sim-<version>-<commit>-linux-x86_64/ + .tar.zst
+scripts/package.sh --with-user-assets    # private build with your local models and maps (do not share)
+build/dist/ebike-sim-*/install-desktop.sh --desktop      # menu entry and desktop shortcut
+```
+
+`package.sh` prints the command to fetch the Godot export templates when they
+are missing (`scripts/fetch_export_templates.sh`, no sudo). See
+[docs/PACKAGING.md](docs/PACKAGING.md).
 
 ## Controls
 
@@ -127,7 +146,9 @@ response curves live in `game/input/rider_input.gd`.
 
 ## The testbed
 
-`game/testbed/testbed.tscn` is the main scene. The bike spawns at the origin
+`game/testbed/testbed.tscn` ("Physics testbed" in the menu's map list, or
+`godot --path game -- --map=testbed`; the main scene is now the main menu).
+The bike spawns at the origin
 facing −Z on a 600 m × 600 m dry-asphalt slab.
 
 | Where | What |

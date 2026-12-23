@@ -24,6 +24,16 @@ const X_END := 30.0
 const Z_ROW := 11.5
 const R_BERM := 5.5
 
+## Jump box beside straight B: a small tabletop (pump tarmac) with a fitted
+## down-slope landing, ridden in the direction of the straight (-x).
+const JUMP_BOX := {"lip_height": 0.7, "lip_angle_deg": 24.0, "radius": 5.0, "design_speed": 6.5, "knuckle_radius": 3.0, "width": 2.2,
+		"table_drop": 0.1, "surface": TrackBuilder.PUMP}
+const JUMP_BOX_X := -2.0          # foot of the take-off
+const JUMP_BOX_Z := 15.1
+const JUMP_BOX_Y := -GROUND_SINK + 0.02   # lane and box sit 2 cm proud of the lawn
+const JUMP_BOX_RUNUP := 23.0     # paved run-up lane before the foot (the east berm's bank starts beyond it)
+const GROUND_SINK := 0.1          # the lawn sits this far below y = 0 (the ribbons' datum)
+
 ## Tuning knobs (see docs/VENUES.md).
 var roller_amp_a := 0.32
 var roller_pitch_a_w := 4.6
@@ -81,7 +91,7 @@ func _build(info: VenueInfo) -> void:
 	builder.build_ribbon(transfer_rb)
 
 	var rect := Rect2(-X_END - 8.0, -Z_ROW - 8.0, 2.0 * X_END + 16.0, 2.0 * Z_ROW + 16.0)
-	builder.build_ground(rect, 4.0, func(_x: float, _z: float) -> float: return 0.0, TrackBuilder.GRASS, 0.0, 0.1)
+	builder.build_ground(rect, 4.0, func(_x: float, _z: float) -> float: return 0.0, TrackBuilder.GRASS, 0.0, GROUND_SINK)
 
 	# --- dressing
 	var s_start := 1.0
@@ -98,6 +108,15 @@ func _build(info: VenueInfo) -> void:
 	for i in 6:
 		builder.add_box(Transform3D(Basis.IDENTITY, Vector3(-15.0 + i * 6.0, 0.15, -19.2)), Vector3(2.0, 0.5, 0.45), Color(0.45, 0.33, 0.2), true)
 	builder.add_label("PUMP TRACK", Vector3(-23.5, 3.8, -Z_ROW), 72)
+	# --- jump box on the lawn outside straight B (not on the timed loop): same heading as the straight
+	var box_spec := JumpKit.fit_landing(JUMP_BOX, 10.0, 0.5, 0.5)
+	var box_xf := Transform3D(Basis(Vector3.UP, PI * 0.5), Vector3(JUMP_BOX_X, JUMP_BOX_Y, JUMP_BOX_Z))
+	add_jump("JumpBox", box_xf, box_spec)
+	# paved run-up lane and run-out apron (grass is too slow to reach the box's speed in 14 m)
+	var box_len: float = JumpKit.profile(box_spec).x_end
+	add_pad("JumpBoxRunUp", box_xf.translated_local(Vector3(0.0, 0.0, JUMP_BOX_RUNUP + 1.5)), JUMP_BOX_RUNUP + 1.5, float(JUMP_BOX.width), TrackBuilder.PUMP)
+	add_pad("JumpBoxRunOut", box_xf.translated_local(Vector3(0.0, 0.0, -box_len)), 7.0, float(JUMP_BOX.width), TrackBuilder.PUMP)
+	builder.add_label("JUMP BOX", Vector3(JUMP_BOX_X + 1.0, 2.4, JUMP_BOX_Z + 1.9), 56)
 
 	# --- info
 	var hf := func(s: float, lateral: float) -> float: return main_rb.height_at(main_path.wrap_s(s) / DS, lateral)
@@ -124,6 +143,7 @@ func _build(info: VenueInfo) -> void:
 	for f: Array in transfer_features:
 		var prof: TrackProfile = f[1]
 		info.features.append(feature_row("Transfer %s" % prof.kind, prof, f[0], transfer_rb.surface_point(f[0] + prof.length * 0.5, 0.0), prof.marks))
+	info.features.append(jump_row("Jump box", box_xf, box_spec, JUMP_BOX_RUNUP))
 	info.stats["lap_length"] = main_path.length
 	info.stats["station_m"] = DS
 	info.road_graph_patch = {"nodes": [], "edges": []}

@@ -44,6 +44,15 @@ signal scoreboard_updated(rows: Array)
 ## `whole` is true when a complete table has just finished arriving (join / map
 ## load), false for a single record somebody just took. `spot_table` has it all.
 signal spot_records_updated(records: Array, whole: bool)
+## Another player's name-tag data changed (level, P.TITLE_IDS index).
+signal player_info_changed(id: int, level: int, title: int)
+## The server's own progression ledger of this player id arrived (on join and
+## after every validated combo): { persisted, first_visit, xp, level, cash,
+## combos, best_combo, mastery[4], flagship_xp, titles (bit mask) }. It is
+## informational - see docs/NETWORK.md 12c; the local save is never changed.
+signal progression_received(ledger: Dictionary)
+## The server refused the last banked combo (text from its NOTICE).
+signal combo_refused(text: String)
 
 enum State { OFFLINE, CONNECTING, HANDSHAKE, ONLINE }
 
@@ -85,6 +94,18 @@ var server_default_map := ""
 var picker_id := 0
 ## This player's handling mode (P.MODE_*), sent in HELLO; change it with send_mode().
 var handling_mode := P.MODE_REALISTIC
+## Garage tier of `bike_id` (1..4, 0 = unknown), rider level (0 = unknown) and
+## the P.TITLE_IDS index worn on the name tag. Sent in HELLO; later changes go
+## out with send_loadout() / send_player_info(). auto_wire_game fills them.
+var bike_tier := 0
+var rider_level := 0
+var rider_title := 0
+## Stable random player id (16 bytes) for the server's progression ledger;
+## empty / all zero = anonymous (nothing persisted). auto_wire_game loads it
+## from the save (section "net", key "player_id"), creating it on first use.
+var player_uid := PackedByteArray()
+## What the server last reported about this player id ({} before it did).
+var server_progression: Dictionary = {}
 var scoreboard: Array = []
 ## Rail spot records of the server's map: spot id (String) -> Array[MODE_COUNT]
 ## of { distance_m, distance_holder, xp, xp_holder } (null = no record in that mode).
@@ -131,8 +152,7 @@ var _wired := false
 var _garage: Node
 var _reject_text := ""
 var _transport_event := 0
-var _combo_start_ms := 0
-var _combo_stunts := 0
+var _progression: RiderProgression
 var _spot_paging := false          ## inside a paged SPOT_RECORDS table
 var _early_spots: Array[PackedByteArray] = []
 
@@ -219,8 +239,26 @@ func send_chat(text: String) -> void:
 	_send_reliable(NetMessages.encode_chat(text), P.CH_BULK)
 
 
-func send_combo_banked(score: int, cash: int, multiplier: float, stunts: int = 1, duration_s: float = 0.0) -> void:
-	_send_reliable(NetMessages.encode_combo_banked(score, cash, multiplier, stunts, duration_s, handling_mode), P.CH_EVENT)
+## Reports a banked combo for validation: the fields of StuntScorer's
+## combo_summary (xp, cash, duration, stunt_ids; `mode` < 0 = the current
+## handling mode). Ids outside P.STUNT_IDS make the server drop the report.
+func send_combo_banked(xp: int, cash: int, duration_s: float, stunt_ids: Array, mode: int = -1) -> void:
+	_send_reliable(NetMessages.encode_combo_banked(xp, cash, duration_s, handling_mode if mode < 0 else mode,
+			stunt_ids), P.CH_EVENT)
+
+
+## Name-tag data (rider level 0..50, P.TITLE_IDS index). Sent only on change.
+func send_player_info(level: int, title: int) -> void:
+	level = clampi(level, 0, P.MAX_LEVEL)
+	title = clampi(title, 0, P.TITLE_IDS.size() - 1)
+	if level == rider_level and title == rider_title:
+		return
+	rider_level = level
+	rider_title = title
+	if roster.has(my_id):
+		roster[my_id]["level"] = level
+		roster[my_id]["title"] = title
+	_send_reliable(NetMessages.encode_player_info(level, title), P.CH_EVENT)
 
 
 ## `time_ms`: the crossing instant on the server clock (server_time_ms() at
@@ -230,10 +268,12 @@ func send_gate_cross(venue: int, gate: int, time_ms: float) -> void:
 
 
 ## Tells everyone about a new bike / garage loadout.
-func send_loadout(p_bike_id: String, p_spec: Dictionary) -> void:
+func send_loadout(p_bike_id: String, p_spec: Dictionary, p_tier: int = -1) -> void:
 	bike_id = p_bike_id
 	spec = p_spec
-	_send_reliable(NetMessages.encode_loadout(bike_id, NetMessages.spec_to_json(spec)), P.CH_BULK)
+	if p_tier >= 0:
+		bike_tier = clampi(p_tier, 0, P.MAX_BIKE_TIER)
+	_send_reliable(NetMessages.encode_loadout(bike_id, NetMessages.spec_to_json(spec), bike_tier), P.CH_BULK)
 
 
 ## Lobby only, and only for the designated picker (am_picker()): choose the map.
@@ -387,7 +427,8 @@ func _on_transport_connected() -> void:
 		_wire_game()
 	var proto := protocol_override if protocol_override >= 0 else P.PROTOCOL_VERSION
 	var version := game_version_override if not game_version_override.is_empty() else P.game_version()
-	var hello := NetMessages.encode_hello(proto, version, role, player_name, bike_id, NetMessages.spec_to_json(spec), handling_mode)
+	var hello := NetMessages.encode_hello(proto, version, role, player_name, bike_id, NetMessages.spec_to_json(spec),
+			handling_mode, {"tier": bike_tier, "level": rider_level, "title": rider_title, "uid": player_uid})
 	hello.encode_u8(0, proto)
 	_count_out(hello.size())
 	_mp.send_bytes(hello, 1, P.MODE_RELIABLE, P.CH_EVENT)
@@ -564,6 +605,8 @@ func _on_packet(peer: int, data: PackedByteArray) -> void:
 			if not nt.is_empty():
 				if nt.kind != P.NOTICE_INFO:
 					_reject_text = nt.text
+				elif (nt.text as String).begins_with("Combo not counted"):
+					combo_refused.emit(nt.text)
 				notice.emit(nt.kind, nt.text)
 		P.MSG_MAP_CHANGED:
 			var mc := NetMessages.decode_map_changed(data)
@@ -614,6 +657,22 @@ func _on_packet(peer: int, data: PackedByteArray) -> void:
 				_spot_paging = paged and (int(sr.flags) & P.SPOT_FULL_END) == 0
 				if not _spot_paging:
 					spot_records_updated.emit(sr.records, paged)
+		P.MSG_PLAYER_INFO:
+			var pi := NetMessages.decode_player_info_s2c(data)
+			if pi.is_empty():
+				malformed_in += 1
+			else:
+				if roster.has(pi.id):
+					roster[pi.id]["level"] = pi.level
+					roster[pi.id]["title"] = pi.title
+				player_info_changed.emit(pi.id, pi.level, pi.title)
+		P.MSG_PROGRESSION:
+			var pg := NetMessages.decode_progression(data)
+			if pg.is_empty():
+				malformed_in += 1
+			else:
+				server_progression = pg
+				progression_received.emit(pg)
 		P.MSG_AGENT_CHUNKS:
 			var ac := NetMessages.decode_agent_chunks(data)
 			if not ac.is_empty():
@@ -638,12 +697,13 @@ func _on_welcome(data: PackedByteArray) -> void:
 	scoreboard = []
 	spot_table.clear()
 	_spot_paging = false
+	server_progression = {}
 	clock.seed(w.server_ms, Time.get_ticks_msec())
 	roster.clear()
 	for e: Dictionary in w.roster:
 		roster[e.id] = e
 	roster[my_id] = {"id": my_id, "role": role, "name": player_name, "bike_id": bike_id, "heat": 0,
-		"spec_hash": 0, "spec": spec, "mode": handling_mode}
+		"spec_hash": 0, "spec": spec, "mode": handling_mode, "level": rider_level, "title": rider_title}
 	_apply_world(w.world, w.server_ms)
 	_ping_timer = 0.0
 	_send_accum = 0.0
@@ -727,25 +787,23 @@ func _wire_game() -> void:
 		var sp: Variant = _garage.call(&"build_spec", StringName(bike_id))
 		if typeof(sp) == TYPE_DICTIONARY:
 			spec = sp
+		bike_tier = _garage_tier(bike_id)
 	elif spec.is_empty():
 		var bike := tree.get_first_node_in_group(&"player_bike")
 		if bike != null and bike.has_method(&"get_spec"):
 			spec = bike.call(&"get_spec")
 			bike_id = str(spec.get("name", "bike"))
+	_load_identity(tree)
 	if _wired:
 		return
 	_wired = true
+	# The banked combo summary (stunt ids, duration, mode, XP, cash) goes to the
+	# server for validation; combo_banked alone does not carry the stunt list.
 	var scorer := tree.get_first_node_in_group(&"stunt_scorer")
-	if scorer != null and scorer.has_signal(&"combo_banked"):
-		scorer.connect(&"combo_banked", _on_local_combo_banked)
-		# Length and stunt count of the running combo, for the report.
-		if scorer.has_signal(&"combo_started"):
-			scorer.connect(&"combo_started", func() -> void:
-				_combo_start_ms = Time.get_ticks_msec()
-				_combo_stunts = 0)
-		if scorer.has_signal(&"stunt_scored"):
-			scorer.connect(&"stunt_scored", func(_id: Variant = null, _points: Variant = null, _detail: Variant = null) -> void:
-				_combo_stunts += 1)
+	if scorer != null and scorer.has_signal(&"combo_summary"):
+		scorer.connect(&"combo_summary", _on_local_combo_summary)
+	if _progression != null and _progression.has_signal(&"changed"):
+		_progression.connect(&"changed", _on_local_progression_changed)
 	if _garage != null:
 		if _garage.has_signal(&"loadout_changed"):
 			_garage.connect(&"loadout_changed", _on_local_loadout_changed)
@@ -753,11 +811,52 @@ func _wire_game() -> void:
 			_garage.connect(&"active_bike_changed", _on_local_loadout_changed)
 
 
-func _on_local_combo_banked(cash: int, score: int, multiplier: float) -> void:
-	var duration := (Time.get_ticks_msec() - _combo_start_ms) * 0.001 if _combo_start_ms > 0 else 0.0
-	send_combo_banked(score, cash, multiplier, maxi(_combo_stunts, 1), duration)
-	_combo_start_ms = 0
-	_combo_stunts = 0
+func _on_local_combo_summary(summary: Dictionary) -> void:
+	var ids: Array = summary.get("stunt_ids", [])
+	if ids.is_empty():
+		return
+	var mode := handling_mode
+	match String(summary.get("mode", "")):
+		"realistic": mode = P.MODE_REALISTIC
+		"arcade": mode = P.MODE_ARCADE
+	send_combo_banked(int(summary.get("xp", 0)), int(summary.get("cash", 0)), float(summary.get("duration", 0.0)), ids, mode)
+
+
+# Rider level and the title worn, from the shared RiderProgression; the stable
+# player id from the save (created once: 16 random bytes, never an account).
+func _load_identity(tree: SceneTree) -> void:
+	if _progression == null:
+		_progression = RiderProgression.instance()
+	if _progression != null:
+		rider_level = clampi(int(_progression.level), 0, P.MAX_LEVEL)
+		rider_title = P.title_to_index(_progression.active_title_id)
+	if not player_uid.is_empty():
+		return
+	var save := tree.root.get_node_or_null(^"SaveGame")
+	if save == null or not save.has_method(&"get_section"):
+		return
+	var section: Dictionary = save.call(&"get_section", "net")
+	var hex := str(section.get("player_id", ""))
+	if PlayerProgressStore.hex_ok(hex):
+		player_uid = hex.hex_decode()
+	else:
+		player_uid = Crypto.new().generate_random_bytes(P.PLAYER_UID_BYTES)
+		section["player_id"] = player_uid.hex_encode()
+		save.call(&"set_section", "net", section)
+
+
+func _garage_tier(id: String) -> int:
+	if _garage == null or not (&"catalog" in _garage):
+		return 0
+	var cat: Variant = _garage.get(&"catalog")
+	if cat == null or not cat.has_method(&"has_bike") or not cat.call(&"has_bike", StringName(id)):
+		return 0
+	return clampi(int((cat.call(&"bike", StringName(id)) as Dictionary).get("tier", 0)), 0, P.MAX_BIKE_TIER)
+
+
+func _on_local_progression_changed() -> void:
+	if _progression != null and state == State.ONLINE:
+		send_player_info(int(_progression.level), P.title_to_index(_progression.active_title_id))
 
 
 func _on_local_loadout_changed(_id: Variant = null) -> void:
@@ -765,4 +864,4 @@ func _on_local_loadout_changed(_id: Variant = null) -> void:
 		return
 	var id := String(_garage.call(&"get_active_bike_id"))
 	var sp: Variant = _garage.call(&"build_spec", StringName(id))
-	send_loadout(id, sp if typeof(sp) == TYPE_DICTIONARY else {})
+	send_loadout(id, sp if typeof(sp) == TYPE_DICTIONARY else {}, _garage_tier(id))
