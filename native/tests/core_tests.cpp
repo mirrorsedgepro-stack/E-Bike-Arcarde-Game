@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "ebike/api.hpp"
@@ -44,8 +45,9 @@ struct TestGround : IGroundQuery {
     double grade = 0;                       // rise per metre travelled forward
     double whoop_amp = 0, whoop_len = 2.0, whoop_s0 = 0, whoop_s1 = 0;
     double ramp_s0 = 0, ramp_len = 0, ramp_slope = 0, ramp_blend = 0.6;   // kicker ramp, drop after the lip
+    double lip_s0 = 0, lip_len = 0, lip_h = 0;                            // square-edged kerb strip
 
-    bool is_plane() const { return whoop_amp == 0 && ramp_len == 0; }
+    bool is_plane() const { return whoop_amp == 0 && ramp_len == 0 && lip_len == 0; }
     double ramp_height() const {
         double b = ramp_blend * ramp_len;
         return ramp_slope * (ramp_len - b * 0.5);
@@ -59,6 +61,7 @@ struct TestGround : IGroundQuery {
             double u = s - ramp_s0, b = ramp_blend * ramp_len;      // quadratic lead-in, then constant slope
             h += u < b ? ramp_slope * u * u / (2.0 * b) : ramp_slope * (u - b * 0.5);
         }
+        if (lip_len > 0 && s > lip_s0 && s < lip_s0 + lip_len) h += lip_h;
         return h;
     }
     Surface surface_at(double /*x*/, double z) const {
@@ -172,6 +175,7 @@ const char* crash_name(CrashReason r) {
     case CrashReason::LoopOut: return "loopout";
     case CrashReason::Endo: return "endo";
     case CrashReason::Impact: return "impact";
+    case CrashReason::TrickBail: return "trickbail";
     }
     return "?";
 }
@@ -448,6 +452,9 @@ void test_wheelie() {
     {
         Rig r(make_preset(BikePreset::Apex60kW));
         r.place(v0);
+        // The test rider's PD below counts on closed-throttle regen to help
+        // bring the front down; regen tapers out above 95-98 % SoC (v2).
+        r.sim.set_state_of_charge(0.90);
         BikeInput in;
         in.power_map = PowerMap::Full;
         for (int i = 0; i < 480; ++i) { in.throttle = cruise_throttle(r.sim.telemetry(), v0); r.step(in); }
@@ -890,6 +897,7 @@ void test_powertrain() {
             Rig r(make_preset(BikePreset::LightEmoto6kW));
             const double v = 60 / 3.6;
             r.place(v);
+            r.sim.set_state_of_charge(0.90);        // a full pack takes no regen (v2)
             BikeInput in;
             in.regen_level = lv[k];
             for (int i = 0; i < 720; ++i) { in.throttle = cruise_throttle(r.sim.telemetry(), v); r.step(in); }
@@ -1073,11 +1081,591 @@ void test_misc() {
     }
 }
 
+
+// ================================================================== m =======
+// Phase-1 finding: from 70 km/h, front 0.6 + rear 0.2 unloaded and locked the
+// rear and the bike high-sided near 20 km/h. Root cause: the lean controller
+// was blind to the rear stepping out (see "steer into the slide" in
+// bike_sim.cpp). A short steer tap while braking is the disturbance that used
+// to trigger it; without any disturbance the run is perfectly symmetric.
+struct BrakeStab {
+    bool crashed = false, stopped = false;
+    CrashReason why = CrashReason::None;
+    double max_lean = 0, max_drift = 0, max_yaw = 0, stop_time = 0, dist = 0, rear_locked_s = 0, front_min_slip = 0, v_crash = 0;
+};
+BrakeStab run_brake_split(BikePreset p, Surface surf, double v0_kmh, double fb, double rb, double tap, bool host120 = false) {
+    Rig r(make_preset(p));
+    r.g.base = surf;
+    const double v0 = v0_kmh / 3.6;
+    r.place(v0);
+    // Regen (default level 1) is part of the finding: on a nearly unloaded
+    // rear wheel it adds to the rear brake and helps lock it. A full pack
+    // takes no regen (v2), so run with some charge used.
+    r.sim.set_state_of_charge(0.90);
+    BikeInput in;
+    for (int i = 0; i < 480; ++i) { in.throttle = cruise_throttle(r.sim.telemetry(), v0); r.step(in); }
+    in.throttle = 0; in.front_brake = fb; in.rear_brake = rb;
+    BrakeStab res;
+    const double t0 = r.t, s0 = r.dist();
+    while (r.t - t0 < 14.0) {
+        const double tt = r.t - t0;
+        in.steer = (tt > 0.3 && tt < 0.6) ? tap : 0.0;
+        double h = DT;
+        if (host120) { h = 1.0 / 120.0; r.sim.advance(h, 2, in, r.g, r.cs); r.t += h; }   // as the Godot host steps it
+        else r.step(in);
+        const BikeTelemetry& t = r.sim.telemetry();
+        res.max_lean = std::fmax(res.max_lean, std::fabs(t.lean_angle));
+        if (t.speed > 2.0) res.max_drift = std::fmax(res.max_drift, std::fabs(t.drift_angle));
+        if (t.speed > 5.0) res.max_yaw = std::fmax(res.max_yaw, std::fabs(t.yaw_rate));     // at speed: a snap, not the last metre
+        res.front_min_slip = std::fmin(res.front_min_slip, t.wheel[0].slip_ratio);
+        if (t.wheel[1].locked) res.rear_locked_s += h;
+        if (t.crashed) { res.crashed = true; res.why = t.crash_reason; res.v_crash = t.speed; break; }
+        if (t.speed < 0.1) { res.stopped = true; break; }
+    }
+    res.stop_time = r.t - t0;
+    res.dist = r.dist() - s0;
+    return res;
+}
+void test_brake_stability() {
+    std::printf("\n[m] braking stability (steer tap while braking, down to a full stop)\n");
+    // the reported case
+    for (BikePreset p : {BikePreset::LightEmoto6kW, BikePreset::Apex60kW}) {
+        for (bool host : {false, true}) {
+            BrakeStab b = run_brake_split(p, Surface::DryAsphalt, 70, 0.6, 0.2, 0.2, host);
+            std::printf("    %-16s 70 km/h F0.6 R0.2 tap 0.2 %s: stop %.2f s / %.1f m, rear locked %.2f s, max lean %.1f, drift %.1f deg, yaw %.2f rad/s, front slip min %.2f, crash=%s\n",
+                        make_preset(p).name, host ? "(120 Hz x2)" : "(240 Hz)   ", b.stop_time, b.dist, b.rear_locked_s, b.max_lean / kDeg,
+                        b.max_drift / kDeg, b.max_yaw, b.front_min_slip, crash_name(b.why));
+            CHECK(!b.crashed && b.stopped, "reported case crashed (%s at %.0f km/h) or did not stop", crash_name(b.why), kmh(b.v_crash));
+            CHECK(b.rear_locked_s > 0.5, "the rear should still unload and lock here (%.2f s)", b.rear_locked_s);
+            CHECK(b.max_lean < 15 * kDeg && b.max_drift < 15 * kDeg, "lean %.1f / drift %.1f deg", b.max_lean / kDeg, b.max_drift / kDeg);
+            CHECK(b.front_min_slip > -0.5, "front wheel locked (slip %.2f)", b.front_min_slip);
+        }
+    }
+    // front/rear splits, all bikes, dry asphalt
+    const double splits[][2] = {{0.6, 0.2}, {0.5, 0.5}, {0.3, 0.7}, {0.4, 0.0}, {0.6, 0.6}, {0.2, 1.0}};
+    std::printf("    %-18s", "dry 70 km/h");
+    for (const auto& sp : splits) std::printf("  F%.1f/R%.1f     ", sp[0], sp[1]);
+    std::printf("  (worst of tap +0.2 / -0.5: max lean / max drift, deg)\n");
+    for (BikePreset p : kPresets) {
+        std::printf("    %-18s", make_preset(p).name);
+        for (const auto& sp : splits) {
+            double lean = 0, drift = 0;
+            for (double tap : {0.2, -0.5}) {
+                BrakeStab b = run_brake_split(p, Surface::DryAsphalt, 70, sp[0], sp[1], tap);
+                lean = std::fmax(lean, b.max_lean); drift = std::fmax(drift, b.max_drift);
+                CHECK(!b.crashed, "%s F%.1f R%.1f tap %.1f: %s at %.0f km/h", make_preset(p).name, sp[0], sp[1], tap, crash_name(b.why), kmh(b.v_crash));
+                CHECK(b.stopped, "%s F%.1f R%.1f tap %.1f: did not stop (%.1f s)", make_preset(p).name, sp[0], sp[1], tap, b.stop_time);
+                CHECK(b.max_lean < 20 * kDeg && b.max_drift < 35 * kDeg, "%s F%.1f R%.1f tap %.1f: lean %.1f drift %.1f", make_preset(p).name,
+                      sp[0], sp[1], tap, b.max_lean / kDeg, b.max_drift / kDeg);
+            }
+            std::printf("  %5.1f / %-5.1f  ", lean / kDeg, drift / kDeg);
+        }
+        std::printf("\n");
+    }
+    // moderate braking on low grip (a locked FRONT on wet/gravel still falls: no ABS)
+    for (BikePreset p : kPresets) {
+        for (Surface sf : {Surface::WetAsphalt, Surface::Gravel}) {
+            for (const auto& sp : {std::pair<double, double>{0.3, 0.2}, std::pair<double, double>{0.25, 0.6}}) {
+                BrakeStab b = run_brake_split(p, sf, 60, sp.first, sp.second, 0.2);
+                CHECK(!b.crashed && b.stopped, "%s on %s F%.2f R%.2f: %s", make_preset(p).name, surface_params(sf).name, sp.first, sp.second, crash_name(b.why));
+            }
+        }
+    }
+    // full rear lock at 50 km/h, straight: the rear slides and steps out
+    // progressively, the bike stays up and stops
+    std::printf("    full rear lock from 50 km/h (tap 0.2 / 0.5): rear locked s, max lean, max drift (deg), max yaw rate above 18 km/h\n");
+    for (BikePreset p : kPresets) {
+        std::printf("    %-18s", make_preset(p).name);
+        for (Surface sf : {Surface::DryAsphalt, Surface::WetAsphalt, Surface::Gravel}) {
+            BrakeStab w;
+            for (double tap : {0.2, 0.5}) {
+                BrakeStab b = run_brake_split(p, sf, 50, 0.0, 1.0, tap);
+                CHECK(!b.crashed && b.stopped, "%s rear lock on %s tap %.1f: %s at %.0f km/h", make_preset(p).name, surface_params(sf).name, tap,
+                      crash_name(b.why), kmh(b.v_crash));
+                CHECK(b.max_lean < 30 * kDeg, "%s rear lock on %s: lean %.1f", make_preset(p).name, surface_params(sf).name, b.max_lean / kDeg);
+                CHECK(b.max_yaw < 2.0, "%s rear lock on %s: snapped round at %.2f rad/s", make_preset(p).name, surface_params(sf).name, b.max_yaw);
+                if (sf != Surface::DryAsphalt || p != BikePreset::DiyHub1000W)
+                    CHECK(b.rear_locked_s > 0.5, "%s on %s: rear never locked (%.2f s)", make_preset(p).name, surface_params(sf).name, b.rear_locked_s);
+                w.rear_locked_s = std::fmax(w.rear_locked_s, b.rear_locked_s); w.max_lean = std::fmax(w.max_lean, b.max_lean);
+                w.max_drift = std::fmax(w.max_drift, b.max_drift); w.max_yaw = std::fmax(w.max_yaw, b.max_yaw);
+            }
+            std::printf(" | %-11s %.1f s %4.1f %4.1f %.2f", surface_params(sf).name, w.rear_locked_s, w.max_lean / kDeg, w.max_drift / kDeg, w.max_yaw);
+        }
+        std::printf("\n");
+    }
+}
+
+// ================================================================== n =======
+struct TrickResult {
+    bool crashed = false;
+    CrashReason why = CrashReason::None;
+    double air = 0, impact = 0, impact_at_crash = 0, max_lean = 0, max_lean_rate = 0, t_crash_after_td = -1;
+    int landings = 0, bottoms = 0, crashes = 0;
+};
+// Kicker jump; limbs come off `t_off` s into the flight and go back on
+// `t_on_before` >= 0 ... never (-1) / stay off until 0.6 s after touchdown.
+TrickResult run_trick(BikePreset p, double feet, double hands, bool back_on_in_time = false, bool crash_detection = true,
+                      double v = 30 / 3.6, double ramp_len = 3.0, double slope = 0.25) {
+    SimConfig cfg;
+    cfg.crash_detection = crash_detection;
+    Rig r(make_preset(p), cfg);
+    r.g.ramp_s0 = 30; r.g.ramp_len = ramp_len; r.g.ramp_slope = slope;
+    r.place(v);
+    BikeInput in;
+    in.regen_level = 0;
+    TrickResult res;
+    double t_td = -1;
+    bool flown = false;
+    while (r.t < 12) {
+        const BikeTelemetry& t0 = r.sim.telemetry();
+        in.throttle = t0.airborne ? 0.0 : cruise_throttle(t0, v);
+        const bool was_air = t0.airborne;
+        bool off = was_air ? (t0.air_time > 0.06 && !(back_on_in_time && t0.air_time > 0.18)) : (t_td > 0 && r.t - t_td < 0.6 && !back_on_in_time);
+        in.feet_off = off ? feet : 0.0;
+        in.hands_off = off ? hands : 0.0;
+        const BikeTelemetry& t = r.step(in);
+        if (t.airborne) { flown = true; res.air = std::fmax(res.air, t.air_time); }
+        if (was_air && !t.airborne && t_td < 0) t_td = r.t;
+        res.impact = std::fmax(res.impact, t.landing_impact);
+        if (t_td > 0) {
+            res.max_lean = std::fmax(res.max_lean, std::fabs(t.lean_angle));
+            res.max_lean_rate = std::fmax(res.max_lean_rate, std::fabs(r.cs.ang_vel.z));   // heading ~ -z
+        }
+        if (t.crashed && !res.crashed) { res.crashed = true; res.why = t.crash_reason; res.impact_at_crash = t.landing_impact; res.t_crash_after_td = r.t - t_td; }
+        if (res.crashed && r.t - t_td > 1.0) break;
+        if (flown && t_td > 0 && r.t - t_td > 3.0) break;
+    }
+    const BikeTelemetry& t = r.sim.telemetry();
+    res.landings = t.landing_count; res.bottoms = t.bottom_out_count; res.crashes = t.crash_count;
+    return res;
+}
+void test_flight_and_tricks() {
+    std::printf("\n[n] flight bookkeeping, counters, trick landings (feet_off / hands_off)\n");
+    // --- wheels skipping over a 2 cm kerb, or both wheels hopping for a few
+    //     tens of ms over bumps spaced to hit them together, are not flights
+    struct Skip { BikePreset p; int kind; double amp, v_kmh; };   // kind 0 = kerb, 1 = in-phase bumps (crest height 2 * amp)
+    const Skip skips[] = {{BikePreset::DiyHub1000W, 0, 0.02, 45},   {BikePreset::LightEmoto6kW, 0, 0.02, 45},
+                          {BikePreset::DiyHub1000W, 1, 0.02, 45},   {BikePreset::LightEmoto6kW, 1, 0.02, 45},
+                          {BikePreset::LightEmoto6kW, 1, 0.01, 30}, {BikePreset::LightEmoto6kW, 1, 0.03, 30}};
+    for (const Skip& sk : skips) {
+        Rig r(make_preset(sk.p));
+        if (sk.kind == 0) { r.g.lip_s0 = 30; r.g.lip_len = 0.5; r.g.lip_h = sk.amp; }
+        else { r.g.whoop_amp = sk.amp; r.g.whoop_len = 0.5 * r.spec.geo.wheelbase; r.g.whoop_s0 = 30; r.g.whoop_s1 = 30 + 12 * r.g.whoop_len; }
+        const double v = sk.v_kmh / 3.6;
+        r.place(v);
+        BikeInput in;
+        int raw = 0, air = 0, raw_run = 0, raw_run_max = 0, one_wheel = 0;
+        double at_max = 0, impact = 0;
+        while (r.dist() < 80 && r.t < 30) {
+            in.throttle = cruise_throttle(r.sim.telemetry(), v);
+            const BikeTelemetry& t = r.step(in);
+            const bool unloaded = !t.wheel[0].grounded && !t.wheel[1].grounded;
+            raw += unloaded; air += t.airborne;
+            one_wheel += t.wheel[0].grounded != t.wheel[1].grounded;
+            raw_run = unloaded ? raw_run + 1 : 0;
+            raw_run_max = raw_run > raw_run_max ? raw_run : raw_run_max;
+            at_max = std::fmax(at_max, t.air_time);
+            impact = std::fmax(impact, t.landing_impact);
+        }
+        const BikeTelemetry& t = r.sim.telemetry();
+        std::printf("    %-16s %s %2.0f mm at %2.0f km/h: one wheel unloaded %3d ticks, both %3d ticks (longest %2.0f ms) -> airborne ticks %2d, landings %d\n",
+                    r.spec.name, sk.kind == 0 ? "kerb " : "bumps", (sk.kind == 0 ? 1 : 2) * sk.amp * 1000, sk.v_kmh, one_wheel, raw, raw_run_max * DT * 1000,
+                    air, t.landing_count);
+        CHECK(one_wheel > 0, "the obstacle should at least unload a wheel");
+        if (sk.kind == 1) CHECK(raw > 0, "in-phase bumps should unload both wheels at times");
+        if (raw_run_max * DT < 0.039) {
+            CHECK(air == 0 && at_max == 0, "skipping wheels flagged airborne for %d ticks", air);
+        } else {
+            CHECK(air > 0 && air < raw && at_max >= 0.04, "a %.0f ms hop should read airborne, minus the debounce", raw_run_max * DT * 1000);
+            CHECK(raw_run_max * DT < 0.1, "test terrain is meant to give hops shorter than a landing (%.0f ms)", raw_run_max * DT * 1000);
+        }
+        CHECK(t.landing_count == 0 && impact == 0, "hops under 0.1 s counted as a landing (%d, impact %.2f)", t.landing_count, impact);
+        CHECK(!t.crashed, "crashed");
+    }
+    // --- a real jump: one landing, air_time from lift-off, ground_time, wheel_speed
+    {
+        Rig r(make_preset(BikePreset::LightEmoto6kW));
+        r.g.ramp_s0 = 30; r.g.ramp_len = 3.0; r.g.ramp_slope = 0.25;
+        const double v = 30 / 3.6;
+        r.place(v);
+        BikeInput in;
+        in.regen_level = 0;
+        double raw_t = 0, air_first = -1, air_last = 0, raw_at_td = 0, t_td = -1, gt_err = 0, impact_peak = 0, ws_err = 0;
+        int air_edges = 0, land_edges = 0;
+        bool prev_air = false, gt_zero_in_air = true;
+        while (r.t < 9) {
+            const BikeTelemetry& t0 = r.sim.telemetry();
+            in.throttle = t0.airborne ? 0.0 : cruise_throttle(t0, v);
+            const BikeTelemetry& t = r.step(in);
+            const bool unloaded = !t.wheel[0].grounded && !t.wheel[1].grounded;
+            raw_t = unloaded ? raw_t + DT : 0;
+            if (t.airborne && !prev_air) { ++air_edges; if (air_first < 0) air_first = t.air_time; }
+            if (t.airborne) { air_last = t.air_time; raw_at_td = raw_t; gt_zero_in_air = gt_zero_in_air && t.ground_time == 0; }
+            if (!t.airborne && prev_air) { ++land_edges; if (t_td < 0) t_td = r.t; }
+            if (t_td > 0 && !t.airborne) gt_err = std::fmax(gt_err, std::fabs(t.ground_time - (r.t - t_td)));
+            if (t_td < 0 && !t.airborne) CHECK(t.air_time == 0, "air_time %.3f on the ground", t.air_time);
+            impact_peak = std::fmax(impact_peak, t.landing_impact);
+            for (int w = 0; w < 2; ++w)
+                ws_err = std::fmax(ws_err, std::fabs(t.wheel[w].wheel_speed - t.wheel[w].spin * r.spec.wheel[w].radius));
+            prev_air = t.airborne;
+        }
+        const BikeTelemetry& t = r.sim.telemetry();
+        std::printf("    jump: airborne edges %d, first airborne air_time %.3f s, flight %.3f s (raw %.3f), landings %d, impact peak %.2f m/s, ground_time %.2f s, rear wheel_speed %.2f vs v %.2f m/s\n",
+                    air_edges, air_first, air_last, raw_at_td, t.landing_count, impact_peak, t.ground_time, t.wheel[1].wheel_speed, t.forward_speed);
+        CHECK(air_edges == 1 && land_edges == 1 && t.landing_count == 1, "one jump gave %d airborne edges, %d landings (count %d)", air_edges, land_edges, t.landing_count);
+        CHECK(air_first >= 0.04 && air_first < 0.05, "airborne should turn true 40 ms after lift-off with air_time already counted (%.3f)", air_first);
+        CHECK(std::fabs(air_last - raw_at_td) < 1.5 * DT && air_last > 0.3, "air_time %.3f vs raw flight %.3f", air_last, raw_at_td);
+        CHECK(gt_zero_in_air && gt_err < 1.5 * DT, "ground_time off by %.3f s", gt_err);
+        CHECK(impact_peak > 1.0, "landing impact %.2f", impact_peak);
+        CHECK(ws_err < 1e-9 && std::fabs(t.wheel[1].wheel_speed - t.forward_speed) < 0.05 * t.forward_speed, "wheel_speed");
+        CHECK(t.crash_count == 0 && !t.crashed, "clean jump crashed");
+        // counters are monotonic across reset()
+        const int lc = t.landing_count;
+        r.place(v);
+        CHECK(r.sim.telemetry().landing_count == lc && r.sim.telemetry().ground_time == 0, "reset() rewound the counters");
+    }
+    // --- trick landings
+    struct Case { const char* name; double feet, hands; bool back_on; };
+    const Case cases[] = {{"clean", 0, 0, false},           {"feet 0.4", 0.4, 0, false},       {"feet 0.6", 0.6, 0, false},
+                          {"feet 1.0", 1.0, 0, false},      {"hands 0.4", 0, 0.4, false},      {"hands 1.0", 0, 1.0, false},
+                          {"superman 1/1", 1.0, 1.0, false}, {"feet 1.0, back on", 1.0, 0, true}, {"hands 1.0, back on", 0, 1.0, true}};
+    TrickResult res[9];
+    std::printf("    light e-moto off the 3 m kicker (flat landing):\n");
+    for (int k = 0; k < 9; ++k) {
+        res[k] = run_trick(BikePreset::LightEmoto6kW, cases[k].feet, cases[k].hands, cases[k].back_on);
+        std::printf("      %-20s impact %.2f m/s, max lean %5.2f deg, roll rate %.2f rad/s after touchdown, crash=%s%s\n", cases[k].name,
+                    res[k].crashed ? res[k].impact_at_crash : res[k].impact, res[k].max_lean / kDeg, res[k].max_lean_rate, crash_name(res[k].why),
+                    res[k].crashed ? (res[k].t_crash_after_td < 0.02 ? " (first wheel)" : " (second wheel)") : "");
+        CHECK(res[k].landings >= 1 && res[k].air > 0.25, "%s: no flight", cases[k].name);
+    }
+    CHECK(!res[0].crashed, "clean landing crashed (%s)", crash_name(res[0].why));
+    CHECK(!res[1].crashed && !res[2].crashed, "partial feet-off landing should be survivable at this impact");
+    CHECK(res[2].max_lean_rate > res[0].max_lean_rate + 0.3 && res[2].max_lean > res[0].max_lean + 1.0 * kDeg,
+          "feet-off landing should destabilise the bike: roll rate %.2f vs %.2f, lean %.2f vs %.2f deg", res[2].max_lean_rate,
+          res[0].max_lean_rate, res[2].max_lean / kDeg, res[0].max_lean / kDeg);
+    CHECK(res[2].max_lean > res[1].max_lean, "kick should grow with feet_off");
+    CHECK(res[3].crashed && res[3].why == CrashReason::TrickBail && res[3].crashes == 1, "feet fully off should bail, got %s", crash_name(res[3].why));
+    CHECK(!res[4].crashed, "hands 0.4 should not bail");
+    CHECK(res[5].crashed && res[5].why == CrashReason::TrickBail, "hands fully off should bail, got %s", crash_name(res[5].why));
+    CHECK(res[5].impact_at_crash < res[3].impact_at_crash - 0.5, "hands-off should bail at a lower impact than feet-off (%.2f vs %.2f)",
+          res[5].impact_at_crash, res[3].impact_at_crash);
+    CHECK(res[6].crashed && res[6].why == CrashReason::TrickBail, "superman landing should bail");
+    CHECK(!res[7].crashed && !res[8].crashed, "limbs back on before touchdown must be a clean landing");
+    {
+        TrickResult off = run_trick(BikePreset::LightEmoto6kW, 1.0, 1.0, false, false);
+        CHECK(!off.crashed && off.crashes == 0, "crash_detection=false must not bail");
+        // clear_crash(): telemetry reads clean at once, the counter keeps its value
+        Rig rc(make_preset(BikePreset::LightEmoto6kW));
+        rc.g.ramp_s0 = 30; rc.g.ramp_len = 3.0; rc.g.ramp_slope = 0.25;
+        rc.place(30 / 3.6);
+        BikeInput bi;
+        bi.hands_off = 1;
+        int landings_at_crash = -1;
+        while (rc.t < 12) {
+            bi.throttle = rc.sim.telemetry().airborne ? 0.0 : cruise_throttle(rc.sim.telemetry(), 30 / 3.6);
+            const BikeTelemetry& t = rc.step(bi);
+            if (t.crashed && landings_at_crash < 0) landings_at_crash = t.landing_count;
+        }
+        const BikeTelemetry& tc = rc.sim.telemetry();
+        CHECK(tc.crashed && tc.crash_reason == CrashReason::TrickBail && tc.crash_count == 1, "hands-off jump should bail once");
+        CHECK(tc.landing_count == landings_at_crash && landings_at_crash == 1, "a crashed bike tumbling counted landings (%d -> %d)", landings_at_crash, tc.landing_count);
+        rc.sim.clear_crash();
+        CHECK(!tc.crashed && tc.crash_reason == CrashReason::None && tc.crash_count == 1, "clear_crash() telemetry");
+        // short hops are not trick landings: feet off over the 2 cm kerb must not bail
+        Rig r(make_preset(BikePreset::LightEmoto6kW));
+        r.g.lip_s0 = 30; r.g.lip_len = 0.5; r.g.lip_h = 0.02;
+        r.place(45 / 3.6);
+        BikeInput in;
+        in.feet_off = 1; in.hands_off = 0.6;
+        while (r.dist() < 60 && r.t < 20) { in.throttle = cruise_throttle(r.sim.telemetry(), 45 / 3.6); r.step(in); }
+        CHECK(!r.sim.telemetry().crashed, "feet off over a kerb crashed (%s)", crash_name(r.sim.telemetry().crash_reason));
+    }
+    // --- big hit: bottom-out counter
+    {
+        TrickResult h = run_trick(BikePreset::DiyHub1000W, 0, 0, false, true, 36 / 3.6, 5.0, 0.36);
+        std::printf("    hard landing (diy): impact %.2f m/s, bottom_out_count %d, landings %d, crash=%s\n", h.impact, h.bottoms, h.landings, crash_name(h.why));
+        CHECK(h.bottoms >= 1 && h.bottoms <= 8, "bottom_out_count %d", h.bottoms);
+        CHECK(h.landings == 1, "hard landing counted %d times", h.landings);
+    }
+    // --- feet off the pegs: no preload authority, less roll authority
+    {
+        double swing[2];
+        for (int k = 0; k < 2; ++k) {
+            Rig r(make_preset(BikePreset::LightEmoto6kW));
+            r.place(20 / 3.6);
+            BikeInput in;
+            in.feet_off = k;
+            for (int i = 0; i < 480; ++i) { in.throttle = cruise_throttle(r.sim.telemetry(), 20 / 3.6); r.step(in); }
+            double lo = 1e9, hi = 0;
+            for (int i = 0; i < 360; ++i) {
+                in.crouch = i < 96 ? 1.0 : 0.0;
+                in.throttle = cruise_throttle(r.sim.telemetry(), 20 / 3.6);
+                const BikeTelemetry& t = r.step(in);
+                const double load = t.wheel[0].load + t.wheel[1].load;
+                lo = std::fmin(lo, load); hi = std::fmax(hi, load);
+            }
+            swing[k] = hi - lo;
+        }
+        std::printf("    preload hop: wheel-load swing %.0f N feet on, %.0f N feet off\n", swing[0], swing[1]);
+        CHECK(swing[1] < 0.4 * swing[0], "feet off should take most of the preload away (%.0f vs %.0f N)", swing[1], swing[0]);
+    }
+    // --- hands off the bars: the stick no longer steers; hands half off still does
+    {
+        double lean[3];
+        const double hands[3] = {0.0, 0.5, 1.0};
+        bool crashed = false;
+        for (int k = 0; k < 3; ++k) {
+            Rig r(make_preset(BikePreset::LightEmoto6kW));
+            const double v = 40 / 3.6;
+            r.place(v);
+            BikeInput in;
+            for (int i = 0; i < 480; ++i) { in.throttle = cruise_throttle(r.sim.telemetry(), v); r.step(in); }
+            in.hands_off = hands[k];
+            in.steer = 0.6;
+            for (int i = 0; i < 240; ++i) { in.throttle = cruise_throttle(r.sim.telemetry(), v); r.step(in); }
+            lean[k] = r.sim.telemetry().lean_angle;
+            crashed = crashed || r.sim.telemetry().crashed;
+        }
+        std::printf("    stick 0.6 for 1 s at 40 km/h: lean %.1f deg hands on, %.1f half off, %.2f hands off\n", lean[0] / kDeg, lean[1] / kDeg, lean[2] / kDeg);
+        CHECK(!crashed, "crashed");
+        CHECK(lean[0] > 15 * kDeg && lean[1] > 10 * kDeg && lean[1] < lean[0], "steering authority with hands on / half off");
+        CHECK(std::fabs(lean[2]) < 1.0 * kDeg, "hands off should leave the bars free (lean %.2f deg)", lean[2] / kDeg);
+    }
+}
+
+// ================================================================== o =======
+struct SlideResult { bool crashed = false; CrashReason why = CrashReason::None; double max_lean = 0, max_drift = 0, t_crash = -1, v_end = 0; };
+// Corner at `stick`, then break the rear loose for `dur` s: mode 0 = rear brake
+// locked, 1 = full throttle. leg = BikeInput::leg_out while cornering.
+SlideResult run_slide(BikePreset p, Surface surf, double stick, int mode, double dur, double leg) {
+    Rig r(make_preset(p));
+    r.g.base = surf;
+    const double v = 40 / 3.6;
+    r.place(v);
+    r.sim.set_state_of_charge(0.9);
+    BikeInput in;
+    in.power_map = PowerMap::Full;
+    SlideResult res;
+    while (r.t < 12) {
+        const BikeTelemetry& t0 = r.sim.telemetry();
+        in.throttle = cruise_throttle(t0, v);
+        in.steer = r.t > 2.0 ? stick : 0.0;
+        in.leg_out = r.t > 2.0 ? leg : 0.0;
+        in.rear_brake = 0;
+        if (r.t > 5.0 && r.t < 5.0 + dur) {
+            if (mode == 0) { in.rear_brake = 1.0; in.throttle = 0; } else in.throttle = 1.0;
+        }
+        const BikeTelemetry& t = r.step(in);
+        if (r.t > 5.0) {
+            res.max_lean = std::fmax(res.max_lean, std::fabs(t.lean_angle));
+            if (t.speed > 2.0) res.max_drift = std::fmax(res.max_drift, std::fabs(t.drift_angle));
+        }
+        if (t.crashed) { res.crashed = true; res.why = t.crash_reason; res.t_crash = r.t - 5.0; break; }
+    }
+    res.v_end = r.sim.telemetry().forward_speed;
+    return res;
+}
+void test_leg_out() {
+    std::printf("\n[o] leg-out cornering (flat-track slide: corner at 40 km/h, stick 0.8, then break the rear loose)\n");
+    struct Case { BikePreset p; Surface s; int mode; double dur; };
+    const Case cases[] = {{BikePreset::LightEmoto6kW, Surface::Gravel, 0, 2.0},   {BikePreset::LightEmoto6kW, Surface::Gravel, 0, 0.5},
+                          {BikePreset::LightEmoto6kW, Surface::Hardpack, 0, 2.0}, {BikePreset::Emoto20kW, Surface::Hardpack, 0, 2.0},
+                          {BikePreset::Emoto20kW, Surface::Hardpack, 1, 1.0},     {BikePreset::Emoto20kW, Surface::Gravel, 0, 0.5}};
+    int saved = 0, n = 0;
+    for (const Case& c : cases) {
+        SlideResult a = run_slide(c.p, c.s, 0.8, c.mode, c.dur, 0.0), b = run_slide(c.p, c.s, 0.8, c.mode, c.dur, 1.0);
+        std::printf("    %-16s %-9s %s %.1f s | no leg: crash=%-8s max lean %4.1f drift %4.1f deg | leg out: crash=%-8s max lean %4.1f drift %4.1f deg\n",
+                    make_preset(c.p).name, surface_params(c.s).name, c.mode == 0 ? "rear lock" : "throttle ", c.dur, crash_name(a.why), a.max_lean / kDeg,
+                    a.max_drift / kDeg, crash_name(b.why), b.max_lean / kDeg, b.max_drift / kDeg);
+        CHECK(!b.crashed, "leg-out slide crashed (%s)", crash_name(b.why));
+        CHECK(b.max_drift < 45 * kDeg && b.max_lean < 45 * kDeg, "leg-out slide got away: lean %.1f drift %.1f", b.max_lean / kDeg, b.max_drift / kDeg);
+        CHECK(b.max_drift > 8 * kDeg, "this is supposed to be a slide (drift %.1f deg)", b.max_drift / kDeg);
+        CHECK(b.max_drift < a.max_drift || a.crashed, "leg out should not slide wider than no leg");
+        saved += (a.crashed || a.max_drift > 60 * kDeg) && !b.crashed;
+        ++n;
+    }
+    std::printf("    leg out turned %d of %d crashes / spins into a held slide\n", saved, n);
+    CHECK(saved >= 4, "leg-out should make these slides recoverable (%d of %d)", saved, n);
+    // the wrong leg does nothing for you
+    {
+        SlideResult w = run_slide(BikePreset::LightEmoto6kW, Surface::Gravel, 0.8, 0, 2.0, -1.0);
+        std::printf("    outside leg out instead: crash=%s, drift %.1f deg\n", crash_name(w.why), w.max_drift / kDeg);
+        CHECK(w.crashed || w.max_drift > 60 * kDeg, "the outside leg should not act as an outrigger");
+    }
+    // upright riding and ordinary grippy cornering are not affected
+    {
+        double v_end[2], lean_max[2] = {0, 0}, x_end[2];
+        for (int k = 0; k < 2; ++k) {
+            Rig r(make_preset(BikePreset::LightEmoto6kW));
+            r.g.base = Surface::Gravel;
+            const double v = 40 / 3.6;
+            r.place(v);
+            BikeInput in;
+            in.leg_out = k;
+            for (int i = 0; i < 240 * 8; ++i) {
+                in.throttle = cruise_throttle(r.sim.telemetry(), v);
+                const BikeTelemetry& t = r.step(in);
+                lean_max[k] = std::fmax(lean_max[k], std::fabs(t.lean_angle));
+            }
+            v_end[k] = r.sim.telemetry().forward_speed; x_end[k] = r.cs.pos.x;
+            CHECK(!r.sim.telemetry().crashed, "crashed riding straight with a leg out");
+        }
+        std::printf("    straight on gravel 8 s: leg out max lean %.2f deg, sideways drift %.2f m, speed %.2f vs %.2f m/s\n", lean_max[1] / kDeg,
+                    x_end[1] - x_end[0], v_end[1], v_end[0]);
+        CHECK(lean_max[1] < 3 * kDeg, "leg out upright leans the bike %.2f deg", lean_max[1] / kDeg);
+        CHECK(std::fabs(v_end[1] - v_end[0]) < 0.1, "leg out upright changed the speed");
+        CornerResult c[2];
+        for (int k = 0; k < 2; ++k) {
+            Rig r(make_preset(BikePreset::LightEmoto6kW));
+            const double v = 40 / 3.6;
+            r.place(v);
+            BikeInput in;
+            double lsum = 0, asum = 0;
+            int m = 0;
+            for (int i = 0; i < 240 * 10; ++i) {
+                in.throttle = cruise_throttle(r.sim.telemetry(), v);
+                in.steer = i > 240 ? 0.5 : 0.0;
+                in.leg_out = i > 240 ? k : 0;
+                const BikeTelemetry& t = r.step(in);
+                if (i > 240 * 7) { lsum += t.lean_angle; asum += t.forward_speed * t.yaw_rate; ++m; }
+            }
+            c[k].lean = lsum / m; c[k].alat = asum / m; c[k].crashed = r.sim.telemetry().crashed;
+        }
+        std::printf("    dry asphalt, stick 0.5: lean %.2f / lateral %.3f g without, %.2f / %.3f g with the leg out\n", c[0].lean / kDeg, c[0].alat / G,
+                    c[1].lean / kDeg, c[1].alat / G);
+        CHECK(!c[0].crashed && !c[1].crashed, "crashed");
+        CHECK(std::fabs(c[1].alat - c[0].alat) < 0.08 * c[0].alat && std::fabs(c[1].lean - c[0].lean) < 2.0 * kDeg,
+              "leg out changed grippy cornering: %.3f vs %.3f g", c[1].alat / G, c[0].alat / G);
+    }
+}
+
+// ================================================================== p =======
+void test_regen_thermal() {
+    std::printf("\n[p] regen gating, SoC taper, temperature norms, brake fade\n");
+    // --- regen must not act in the air (closed throttle used to pitch the nose down)
+    {
+        double dq[2] = {0, 0}, tq_air[2] = {0, 0}, i_air[2] = {0, 0}, t_back = -1;
+        for (int k = 0; k < 2; ++k) {
+            Rig r(make_preset(BikePreset::LightEmoto6kW));
+            r.g.ramp_s0 = 30; r.g.ramp_len = 3.0; r.g.ramp_slope = 0.25;
+            const double v = 40 / 3.6;
+            r.place(v);
+            r.sim.set_state_of_charge(0.80);
+            BikeInput in;
+            in.regen_level = k == 0 ? 0 : 3;
+            double q0 = 0, t_air0 = -1, t_rear_td = -1;
+            bool measured = false, was_rear = true, flown = false;
+            while (r.t < 9) {
+                const BikeTelemetry& t0 = r.sim.telemetry();
+                in.throttle = (r.dist() > 29.0) ? 0.0 : cruise_throttle(t0, v);      // roll off before the lip, stay closed
+                const BikeTelemetry& t = r.step(in);
+                if (t.airborne) {
+                    flown = true;
+                    if (t_air0 < 0) { t_air0 = r.t; q0 = r.cs.ang_vel.x; }
+                    if (!measured && r.t - t_air0 >= 0.20) { dq[k] = r.cs.ang_vel.x - q0; measured = true; }
+                    tq_air[k] = std::fmax(tq_air[k], std::fabs(t.wheel_torque));
+                    i_air[k] = std::fmin(i_air[k], t.battery_current);
+                }
+                if (flown && t.wheel[1].grounded && !was_rear && t_rear_td < 0 && !t.airborne) t_rear_td = r.t;
+                if (k == 1 && t_rear_td > 0 && t_back < 0 && t.battery_current < -20.0) t_back = r.t - t_rear_td;
+                was_rear = t.wheel[1].grounded;
+            }
+            CHECK(flown && measured, "no flight");
+        }
+        std::printf("    closed throttle off a kicker: d(pitch rate) %+.3f rad/s regen 0, %+.3f regen 3; in-air wheel torque %.2f N m, battery %.2f A; regen back to 20 A %.2f s after rear touchdown\n",
+                    dq[0], dq[1], tq_air[1], i_air[1], t_back);
+        CHECK(tq_air[1] == 0 && i_air[1] == 0, "regen acted in the air: %.2f N m, %.2f A", tq_air[1], i_air[1]);
+        CHECK(std::fabs(dq[1] - dq[0]) < 0.03, "regen changed the in-air pitch rate: %.3f vs %.3f", dq[1], dq[0]);
+        CHECK(t_back > 0.06 && t_back < 0.6, "regen should fade back in over ~0.15 s after touchdown (%.2f s)", t_back);
+    }
+    // --- regen tapers out as the pack fills
+    {
+        const double socs[4] = {0.90, 0.95, 0.965, 0.985};
+        double ib[4];
+        for (int k = 0; k < 4; ++k) {
+            Rig r(make_preset(BikePreset::LightEmoto6kW));
+            const double v = 60 / 3.6;
+            r.place(v);
+            BikeInput in;
+            in.regen_level = 3;
+            for (int i = 0; i < 480; ++i) { in.throttle = cruise_throttle(r.sim.telemetry(), v); r.step(in); }
+            r.sim.set_state_of_charge(socs[k]);
+            in.throttle = 0;
+            double imin = 0;
+            for (int i = 0; i < 240; ++i) imin = std::fmin(imin, r.step(in).battery_current);
+            ib[k] = imin;
+        }
+        std::printf("    regen 3 at 60 km/h: %.1f A at 90 %% SoC, %.1f A at 95 %%, %.1f A at 96.5 %%, %.1f A at 98.5 %%\n", ib[0], ib[1], ib[2], ib[3]);
+        CHECK(ib[0] < -20 && std::fabs(ib[1] - ib[0]) < 1.0, "full regen up to 95 %%: %.1f / %.1f A", ib[0], ib[1]);
+        CHECK(ib[2] < -3 && ib[2] > 0.8 * ib[0], "partial regen at 96.5 %%: %.1f A", ib[2]);
+        CHECK(ib[3] == 0, "no regen above 98 %% SoC: %.2f A", ib[3]);
+        Rig r(make_preset(BikePreset::LightEmoto6kW));
+        r.place(0);
+        r.sim.set_state_of_charge(0.5);
+        CHECK(std::fabs(r.sim.telemetry().soc - 0.5) < 1e-12 && r.sim.telemetry().battery_voltage < 68.0, "set_state_of_charge");
+    }
+    // --- temperature norms: 0 at ambient, 1 at the limit
+    {
+        SimConfig cfg;
+        cfg.ambient_temp = 31;
+        Rig r(make_preset(BikePreset::DiyHub1000W), cfg);
+        r.g.grade = 0.15;
+        r.place(3.0);
+        BikeInput in;
+        in.power_map = PowerMap::Full; in.throttle = 1;
+        const BikeTelemetry& t = r.sim.telemetry();
+        CHECK(t.motor_temp == 31 && t.motor_temp_norm == 0 && t.ctrl_temp_norm == 0, "norms at ambient: %.3f %.3f", t.motor_temp_norm, t.ctrl_temp_norm);
+        for (int i = 0; i < 240 * 240; ++i) r.step(in);
+        const PowertrainSpec& ps = r.spec.power;
+        const double mn = (t.motor_temp - 31) / (ps.motor_temp_limit - 31), cn = (t.ctrl_temp - 31) / (ps.ctrl_temp_limit - 31);
+        std::printf("    diy, 4 min at full throttle up 15 %% (ambient 31 C): motor %.1f C -> norm %.3f, controller %.1f C -> norm %.3f\n", t.motor_temp,
+                    t.motor_temp_norm, t.ctrl_temp, t.ctrl_temp_norm);
+        CHECK(std::fabs(t.motor_temp_norm - mn) < 1e-9 && mn > 0.1 && mn < 1.0, "motor_temp_norm %.4f vs %.4f", t.motor_temp_norm, mn);
+        CHECK(std::fabs(t.ctrl_temp_norm - clampd(cn, 0, 1)) < 1e-9 && cn > 0.02, "ctrl_temp_norm %.4f vs %.4f", t.ctrl_temp_norm, cn);
+    }
+    // --- brake fade: a long steep descent held at 35 km/h on the brakes
+    {
+        struct Fade { double rotor = 0, fade = 0, v_end = 0, lever = 0; bool crashed = false; };
+        auto descend = [](const BikeSpec& spec) {
+            Rig r(spec);
+            r.g.grade = -0.16;
+            const double v = 35 / 3.6;
+            r.place(v);
+            BikeInput in;
+            in.regen_level = 0;
+            Fade f;
+            double lever = 0.3;
+            for (int i = 0; i < 240 * 240; ++i) {
+                const BikeTelemetry& t0 = r.sim.telemetry();
+                lever = clampd(lever + 0.8 * (t0.forward_speed - v) * DT, 0.0, 1.0);     // rider squeezes harder as it fades
+                in.front_brake = lever; in.rear_brake = 0.5 * lever;
+                const BikeTelemetry& t = r.step(in);
+                f.rotor = std::fmax(f.rotor, t.wheel[0].rotor_temp);
+                f.fade = std::fmax(f.fade, t.wheel[0].brake_fade);
+                if (t.crashed) { f.crashed = true; break; }
+            }
+            f.v_end = r.sim.telemetry().forward_speed; f.lever = lever;
+            return f;
+        };
+        BikeSpec diy = make_preset(BikePreset::DiyHub1000W), apex = make_preset(BikePreset::Apex60kW), diy_up = diy;
+        diy_up.wheel[0].rotor_thermal_mass *= 2.5; diy_up.wheel[0].rotor_cooling = 1.0; diy_up.wheel[0].brake_fade_temp = 420;   // big-rotor upgrade
+        Fade a = descend(diy), b = descend(apex), c = descend(diy_up);
+        std::printf("    4 min down 16 %% at 35 km/h: diy front rotor %.0f C fade %.0f %% (lever %.2f) | apex %.0f C fade %.0f %% | diy + rotor upgrade %.0f C fade %.0f %%\n",
+                    a.rotor, a.fade * 100, a.lever, b.rotor, b.fade * 100, c.rotor, c.fade * 100);
+        CHECK(!a.crashed && !b.crashed && !c.crashed, "crashed on the descent");
+        CHECK(a.fade > 0.10 && a.fade <= 0.40 + 1e-9, "weak brakes should fade (mildly): %.2f", a.fade);
+        CHECK(b.fade < 0.02 && b.fade < a.fade - 0.08, "good brakes should fade less: %.2f vs %.2f", b.fade, a.fade);
+        CHECK(c.fade < 0.5 * a.fade && c.rotor < a.rotor, "a rotor upgrade should cut the fade: %.2f vs %.2f", c.fade, a.fade);
+        CHECK(std::fabs(a.v_end - 35 / 3.6) < 1.5, "faded brakes can still hold the speed with more lever (%.1f km/h)", kmh(a.v_end));
+    }
+}
+
 struct TestEntry { char id; void (*fn)(); };
 const TestEntry kTests[] = {{'a', test_rest}, {'b', test_accel}, {'c', test_corner}, {'d', test_slalom},
                             {'e', test_brake}, {'f', test_wheelie}, {'g', test_surfaces}, {'h', test_unsprung},
                             {'i', test_jump}, {'j', test_powertrain}, {'k', test_determinism},
-                            {'l', test_misc}};
+                            {'l', test_misc}, {'m', test_brake_stability}, {'n', test_flight_and_tricks},
+                            {'o', test_leg_out}, {'p', test_regen_thermal}};
 
 }  // namespace
 

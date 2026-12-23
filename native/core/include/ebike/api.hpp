@@ -96,6 +96,10 @@ struct WheelSpec {
     TireType tire = TireType::Knobby;
     double tire_width = 0.07;        // m (affects sinkage / flotation)
     double brake_torque_max = 350;   // N m at full lever
+    // (additions, v2) brake thermal model. Heat = brake torque x wheel speed.
+    double rotor_thermal_mass = 0;   // J/K rotor+pads; <= 0 derives it: 90 + 0.9 * brake_torque_max
+    double rotor_cooling = 1.0;      // scale on convective cooling, (1.5 + 0.5 * speed[m/s]) W/K at 1.0
+    double brake_fade_temp = 380;    // degC where pad fade starts; torque drops by up to 40 % over the next 220 K
 };
 struct GeometrySpec {
     double wheelbase = 1.26;         // m
@@ -182,6 +186,10 @@ struct BikeInput {
     double   crouch = 0;         //  0..1  preload (compress legs)
     PowerMap power_map = PowerMap::Street;
     int      regen_level = 1;    //  0..3
+    // (additions, v2: tricks) how much of the rider is NOT holding the bike.
+    double   feet_off = 0;       //  0..1  0 = both feet planted on the pegs, 1 = both fully off
+    double   hands_off = 0;      //  0..1  same for the bars (1 = bars free: trail + gyro only)
+    double   leg_out = 0;        // -1..1  inside leg extended for cornering (+ = right leg)
 };
 
 // ------------------------------------------------------------------- state --
@@ -210,12 +218,17 @@ struct WheelTelemetry {
     double  sinkage = 0;         // m
     bool    locked = false;      // brake lock-up
     double  rotor_temp = 20;     // degC
+    double  wheel_speed = 0;     // m/s, spin x radius (+ = rolling forward)       (v2)
+    double  brake_fade = 0;      // 0..0.4 fraction of brake torque lost to heat   (v2)
     Vec3    contact_point;       // world
     Vec3    contact_normal{0, 1, 0};
     Vec3    center;              // world wheel centre (for visuals)
 };
 
-enum class CrashReason : uint8_t { None = 0, LowSide, HighSide, LoopOut, Endo, Impact };
+enum class CrashReason : uint8_t {
+    None = 0, LowSide, HighSide, LoopOut, Endo, Impact,
+    TrickBail = 6,   // (v2) touched down mid-trick: feet and/or hands off the bike on a hard landing
+};
 
 struct BikeTelemetry {
     WheelTelemetry wheel[2];
@@ -228,9 +241,20 @@ struct BikeTelemetry {
     double drift_angle = 0;      // rad, body slip angle
     double accel_long = 0;       // m/s^2 (body frame)
     double accel_lat = 0;
-    bool   airborne = false;     // both wheels off the ground
-    double air_time = 0;         // s, current flight (0 on the ground)
-    double landing_impact = 0;   // m/s closing speed of the last touchdown (decays)
+    // Flight state is debounced (v2): `airborne` turns true once BOTH wheels
+    // have been unloaded for 40 ms (a wheel skipping over a 2 cm lip is not a
+    // flight) and false at the first wheel contact. air_time still counts from
+    // the actual lift-off, so it reads >= 0.04 on the first airborne tick.
+    bool   airborne = false;     // both wheels off the ground (debounced)
+    double air_time = 0;         // s, current flight since lift-off (0 unless airborne)
+    double landing_impact = 0;   // m/s closing speed of the last touchdown, max over both wheels (decays, tau 0.6 s)
+    double ground_time = 0;      // s since the last touchdown / reset (0 while airborne)            (v2)
+    // Monotonic event counters (v2): never reset, not even by reset() or
+    // clear_crash(), so a 60 FPS consumer comparing against its last seen
+    // value cannot miss a one-tick event.
+    int    landing_count = 0;    // +1 per real landing (flight >= 0.1 s; rebound hops are not counted)
+    int    bottom_out_count = 0; // +1 each time either wheel reaches its bump stop
+    int    crash_count = 0;      // +1 each time `crashed` turns true
     // powertrain
     double motor_rpm = 0;
     double motor_torque = 0;     // N m at the motor shaft (- = regen)
@@ -241,8 +265,9 @@ struct BikeTelemetry {
     double phase_current = 0;    // A
     double soc = 1;              // 0..1
     double motor_temp = 25;      // degC
-    double motor_temp_norm = 0;  // 0..1 of motor_temp_limit
+    double motor_temp_norm = 0;  // 0 at SimConfig::ambient_temp .. 1 at motor_temp_limit (clamped)
     double ctrl_temp = 25;
+    double ctrl_temp_norm = 0;   // 0 at ambient .. 1 at ctrl_temp_limit (clamped)                   (v2)
     double thermal_derate = 1;   // 1 = full power, 0 = cut
     PowerMap power_map = PowerMap::Street;
     int    regen_level = 1;
@@ -303,6 +328,11 @@ public:
     double               total_mass() const;
     Vec3                 inertia_diagonal() const;
 
+    // --- additions (core v2) -------------------------------------------------
+    // Battery state of charge 0..1 (garage / charging / tests). Regen tapers
+    // to zero between 95 % and 98 % SoC: a full pack cannot absorb charge.
+    void                 set_state_of_charge(double soc);
+
 private:
     struct Impl;
     Impl* impl_;
@@ -312,5 +342,7 @@ private:
 // whose keys are the BikeTelemetry field names above (snake_case). Per-wheel
 // fields are prefixed "front_" / "rear_" (e.g. "rear_slip_ratio",
 // "front_susp_velocity", "rear_surface" as int). Enums are ints. Vec3 -> Vector3.
+// v2 keys: front_/rear_wheel_speed, front_/rear_brake_fade, ground_time,
+// landing_count, bottom_out_count, crash_count (ints), ctrl_temp_norm.
 
 }  // namespace ebike

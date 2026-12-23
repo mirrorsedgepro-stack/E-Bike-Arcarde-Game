@@ -59,6 +59,7 @@ public:
         CRASH_LOOP_OUT,
         CRASH_ENDO,
         CRASH_IMPACT,
+        CRASH_TRICK_BAIL,   // landed with feet / hands off the bike
     };
     enum Wheel {
         WHEEL_FRONT = 0,
@@ -103,6 +104,15 @@ public:
     double get_body_fore() const { return input_.body_fore; }
     void set_crouch(double v);
     double get_crouch() const { return input_.crouch; }
+    // Trick state (written by the rider rig every physics tick). Separate from
+    // set_input() so its signature stays as it was.
+    void set_trick_input(double p_feet_off, double p_hands_off, double p_leg_out);
+    void set_feet_off(double v);
+    double get_feet_off() const { return input_.feet_off; }
+    void set_hands_off(double v);
+    double get_hands_off() const { return input_.hands_off; }
+    void set_leg_out(double v);
+    double get_leg_out() const { return input_.leg_out; }
     void set_power_map(PowerMapMode p_map);
     PowerMapMode get_power_map() const { return static_cast<PowerMapMode>(input_.power_map); }
     void set_regen_level(int p_level);
@@ -120,6 +130,8 @@ public:
     bool is_crashed() const;
     void reset_bike(const godot::Transform3D &p_transform);
     void clear_crash();
+    void set_state_of_charge(double p_soc);
+    double get_state_of_charge() const;
     double get_sim_time_usec() const { return sim_usec_; }
     double get_sim_time_avg_usec() const { return sim_usec_avg_; }
     int get_rays_last_tick() const { return rays_last_tick_; }
@@ -142,6 +154,7 @@ private:
     void update_wheel_locals(const godot::Transform3D &p_body);
     void fill_telemetry();
     void emit_events(const ebike::BikeTelemetry &t);
+    ebike::BikeTelemetry counted_telemetry() const;
 
     ebike::BikeSpec spec_;
     std::string spec_name_;          // storage behind spec_.name
@@ -164,13 +177,16 @@ private:
 
     godot::Transform3D wheel_local_[2];
 
-    // Edge detection for signals.
-    bool was_crashed_ = false;
-    bool was_airborne_ = false;
+    // Signals follow the core's event counters (landings are debounced and
+    // rebound-filtered there); bottom-out keeps a per-wheel edge for its
+    // wheel/force arguments.
+    int seen_landing_count_ = 0;
+    int seen_crash_count_ = 0;
     bool was_bottomed_[2] = { false, false };
     bool events_primed_ = false;
-    double last_air_time_ = 0.0;
-    static constexpr double MIN_FLIGHT_FOR_LANDED = 0.08;   // s
+    // The telemetry counters are monotonic for the life of the node: counts of
+    // sims replaced by rebuild_sim() are carried here.
+    int count_base_[3] = { 0, 0, 0 };   // landing, bottom_out, crash
 
     double sim_usec_ = 0.0;
     double sim_usec_avg_ = 0.0;
