@@ -256,13 +256,13 @@ say "copying to ${HOST}:~/${REMOTE_DIR}/  (state/ and server.cfg on the host are
 if [[ ${DRY} -eq 0 ]]; then
     remote_bash "${REMOTE_DIR}" <<'REMOTE'
 set -euo pipefail
-mkdir -p "${HOME}/$1/state"
+mkdir -p "${HOME}/$1/state" "${HOME}/$1/src/native" "${HOME}/$1/src/deploy/aarch64"
 command -v rsync >/dev/null 2>&1 || { echo "rsync is not installed on the host" >&2; exit 3; }
 REMOTE
 else
     echo "    [dry-run] remote: mkdir -p ~/${REMOTE_DIR}/state"
 fi
-do_rsync -az --delete --exclude '/state/' --exclude '/server.cfg' --exclude '/src/' --exclude '/bin/*.so' --exclude '/game/bin/*.so' --exclude '/game/.godot/' \
+do_rsync -az --delete --exclude '/state/' --exclude '/server.cfg' --exclude '/src/' --exclude '/pterodactyl/' --exclude '/SERVER_CLAUDE_PROMPT.md' --exclude '/MANIFEST.sha256' --exclude '/DEPLOYED' --exclude '/bin/*.so' --exclude '/game/bin/*.so' --exclude '/game/.godot/' \
     "${STAGE}/" "$(remote_target "${REMOTE_DIR}/")"
 if [[ "${EXT_MODE}" == "ship" ]]; then
     if [[ ${PROJECT_DIR} -eq 1 ]]; then

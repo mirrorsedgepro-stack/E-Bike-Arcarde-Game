@@ -3,11 +3,12 @@
 # Code checker between this machine and the dedicated server.
 #
 #   scripts/server-sync.sh check          # compare; exit 1 if the server's code differs
-#   scripts/server-sync.sh push           # copy the code over, then check
+#   scripts/server-sync.sh push           # build + deploy the server pack, then check
 #   scripts/server-sync.sh install-hook   # warn after every git commit if the server is behind
 #
-# Compares a SHA-256 of every file the server runs (the Godot project minus
-# imported caches, native binaries and art assets) with the copy on the server.
+# Compares a SHA-256 of every file in the Godot project (minus imported caches,
+# native binaries and art assets) with the manifest of the code the server's
+# pack was built from.
 #
 # Environment:
 #   EBIKE_SERVER_HOST  SSH alias                (default: ebike-server)
@@ -29,10 +30,10 @@ manifest_cmd() {
 
 local_manifest()  { (cd "${ROOT}/game" && eval "$(manifest_cmd)"); }
 remote_manifest() {
-    # The remote login shell may not be bash: always run through bash -s.
+    # The server runs an exported pack, so it keeps the manifest of the code
+    # that pack was built from. The remote login shell may not be bash.
     ssh -o BatchMode=yes -o ConnectTimeout="${EBIKE_SSH_TIMEOUT:-8}" "$HOST" bash -s <<EOF
-cd "${RDIR}/game" 2>/dev/null || exit 0
-$(manifest_cmd)
+cat "${RDIR}/MANIFEST.sha256" 2>/dev/null || true
 EOF
 }
 
@@ -71,18 +72,18 @@ EOF
 }
 
 do_push() {
-    local ex=() e
-    for e in "${EXCLUDES[@]}"; do ex+=(--exclude "/${e}"); done
-    ssh -o BatchMode=yes "$HOST" bash -s <<EOF
-mkdir -p "${RDIR}/game"
-EOF
-    rsync -a --delete "${ex[@]}" --exclude '*.import' "${ROOT}/game/" "${HOST}:${RDIR}/game/"
-    local stamp
+    # Build and copy the server pack (never uses sudo), then record what it was built from.
+    # shellcheck disable=SC2086
+    "${ROOT}/deploy/deploy.sh" --host "$HOST" ${EBIKE_DEPLOY_ARGS:---build-on-host}
+    local tmp stamp
+    tmp="$(mktemp)"; local_manifest > "$tmp"
     stamp="$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo '?')$(git -C "$ROOT" diff --quiet HEAD -- game 2>/dev/null || echo ' +uncommitted changes'), pushed $(date -u +%Y-%m-%dT%H:%MZ)"
+    rsync -a --chmod=F644 "$tmp" "${HOST}:${RDIR}/MANIFEST.sha256"; rm -f "$tmp"
     ssh -o BatchMode=yes "$HOST" bash -s <<EOF
-printf '%s\n' "${stamp}" > "${RDIR}/DEPLOYED"
+printf '%s\\n' "${stamp}" > "${RDIR}/DEPLOYED"
 EOF
-    echo "pushed. A running server keeps the old code until it is restarted."
+    echo "pushed. A running server keeps the old code until it is restarted with:"
+    echo "    ~/${RDIR}/deploy/server-ctl.sh stop && ~/${RDIR}/deploy/server-ctl.sh start   (on the server)"
     do_check
 }
 
