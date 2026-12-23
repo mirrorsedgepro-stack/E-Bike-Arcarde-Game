@@ -10,6 +10,7 @@
 #
 # Steps:
 #   deps      install/refresh system packages (adds the ARM64 cross-compiler)
+#   server    SSH key access to the dedicated server on the LAN
 #   dem       Oran Park 1-2 m elevation from the ELVIS portal (manual download)
 #   licences  record the licence of each model you dropped into "3d models/"
 #   github    log the GitHub CLI in (optional: only for pull requests/issues)
@@ -20,7 +21,13 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DEM_DIR="${ROOT}/raw_data/dem"
 MODELS_DIR="${ROOT}/3d models"
 LICENCE_FILE="${ROOT}/assets_cache/user_models/licences.json"
-ALL_STEPS=(deps dem licences github playtest)
+ALL_STEPS=(deps server dem licences github playtest)
+
+# Dedicated server: reached over its LAN address (the game only accepts
+# private LAN ranges, so the 100.x Tailscale address is not used for play).
+SERVER_LAN_IP="${EBIKE_SERVER_IP:-192.168.4.35}"
+SERVER_KEY="${HOME}/.ssh/id_ed25519_ebike_server"
+SERVER_ALIAS="ebike-server"
 
 # Oran Park download envelope (WGS84) for the 16 km square.
 BBOX_N="-33.9275"; BBOX_S="-34.0717"; BBOX_W="150.6517"; BBOX_E="150.8363"
@@ -160,6 +167,42 @@ step_licences() {
     note "Saved ${#entries[@]} entries to ${LICENCE_FILE#"$ROOT"/}"
 }
 
+status_server() {
+    ssh -o BatchMode=yes -o ConnectTimeout=4 "$SERVER_ALIAS" true >/dev/null 2>&1 \
+        && echo "done" || echo "to do"
+}
+
+step_server() {
+    say "SSH access to the dedicated server (${SERVER_LAN_IP})"
+    note "Lets the server build be copied over, installed and tested from here."
+    note "Creates a key used only for this server and asks for the server"
+    note "password once to install it."
+    if ssh -o BatchMode=yes -o ConnectTimeout=4 "$SERVER_ALIAS" true >/dev/null 2>&1; then
+        note "Already working."
+        return 0
+    fi
+    ask "Set it up now?" || return 0
+    local user
+    read -r -p "    Username on the server: " user
+    [[ -z "$user" ]] && { note "Skipped."; return 0; }
+    mkdir -p "${HOME}/.ssh" && chmod 700 "${HOME}/.ssh"
+    [[ -f "$SERVER_KEY" ]] || ssh-keygen -q -t ed25519 -N "" -C "ebike-sim deploy" -f "$SERVER_KEY"
+    ssh-copy-id -i "${SERVER_KEY}.pub" "${user}@${SERVER_LAN_IP}" || return 1
+    if ! grep -q "^Host ${SERVER_ALIAS}\$" "${HOME}/.ssh/config" 2>/dev/null; then
+        printf '\nHost %s\n    HostName %s\n    User %s\n    IdentityFile %s\n    IdentitiesOnly yes\n' \
+            "$SERVER_ALIAS" "$SERVER_LAN_IP" "$user" "$SERVER_KEY" >> "${HOME}/.ssh/config"
+        chmod 600 "${HOME}/.ssh/config"
+    fi
+    if ssh -o BatchMode=yes -o ConnectTimeout=6 "$SERVER_ALIAS" 'uname -srm'; then
+        note "Working: ssh ${SERVER_ALIAS}"
+        note "Installing the firewall rule on the server will need sudo there;"
+        note "that is printed as a separate command once the server is deployed."
+    else
+        note "Key installed but login still fails; check the username."
+        return 1
+    fi
+}
+
 step_github() {
     say "GitHub CLI login (optional)"
     note "Pushing already works over SSH. This is only needed if you want pull"
@@ -198,7 +241,7 @@ if [[ "${1:-}" == "--list" ]]; then
     exit 0
 fi
 if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
-    sed -n '2,17p' "$0"
+    sed -n "2,18p" "$0"
     exit 0
 fi
 if [[ $EUID -eq 0 ]]; then
