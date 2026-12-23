@@ -720,6 +720,9 @@ func _escape(in_phase: float) -> void:
 	_bike.set_input(0.0, 0.0, 1.0, 1.0)
 	if not _escape_placed:
 		_escape_placed = true
+		# Only an escape that happens from here on counts: an earlier pursuit
+		# may already have been shaken off on the way to this phase.
+		_escaped.clear()
 		_cash_before = int(_wallet.cash)
 		var sh: Vector4 = _living.data.safehouses[0]
 		_place(Vector3(sh.x, sh.y, sh.z), Vector3(1, 0, 0))
