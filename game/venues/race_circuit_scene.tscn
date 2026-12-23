@@ -1,0 +1,7 @@
+[gd_scene load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://venues/venue_scene.gd" id="1_scene"]
+
+[node name="VenueScene" type="Node3D"]
+script = ExtResource("1_scene")
+venue_id = &"race_circuit"

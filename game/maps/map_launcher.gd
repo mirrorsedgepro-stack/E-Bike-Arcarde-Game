@@ -35,7 +35,7 @@ func _ready() -> void:
 			map.set(&"environment_preset", env)
 	map.add_to_group(&"map_session")
 	add_child(map)
-	if map is MapSession and (map as MapSession).bike != null:
+	if map is MapSession and (map as MapSession).bike != null and map.get(&"with_extras") != true:   # venue scenes bring their own
 		var gameplay := MapGameplay.new()
 		gameplay.name = "Gameplay"
 		map.add_child(gameplay)

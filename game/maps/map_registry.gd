@@ -102,3 +102,4 @@ static func _ensure() -> void:
 	sydney.description = "Phase 3 open world (not built yet)."
 	sydney.playable = false
 	_maps[sydney.id] = sydney
+	Venues.register_maps()      # pump_track, race_circuit, mx_track
