@@ -56,7 +56,8 @@ const MODE_NAMES: PackedStringArray = ["Chase", "Far", "Low Wheelie", "Helmet", 
 @export var helmet_near := 0.17
 ## Used when there is no rider rig (bike frame).
 @export var helmet_fallback := Vector3(0.0, 0.96, -0.06)
-@export var helmet_pitch_deg := -7.0
+@export var helmet_pitch_deg := -14.0
+@export var handlebar_pitch_deg := -10.0
 @export var helmet_fov := 82.0
 @export var handlebar_fov := 78.0
 
@@ -105,6 +106,7 @@ var _saved_process_mode := Node.PROCESS_MODE_INHERIT
 var _rider: Node
 var _rider_poll := 0.0
 var _head_bone := 4
+var _cycle_ms := -1000
 
 
 func _ready() -> void:
@@ -256,7 +258,7 @@ func _place(xf: Transform3D, heading: Vector3, blend: float, delta: float) -> vo
 		else:
 			_attach_basis = b
 			_attach_valid = true
-		var tilt := deg_to_rad(helmet_pitch_deg) if mode == Mode.HELMET else 0.0
+		var tilt := deg_to_rad(helmet_pitch_deg if mode == Mode.HELMET else handlebar_pitch_deg)
 		var look := _attach_basis * Basis(Vector3.UP, -yaw) * Basis(Vector3.RIGHT, pitch + tilt)
 		global_transform = Transform3D(look, xf * local)
 		return
@@ -323,7 +325,10 @@ func _handlebar_point() -> Vector3:
 	if _target != null and _target.has_method(&"get_wheel_rest_position") and _target.has_method(&"get_steer_axis"):
 		var front: Vector3 = _target.call(&"get_wheel_rest_position", 0)
 		var axis: Vector3 = _target.call(&"get_steer_axis")
-		return front + axis * 0.98 + Vector3(0.0, 0.06, 0.04)
+		# Just above the bars and ahead of the headlight: the front wheel and
+		# fender are in view, nothing on the bike is behind the lens.
+		var top := front + axis * 0.83
+		return Vector3(0.0, top.y + 0.13, minf(top.z, front.z * 0.72) - 0.16)
 	return Vector3(0.0, 0.62, -0.42)
 
 
@@ -379,6 +384,19 @@ func drone_move(local_motion: Vector3, d_yaw := 0.0, d_pitch := 0.0) -> void:
 
 
 func _unhandled_input(event: InputEvent) -> void:
+	if not _drone and current and event.is_pressed() and not event.is_echo() and not get_tree().paused \
+			and InputMap.has_action(&"camera_cycle") and event.is_action(&"camera_cycle"):
+		# Pad Y is a trick with R1 / RB held and the handling toggle with R3 held.
+		if event is InputEventJoypadButton and (Input.is_action_pressed(&"stunt_modifier")
+				or Input.is_joy_button_pressed(event.device, JOY_BUTTON_RIGHT_STICK)):
+			return
+		get_viewport().set_input_as_handled()
+		# One press, one view (a bouncing switch or a doubled event must not skip one).
+		var now := Time.get_ticks_msec()
+		if now - _cycle_ms >= 120:
+			_cycle_ms = now
+			cycle_mode()
+		return
 	if _drone and drone_wheel_fov and event is InputEventMouseButton and event.is_pressed():
 		var b := (event as InputEventMouseButton).button_index
 		if b == MOUSE_BUTTON_WHEEL_UP:

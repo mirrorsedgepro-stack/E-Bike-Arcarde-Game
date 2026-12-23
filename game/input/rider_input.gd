@@ -418,6 +418,8 @@ func _in_wheelie(airborne: bool) -> bool:
 	if airborne or _bike == null or not _bike.is_inside_tree():
 		return false
 	var t: Dictionary = _bike.get_telemetry()
+	if t.has(&"front_grounded") and t.has(&"rear_grounded"):
+		return bool(t.rear_grounded) and not bool(t.front_grounded) and float(t.get(&"pitch_angle", 0.0)) > stance_min_pitch * 0.5
 	return not bool(t.get(&"airborne", false)) and float(t.get(&"pitch_angle", 0.0)) > stance_min_pitch
 
 

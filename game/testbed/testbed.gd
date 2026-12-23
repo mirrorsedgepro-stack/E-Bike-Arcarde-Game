@@ -142,6 +142,11 @@ func _ready() -> void:
 	hud.vfx = vfx
 	_apply_dirt_materials()
 	_top_up_charge()
+	# Pause menu, controls screen, drone camera, Spot Builder, prompts (last: its _input runs first).
+	var ride_controls := RideControls.new()
+	ride_controls.name = "RideControls"
+	add_child(ride_controls)
+	ride_controls.setup(bike, rider_input, chase_camera, _world, "testbed", handling)
 
 
 func _place_spawn() -> void:

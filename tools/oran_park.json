@@ -208,5 +208,308 @@
       "preferred": "rolling clay hills toward Cobbitty",
       "clear_of": "buildings +24 m, sealed roads and paths +16 m, water +16 m, built-up / wooded land use"
     }
+  },
+  "rails": {
+    "_note": "Grindable rails (tools/extract_oran_park_rails.py, docs/GRIND_RAILS.md). keep_out = venue footprints in global x0,z0,x1,z1 with their blend margin (docs/WORLD_STREAMING.md section 7). supplement = the PROCEDURAL rails that OpenStreetMap does not map; switch a generator off here.",
+    "min_piece_m": 2.5,
+    "max_rails_per_chunk": 150,
+    "chord_tolerance_m": 0.03,
+    "max_point_gap_m": 2.0,
+    "hero_sites": "game/world/hero_spots/hero_sites.json",
+    "hero_site_margin_m": 10.0,
+    "hero_rails": "game/world/hero_spots/hero_rails.json",
+    "keep_out": [
+      {
+        "id": "pump_track",
+        "rect": [
+          10.0,
+          132.5,
+          86.0,
+          172.5
+        ],
+        "margin_m": 12.0
+      },
+      {
+        "id": "race_circuit",
+        "rect": [
+          272.0,
+          -4697.0,
+          812.0,
+          -3907.0
+        ],
+        "margin_m": 60.0
+      },
+      {
+        "id": "mx_track",
+        "rect": [
+          -4196.0,
+          639.0,
+          -3884.0,
+          996.0
+        ],
+        "margin_m": 30.0
+      }
+    ],
+    "stairs": {
+      "enabled": true,
+      "default_width_m": 2.0,
+      "centre_rail_min_width_m": 2.4,
+      "rail_height_m": 0.9,
+      "rail_inset_m": 0.06,
+      "max_riser_m": 0.18,
+      "min_going_m": 0.26,
+      "flat_drop_m": 0.3,
+      "steep_deg": 25.0,
+      "long_m": 12.0,
+      "post_spacing_m": 1.5,
+      "ground_sample_m": 2.0,
+      "ground_tolerance_m": 0.08
+    },
+    "guardrail": {
+      "osm_guard_rails": true,
+      "edge_offset_m": 0.6,
+      "height_m": 0.72,
+      "post_spacing_m": 2.0,
+      "curved_min_turn_deg": 15.0,
+      "cut_clearance_m": 0.3,
+      "sample_m": 2.0
+    },
+    "ledges": {
+      "osm_benches": true,
+      "height_m": [
+        0.45,
+        0.6
+      ],
+      "width_m": 0.5,
+      "length_m": [
+        4.0,
+        12.0
+      ],
+      "path_offset_m": [
+        1.2,
+        2.0
+      ],
+      "bench_length_m": 1.8,
+      "bench_height_m": 0.45,
+      "bench_depth_m": 0.45,
+      "spacing_m": 35.0,
+      "bench_share": 0.4,
+      "max_per_area": 12,
+      "max_slope": 0.08,
+      "max_ground_dev_m": 0.05,
+      "clear_lane_m": 1.0,
+      "clear_building_m": 1.0,
+      "clear_driveway_m": 1.0,
+      "clear_road_m": 1.5,
+      "clear_path_m": 0.3,
+      "clear_item_m": 3.0,
+      "areas": [
+        "park",
+        "school",
+        "plaza"
+      ]
+    },
+    "supplement": {
+      "arterial_curve_guardrails": true,
+      "bridge_edges": true,
+      "park_ledges": true,
+      "park_benches": true,
+      "arterial_classes": [
+        "primary",
+        "trunk",
+        "secondary"
+      ],
+      "arterial_curve_radius_m": 250.0,
+      "arterial_curve_min_length_m": 20.0,
+      "arterial_curve_window_m": 32.0,
+      "bridge_min_length_m": 6.0
+    }
+  },
+  "hero_sites": {
+    "_note": "Written by tools/propose_oran_park_hero_sites.py --write (same block as game/world/hero_spots/hero_sites.json). yaw_deg about +Y as Godot's Basis(Vector3.UP, yaw); size = [width along local X, depth along local Z]; aabb = pad the game grades.",
+    "low_res_elevation": true,
+    "clear_of": "AABB + 10 m: buildings, road / path / water raster cells, lanes + 3 m, driveways, venue rectangles + 4 m, the other sites",
+    "sites": [
+      {
+        "id": "pump_plaza",
+        "zone": 1,
+        "title": "Pump Track Plaza",
+        "locality": "Oran Park",
+        "origin": [
+          48.83,
+          100.59
+        ],
+        "yaw_deg": 0.0,
+        "size": [
+          44.0,
+          30.0
+        ],
+        "aabb": [
+          26.83,
+          85.59,
+          70.83,
+          115.59
+        ],
+        "chunk": [
+          8,
+          8
+        ],
+        "natural_y": 100.17,
+        "relief_m": 0.26,
+        "nearest_building_m": 38.0,
+        "nearest_lane_m": 24.7,
+        "notes": "51 m from the pump-track origin, 16.9 m from its rectangle; not inside any OSM park polygon (open ground in the data); nearest OSM parks: ['Town Park (204 m)', 'Wayne Gardner Reserve (209 m)', 'park (216 m)']"
+      },
+      {
+        "id": "town_podium",
+        "zone": 2,
+        "title": "Town Centre Podium",
+        "locality": "Oran Park",
+        "origin": [
+          -15.62,
+          85.94
+        ],
+        "yaw_deg": 90.0,
+        "size": [
+          60.0,
+          40.0
+        ],
+        "aabb": [
+          -35.62,
+          55.94,
+          4.38,
+          115.94
+        ],
+        "chunk": [
+          7,
+          8
+        ],
+        "natural_y": 99.71,
+        "relief_m": 1.48,
+        "nearest_building_m": 32.2,
+        "nearest_lane_m": 18.2,
+        "notes": "87 m from the town-centre origin, 83 m from the OSM retail polygon 'Oran Park Podium', 91 m from the nearest OSM pedestrian area; nearest parks: ['Town Park (113 m)', 'park (124 m)']"
+      },
+      {
+        "id": "industrial_dock",
+        "zone": 3,
+        "title": "Industrial Dock",
+        "locality": "Smeaton Grange",
+        "origin": [
+          1772.46,
+          4292.97
+        ],
+        "yaw_deg": 90.0,
+        "size": [
+          90.0,
+          30.0
+        ],
+        "aabb": [
+          1757.46,
+          4247.97,
+          1787.46,
+          4337.97
+        ],
+        "chunk": [
+          9,
+          12
+        ],
+        "natural_y": 84.44,
+        "relief_m": 1.22,
+        "nearest_building_m": 22.2,
+        "nearest_lane_m": 17.0,
+        "notes": "100 % of the rectangle is OSM landuse=industrial; 320 m from (1483, 4430) and 805 m from the Smeaton Grange place node"
+      },
+      {
+        "id": "overpass_flow",
+        "zone": 4,
+        "title": "Overpass Flow Line",
+        "locality": "Narellan",
+        "origin": [
+          208.3,
+          4625.68
+        ],
+        "yaw_deg": 83.4,
+        "size": [
+          80.0,
+          24.0
+        ],
+        "aabb": [
+          191.78,
+          4584.57,
+          224.82,
+          4666.79
+        ],
+        "chunk": [
+          8,
+          12
+        ],
+        "natural_y": 87.89,
+        "relief_m": 2.92,
+        "nearest_building_m": 66.4,
+        "nearest_lane_m": 19.1,
+        "notes": "alongside Camden Bypass (highway=primary) at its bridge (OSM way 159148146, 49 m, centre [180, 4540]): long axis parallel to the road, 23.0 m from the carriageway edge, 32 m from the bridge way"
+      },
+      {
+        "id": "race_pits",
+        "zone": 5,
+        "title": "Raceway Pits",
+        "locality": "Rossmore",
+        "origin": [
+          837.89,
+          -4498.05
+        ],
+        "yaw_deg": 90.0,
+        "size": [
+          70.0,
+          20.0
+        ],
+        "aabb": [
+          827.89,
+          -4533.05,
+          847.89,
+          -4463.05
+        ],
+        "chunk": [
+          8,
+          3
+        ],
+        "natural_y": 67.36,
+        "relief_m": 0.12,
+        "nearest_building_m": 93.7,
+        "nearest_lane_m": 236.3,
+        "notes": "15.9 m outside the race circuit rectangle (inside its blend margin is allowed), long axis parallel to the nearest venue edge"
+      },
+      {
+        "id": "mx_deck",
+        "zone": 5,
+        "title": "MX Deck",
+        "locality": "Cobbitty",
+        "origin": [
+          -3925.78,
+          613.28
+        ],
+        "yaw_deg": 0.0,
+        "size": [
+          60.0,
+          20.0
+        ],
+        "aabb": [
+          -3955.78,
+          603.28,
+          -3895.78,
+          623.28
+        ],
+        "chunk": [
+          4,
+          8
+        ],
+        "natural_y": 68.36,
+        "relief_m": 0.17,
+        "nearest_building_m": 446.7,
+        "nearest_lane_m": 469.0,
+        "notes": "15.7 m outside the mx track rectangle (inside its blend margin is allowed), long axis parallel to the nearest venue edge"
+      }
+    ]
   }
 }

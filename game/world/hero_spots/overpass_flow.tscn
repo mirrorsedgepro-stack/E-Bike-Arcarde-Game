@@ -1,0 +1,7 @@
+[gd_scene load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://world/hero_spots/hero_spot.gd" id="1"]
+
+[node name="overpass_flow" type="Node3D"]
+script = ExtResource("1")
+zone_id = &"overpass_flow"

@@ -70,6 +70,7 @@ class Session:
 	var lim_chat := NetRateLimiter.new(1.0, 4.0)
 	var lim_bulk := NetRateLimiter.new(0.5, 3.0)
 	var lim_npc := NetRateLimiter.new(400.0, 200.0)
+	var lim_spot := NetRateLimiter.new(2.0, 4.0)       ## SPOT_RESULT: one per 0.5 s, burst 4
 	var strikes := 0
 	var strike_window_ms := 0
 	var consecutive_violations := 0
@@ -96,6 +97,11 @@ var boards := Leaderboards.new()
 ## graph is configured (`map`, `sim_bundle`); null = demo cars only.
 var sim: WorldSim
 var map_id := ""
+## Rail spots of the loaded map (named-spot records, docs/NETWORK.md 12b): the
+## headless RailCatalog of `map_id`, or of cfg `rail_map` while the server runs
+## the demo population without a map. null = no map, every SPOT_RESULT is refused.
+var rails: RailCatalog
+var rail_map_id := ""                  ## the map the spot records are filed under
 ## Map selection (docs/NETWORK.md 12a). `map_select=first_player`: the server
 ## boots in MAP_LOBBY with nothing loaded; the first player to join (the
 ## picker) chooses one of `map_list`; an empty server returns to the lobby
@@ -124,6 +130,9 @@ var stat_bytes_out := 0
 var stat_bytes_in := 0
 var stat_packets_out := 0
 var stat_packets_in := 0
+var stat_spot_results := 0             ## accepted SPOT_RESULT messages
+var stat_spot_rejected := 0            ## implausible ones (also counted in stat_violations)
+var stat_spot_records := 0             ## record changes broadcast
 
 var _snap := NetBikeSnapshot.new()
 var _buf := PackedByteArray()
@@ -177,6 +186,8 @@ func _init(p_cfg: ServerConfig, p_transport: Object) -> void:
 			map_list.append(map_id)
 			default_map = map_id
 	gates.max_speed = cfg.f("max_speed")
+	if map_state == P.MAP_LOADED and rails == null:
+		_load_rails()
 
 
 # Settings of the current (empty) NpcWorld / PursuitState pair. Called once at
@@ -220,6 +231,7 @@ func _start_sim(want: String) -> bool:
 	sim = w
 	map_id = want
 	stat_maps_loaded += 1
+	_load_rails()
 	sim.heat.escaped.connect(_on_sim_escaped)
 	sim.heat.busted.connect(_on_sim_busted)
 	ServerLog.info("sim_ready", {"map": want, "source": data.source, "lanes": data.graph.edge_count(),
@@ -239,6 +251,8 @@ func _unload_map(reason: String) -> void:
 	npc_world.ctx = null
 	sim = null
 	map_id = ""
+	rails = null
+	rail_map_id = ""
 	map_state = P.MAP_LOBBY
 	picker_id = 0
 	_empty_s = 0.0
@@ -438,6 +452,8 @@ func packet(peer_id: int, data: PackedByteArray) -> void:
 			_on_map_select(s, data)
 		P.MSG_PLAYER_MODE:
 			_on_player_mode(s, data)
+		P.MSG_SPOT_RESULT:
+			_on_spot_result(s, data)
 		_:
 			_malformed(s, "type_%d" % type)
 
@@ -529,6 +545,8 @@ func _on_hello(s: Session, data: PackedByteArray) -> void:
 				_send(o, NetMessages.encode_player_loadout(pid, s.bike_id, s.spec_json), P.CH_BULK, true)
 	for board: String in boards.board_names():
 		_send(s, NetMessages.encode_leaderboard(board, boards.top(board, P.MAX_LEADERBOARD_ENTRIES)), P.CH_EVENT, true)
+	if s.role == P.ROLE_PLAYER:
+		_send_spot_table(s)
 	for o: Session in players.values():
 		if pursuit.get_heat(o.player_id) > 0:
 			_send(s, _heat_message(o.player_id), P.CH_EVENT, true)
@@ -792,6 +810,9 @@ func _on_map_select(s: Session, data: PackedByteArray) -> void:
 			_reset_scores()
 			_broadcast(NetMessages.encode_map_changed(P.MAP_LOADED, map_id, s.player_id), P.CH_EVENT)
 			_broadcast_scoreboard()
+			for o: Session in players.values():
+				if o.role == P.ROLE_PLAYER:
+					_send_spot_table(o)
 			ServerLog.info("map_selected", {"map": map_id, "by": s.player_id, "name": s.name,
 					"load_ms": Time.get_ticks_msec() - t0, "players": player_count()})
 			return
@@ -816,6 +837,81 @@ func _on_player_mode(s: Session, data: PackedByteArray) -> void:
 	_broadcast(NetMessages.encode_player_mode_relay(s.player_id, s.mode), P.CH_EVENT)
 	_broadcast_scoreboard()
 	ServerLog.info("player_mode", {"id": s.player_id, "name": s.name, "mode": P.MODE_NAMES[s.mode]})
+
+
+# ------------------------------------------------------ rail spot records ----
+
+# Builds the headless rail catalog (spot table only: no chunk is parsed, no
+# node is created) of the loaded map. Called when a map loads.
+func _load_rails() -> void:
+	var id := map_id if not map_id.is_empty() else cfg.s("rail_map")
+	rails = null
+	rail_map_id = ""
+	if id.is_empty():
+		return
+	var t0 := Time.get_ticks_usec()
+	rails = RailCatalog.for_map(id, cfg.s("rail_dir"))
+	rail_map_id = id
+	ServerLog.info("rails_loaded", {"map": id, "spots": rails.spots.size(), "dir": cfg.s("rail_dir"),
+			"ms": (Time.get_ticks_usec() - t0) / 1000.0})
+
+
+# The whole record table of the loaded map (only spots the catalog still has,
+# only rows with a holder) in pages of MAX_SPOT_RECORDS_PER_PACKET on the bulk
+# channel. An empty table (also: no map, no rails) is still one packet, so the
+# client knows it is whole and forgets the previous map's records.
+func _send_spot_table(s: Session) -> void:
+	var cat := rails
+	var rows: Array = []
+	if cat != null:
+		rows = boards.spots.table(rail_map_id, func(spot: String) -> bool: return cat.has_spot(StringName(spot)))
+	var i := 0
+	while true:
+		var n := mini(rows.size() - i, P.MAX_SPOT_RECORDS_PER_PACKET)
+		var flags := (P.SPOT_FULL_BEGIN if i == 0 else 0) | (P.SPOT_FULL_END if i + n >= rows.size() else 0)
+		_send(s, NetMessages.encode_spot_records(flags, rows, i, n), P.CH_BULK, true)
+		i += n
+		if i >= rows.size():
+			break
+
+
+func _on_spot_result(s: Session, data: PackedByteArray) -> void:
+	if s.role != P.ROLE_PLAYER:
+		_malformed(s, "spot_from_agent")
+		return
+	if not s.lim_spot.allow(now_ms):
+		_limited(s)
+		return
+	var d := NetMessages.decode_spot_result(data)
+	if d.is_empty():
+		_malformed(s, "spot_result")
+		return
+	var spot: String = d.spot
+	var info: Dictionary = rails.spot_info(StringName(spot)) if rails != null else {}
+	var why := boards.spots.validate(info, d, s.has_state, Vector3(s.gx, s.gy, s.gz))
+	if why != SpotRecordStore.OK:
+		stat_violations += 1
+		stat_spot_rejected += 1
+		boards.spots.rejected += 1
+		ServerLog.warn("spot_rejected", {"id": s.player_id, "name": s.name, "spot": spot,
+				"reason": SpotRecordStore.REASON_NAMES[why], "distance_m": d.distance_m, "xp": d.xp,
+				"duration_ms": d.duration_ms, "peak": d.peak_speed, "count": stat_spot_rejected})
+		return
+	stat_spot_results += 1
+	var mode: int = d.mode
+	var changed := boards.spots.submit(rail_map_id, spot, mode, s.name, d.distance_cm, d.xp)
+	var which := PackedStringArray()
+	for board: StringName in changed:
+		which.append(String(board))
+	ServerLog.info("spot_result", {"id": s.player_id, "name": s.name, "spot": spot, "mode": P.MODE_NAMES[mode],
+			"distance_m": d.distance_m, "xp": d.xp, "duration_ms": d.duration_ms, "records": ",".join(which)})
+	if changed.is_empty():
+		return
+	stat_spot_records += 1
+	_broadcast(NetMessages.encode_spot_records(0, [boards.spots.get_record(rail_map_id, spot, mode)]), P.CH_BULK)
+	for board: StringName in changed:
+		ServerLog.info("spot_record", {"key": SpotRecordStore.key(rail_map_id, spot, mode, board), "holder": s.name,
+				"value": d.distance_cm if board == SpotRecordStore.BOARD_DISTANCE else d.xp})
 
 
 # -------------------------------------------------------- session scores ----

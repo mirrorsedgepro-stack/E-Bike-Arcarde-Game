@@ -125,7 +125,7 @@ All integers little-endian. Every packet starts with:
 
 | Offset | Type | Field |
 |---|---|---|
-| 0 | u8 | `PROTOCOL_VERSION` (2) |
+| 0 | u8 | `PROTOCOL_VERSION` (3) |
 | 1 | u8 | message type |
 
 Packets with a wrong version byte, unknown type, wrong direction, wrong
@@ -133,6 +133,16 @@ length, out-of-range count or invalid UTF-8 are dropped and counted
 (`malformed`); 200 malformed packets from one peer end in a kick.
 Unreliable packets never exceed `MAX_PAYLOAD` = 1200 bytes (no IP
 fragmentation at MTU 1500); any packet above 12288 bytes is refused unread.
+
+Protocol versions (a peer with any other version is refused at the
+handshake with `REJECT` reason 1, which also names the server's version;
+there is no negotiation and no compatibility layer):
+
+| Version | Change |
+|---|---|
+| 1 | first protocol |
+| 2 | map id + lobby / map selection, handling modes, session scoreboard, `HEAT` pursuit view (extended in place, never deployed) |
+| 3 | rail spot records: `SPOT_RESULT` (0x17), `SPOT_RECORDS` (0x18) (§12b). No existing layout changed; the bump keeps a build that does not know the two messages off a server that sends them |
 
 ### 6.1 Message table
 
@@ -160,6 +170,8 @@ fragmentation at MTU 1500); any packet above 12288 bytes is refused unread.
 | 0x14 | `MAP_CHANGED` | S→C | 3 | 6 + map id |
 | 0x15 | `PLAYER_MODE` | both | 3 | C→S: 3; S→C: 5 |
 | 0x16 | `SCOREBOARD` | S→C | 3 | 3 + 7 × players (≤ 32) |
+| 0x17 | `SPOT_RESULT` | C→S | 3 | 20 + spot id (1–40) = 21–60 |
+| 0x18 | `SPOT_RECORDS` | S→C | 4 | 4 + ≤ 11 × (13 + spot id + 2 names) ≤ **1104** |
 | 0x20 | `BIKE_STATE` | C→S | 1 | **61** (97 with raw IK block) |
 | 0x21 | `BIKE_BATCH` | S→C | 1 | 9 + **57** × bikes (≤ 20 per packet) |
 | 0x22 | `NPC_BATCH` | S→C, agent→S | 2 | 9 + **19** × NPCs (≤ 62 per packet) |
@@ -301,6 +313,35 @@ every player **outside** the receiver's interest set, for the minimap.
   on change).
 * `SCOREBOARD`: u8 n (≤ 32), n × (u16 player, u8 mode, u32 best banked
   combo of this map session), best first. Exact length required.
+* `SPOT_RESULT` (one finished grind on a named rail spot, §12b): str8 spot
+  id (1–40 bytes, only `[a-z0-9_]`; anything else = malformed, the id is
+  never used to build a path), u32 distance slid (cm, ≤ 1 000 000), u32 XP
+  of the combo that contained the grind (0 = not known yet), u32 duration
+  (ms), u16 entry speed (cm/s), u16 peak speed (cm/s), u8 handling mode the
+  grind was ridden in. Exact length required (20 + id).
+
+  | Offset | Type | Field |
+  |---|---|---|
+  | 0 | u8 | version (3) |
+  | 1 | u8 | 0x17 |
+  | 2 | u8 | n = id length (1–40) |
+  | 3 | n × u8 | spot id |
+  | 3+n | u32 | distance, cm |
+  | 7+n | u32 | combo XP |
+  | 11+n | u32 | duration, ms |
+  | 15+n | u16 | entry speed, cm/s |
+  | 17+n | u16 | peak speed, cm/s |
+  | 19+n | u8 | mode (0 realistic, 1 arcade) |
+
+* `SPOT_RECORDS`: u8 flags (bit 0 = first page of a whole table: forget the
+  table you had; bit 1 = last page of a whole table; 0 = one record just
+  changed; other bits = malformed), u8 n (≤ 11), n × record: str8 spot id
+  (as above), u8 mode, u32 best distance (cm; 0 = no record), str8 holder
+  name (≤ 24), u32 best combo XP (0 = none), str8 holder name (≤ 24). The
+  decoder requires the packet to end exactly after the n-th record. The
+  largest record is 100 bytes, so a full page is 1104 bytes: a page is one
+  UDP datagram even though it travels on the reliable bulk channel. Holder
+  names are sanitised like every other name.
 * `HEAT`: u16 player, u8 heat 0–5, u16 pursuit group id (0 = none),
   u8 group heat, u8 group state, then that player's own view: u8 status
   (`HeatSystem.Status`), u8 peak heat, u16 unseen time (0.1 s), u16 evade
@@ -408,7 +449,7 @@ drops the snapshot (the previous valid one stays current) and adds a strike.
 
 | Check | Rule | Default |
 |---|---|---|
-| Rate | token bucket per message type (rate/s, burst) | bike state 80, 40; ping 8, 16; events 10, 20; chat 1, 4; loadout 0.5, 3; agent NPC batches 400, 200 |
+| Rate | token bucket per message type (rate/s, burst) | bike state 80, 40; ping 8, 16; events 10, 20; chat 1, 4; loadout 0.5, 3; rail spot results 2, 4; agent NPC batches 400, 200 |
 | Sequence | `seq` strictly newer (wrap-aware) | |
 | Speed | `|v| ≤ max_speed` | 120 m/s |
 | Position step | distance from last accepted ≤ `max(|v|, |v_prev|) · dt · 1.5 + slack` | slack 6 m |
@@ -425,6 +466,9 @@ drops the snapshot (the previous valid one stays current) and adds a strike.
 * Combo scores are range-checked (`score ≤ 2 000 000`, multiplier 1–25,
   rate-limited); gate crossings are checked for order, player position near
   the gate, minimum segment time and timestamp sanity.
+* Rail spot results are checked against the rail catalog of the loaded map
+  (spot exists, distance fits the rail, duration / speeds / XP plausible,
+  player near the spot): §12b.
 
 ## 9. NPC simulation and the unified agent model
 
@@ -584,6 +628,8 @@ client                                   server
   │ ── MAP_SELECT ─────────────────────────► │ lobby only, picker only (§12a)
   │ ◄── MAP_CHANGED (to everyone) ────────── │ map loaded, scores reset
   │ ◄── PLAYER_LOADOUT × roster ──────────── │ others get PLAYER_JOIN + PLAYER_LOADOUT
+  │ ◄── LEADERBOARD × boards, SPOT_RECORDS ─ │ rail spot record table, paged (§12b);
+  │       (whole table) ──────────────────── │   again to everyone after MAP_CHANGED
   │ ── PING ×8 (4 Hz) ─────────────────────► │
   │ ◄── PONG ─────────────────────────────── │ clock locked
   │ ── BIKE_STATE @60 Hz ──────────────────► │ first valid state = spawn; chunks activate
@@ -646,6 +692,85 @@ the one upper bound is `Leaderboards.max_combo_score`), and broadcasts
 a mode change. Scores reset when a map is selected or unloaded. The value is
 whatever `StuntScorer.combo_banked` reported; there is no second scoring
 system and no server-side replay of the combo. `stats` carries `top_score`.
+
+## 12b. Rail spot records ("king of the rail")
+
+Some rails are **named spots** (`spot_id` in the rail data, e.g.
+`oran_podium_kink_01`; `RailCatalog.spots`). For every spot the server keeps
+two boards, each **separately for Realistic and Arcade** (four values per
+spot), each with exactly one holder, best-only (a tie keeps the holder):
+
+| Board | Value | Key |
+|---|---|---|
+| distance | longest single grind on the spot, cm | `spot:<map>:<mode>:dist:<spot_id>` |
+| xp | highest XP of a banked combo that contained a grind on the spot | `spot:<map>:<mode>:xp:<spot_id>` |
+
+**Flow.** The client's `SpotRecords` node (`game/grind/spot_records.gd`)
+listens to the bike's `GrindController`. When a grind on a named spot ends
+(any reason but a reset, ≥ 1 m, handling mode unchanged during the grind) and
+beats the record the client knows, it sends `SPOT_RESULT` with XP 0. The
+combo XP is only known when the combo banks (`StuntScorer.grind_scored`,
+possibly many seconds later): it is sent then as a second `SPOT_RESULT`
+carrying the same grind's numbers plus the XP. The server treats the two
+boards independently, so the second message can only improve things. The
+client sends at most one result per 0.6 s (queued, merged per spot + mode).
+On a record change the server broadcasts one-record `SPOT_RECORDS` to
+everyone; a joiner, and everyone after `MAP_CHANGED`, gets the whole table of
+the loaded map in pages (only rows with a holder, only spots the map still
+has; an empty table is one 4-byte packet). All `SPOT_RECORDS` travel on the
+bulk channel so a change can never overtake the table it belongs to; a table
+that overtakes `WELCOME` (other channel) is kept by `NetClient` and read
+after it. Size: Oran Park with 80 spots, every row taken in both modes, is
+160 rows ≈ 7 KB in 15 packets once per join; a single change is ≈ 50 bytes
+to each player.
+
+**Authority.** The client measures the grind; the server decides whether to
+believe it (`SpotRecordStore.validate`). A result that fails is dropped
+without an answer, counted (`stats.spot_rejected`, `violations`) and logged
+(`spot_rejected` with the reason); it is not a strike.
+
+| Check | Rule | Default |
+|---|---|---|
+| Rate | token bucket per client; over budget = dropped + strike | 2/s, burst 4 |
+| Role | players only (an agent's result is malformed) | |
+| Spot | id is in the `RailCatalog` of the **loaded** map; no map → every result refused | |
+| Distance | `min ≤ distance ≤ spot length × factor + slack` | 1 m; × 1.05 + 0.5 m |
+| Duration | `0 < duration ≤ max` and `duration ≥ distance / max_speed` | 60 s |
+| Speed | entry, peak and `distance / duration` ≤ `max_speed`; `distance / duration ≤ peak × 1.1 + 1` | 60 m/s |
+| XP | `xp ≤ xp_base + xp_per_m × distance`, and ≤ the combo bound | 5000 + 2500/m; 2 000 000 |
+| Position | the player's last validated `BIKE_STATE` is within `spot length + reach` of the spot's mid point (horizontal); a player who never sent a state is refused | 150 m |
+
+The handling mode is the one in the message (the XP result can arrive after
+the rider switched mode); like the mode itself it is a client claim.
+
+**Server data.** When a map loads the server builds
+`RailCatalog.for_map(map_id, rail_dir)` — for Oran Park the spot table of
+`<rail_dir>/chunks/rails/index.json`, for the other maps the built-in
+`StaticRails`; no chunk rail file is parsed and no node is created. Measured
+on the dev machine with a synthetic index of 60 spots: 0.6 ms to build, about
+60 KiB kept. (For reference, parsing one chunk's rail JSON — 120 rails, 1531
+points, 48 KB — takes 2.4 ms and holds 134 KiB; the server never does that.)
+The catalog is dropped with the map. `rail_map` names the table to use on a
+`fixed` server that runs without a map (demo population, tests).
+
+**Persistence.** `SpotRecordStore` is owned by `Leaderboards` and written by
+the same `save_file()` into the same `leaderboards.json` (atomic temp file +
+rename, every `save_interval_s` when dirty and at shutdown), under `spots`:
+`{ "<map>": { "<spot_id>": { "realistic": { "dist_cm", "dist_by", "xp",
+"xp_by" }, "arcade": {…} } } }`. It is not a set of `LEADERBOARD` boards
+because those are top-N lists by player name that are all sent to every
+joiner and whose names are limited to 32 bytes; a spot record is one holder
+and travels in `SPOT_RECORDS`. Files written before this section existed
+load unchanged; a damaged section is skipped row by row.
+
+**Client.** `SpotRecords.get_record(spot_id, mode)` returns `{ distance_m,
+distance_holder, xp, xp_holder }` — the server's row online, the player's
+own best offline (SaveGame section `spot_records`, holder `YOU`; personal
+bests are tracked online as well). `record_taken` fires when the server's
+broadcast names the local player (also under a name the server made unique:
+the value that comes back is matched against the one that was sent).
+`RailKingBanner` shows the holder while the player is within 45 m of a
+spot's rail and somebody else holds its record in the player's current mode.
 
 ## 13. Failure modes
 
@@ -881,22 +1006,30 @@ Logs are one logfmt line per event on stdout (`t=… lvl=… evt=… k=v`), e.g.
 `player_left`, `sanity_violation`, `sanity_resync`, `heat_changed`,
 `race_event`, `lobby_ready`, `map_picker`, `map_selected`,
 `map_select_rejected`, `map_unloaded`, `player_mode`, `combo_banked`,
+`rails_loaded`, `spot_result`, `spot_record`, `spot_rejected`,
 `stats` (players, NPCs awake/hibernated, active chunks, wire
 bytes/s, tick ms, CPU %, violations, malformed, rate-limited, rejected,
-map, maps_loaded, top_score).
+map, maps_loaded, top_score, spot_results, spot_rejected, spot_records).
 
 Map keys: `map_select` (`first_player` | `fixed`), `map` (default
 highlighted map, or the fixed one), `lobby_grace_s` (0–86400, default 60).
+
+Rail spot keys (§12b): `rail_dir` (map data directory with
+`chunks/rails/index.json`, default `res://assets/map_data`; read-only),
+`rail_map` (spot table for a `fixed` server without a map, default none).
 
 ## 17. Tests
 
 | Test | What it proves | Result on the dev machine |
 |---|---|---|
-| `tests/net_codec_test.gd` | round trips, quantisation bounds, truncation/garbage rejection, 20 000-packet fuzz; `HELLO` mode, `WELCOME` map block, `MAP_SELECT`, `MAP_CHANGED`, `PLAYER_MODE`, `SCOREBOARD`, 16-byte `COMBO_BANKED`, beacon map id / lobby flag | 26 cases pass |
+| `tests/net_codec_test.gd` | round trips, quantisation bounds, truncation/garbage rejection, 20 000-packet fuzz; `HELLO` mode, `WELCOME` map block, `MAP_SELECT`, `MAP_CHANGED`, `PLAYER_MODE`, `SCOREBOARD`, 16-byte `COMBO_BANKED`, beacon map id / lobby flag; `SPOT_RESULT` / `SPOT_RECORDS` round trips, id / mode / count / flag validation, page size, 20 000 mutated spot packets | 29 cases pass |
 | `tests/net_lan_filter_test.gd` | IPv4/IPv6 parsing and classification, boundaries of every range, Tailscale/CGNAT refusal, multi-homed interface selection (/22 broadcast, docker/tailscale/veth skipped) | 131 cases pass |
 | `tests/net_interest_test.gd` | grid convention, hysteresis, 3×3 relevance, NPC life cycle/pooling/budgets, pursuit rules | 17 cases pass |
 | `tests/net_server_logic_test.gd` | `ServerCore` with a mock transport and **injected peer addresses**: LAN gate, handshake, relay, sanity checks, abuse, events, both NPC modes, gates, leaderboards, config, container-host narrowing (`lan_cidrs`, `lan_interface`) | 31 cases pass |
 | `tests/net_lobby_test.gd` | `ServerCore`, mock transport, `map_select=first_player`: lobby → picker → select → late joiner → empty server back to the lobby after the grace period; unknown ids, non-pickers, malformed, repeated and flooded `MAP_SELECT`; picker hand-over; `fixed`; mode relay; per-mode lap boards; scoreboard best-only, bounds, rate limit, leavers, resets | 12 cases pass |
+| `tests/net_spot_records_test.gd` | `ServerCore`, mock transport, hand-built `RailCatalog`: valid result accepted and broadcast; best-only on both boards; every rejection reason (unknown spot, distance, duration, speed, XP cap, position, no state) with its bounds; rate limit; Realistic / Arcade apart; paged table on join; persistence round trip and damaged files; protocol 2 refused; `rail_map` / `rail_dir`; catalog dropped with the map; catalog / chunk load cost | 15 cases pass |
+| `tests/net_spot_loopback.sh` | real server + real `NetClient`s with `SpotRecords` over loopback ENet: A sets a record (distance, then combo XP), B gets the banner data (holder A, value, `[SIM]`), B's claim from 1 km away is refused, a separate Arcade record, save, a second server on the same state directory sends the table to late joiners, a protocol-2 client is refused | 26 checks pass |
+| `tests/spot_records_client_test.tscn` | client side, no server: `SpotRecords` with a fake grind controller / scorer (what counts, per-mode personal records saved to and reloaded from `user://`, re-binding to a new bike), the online path against real `SPOT_RECORDS` packets (what is sent, when a record counts as taken, unique names, send throttle), `RailKingBanner` state, toast and layout | 12 cases pass |
 | `tests/net_lobby_loopback.sh` | real server + 4 real `NetClient`s over loopback ENet on map `tokyo`: the whole join flow above incl. the scoreboard and the return to the lobby | 19 checks pass |
 | `tests/join_ui_test.tscn` | client side, no server: `JoinFlow` steps, picker rows, map picker / mode picker driven with keyboard and pad events, `ScoreboardModel` sorting / highlight / 8-row truncation, `ScoreboardHud` personal best, handling-mode save, per-mode venue records | 11 cases pass |
 | `tests/net_client_smoke_test.gd` | no server: `LanBrowser` UI lists an injected beacon and ignores a non-LAN one, `NetWorldView` spawns/removes proxies, `RiderRig` attaches to a remote bike and adopts a replicated trick, `VfxDirector` pool targets the nearest remote bike (forced on in headless) | 7 cases pass |

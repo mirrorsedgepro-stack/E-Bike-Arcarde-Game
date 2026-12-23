@@ -75,29 +75,42 @@ is used when present (`GODOT=/path/to/godot` overrides both).
 
 ## Controls
 
-Controller first; DualSense and Xbox pads use the same layout. Keyboard is a
-development fallback (digital keys are ramped, so tap for small inputs).
+DualSense and Xbox pads use the same layout. Keyboard + mouse is a first-class
+device: riding keys go through a virtual analog layer before they reach the bike.
 
-| Action | DualSense | Xbox | Keyboard |
+| Action | DualSense | Xbox | Keyboard + mouse (default, remappable) |
 |---|---|---|---|
-| Steer / lean | Left stick X | Left stick X | A / D, ← / → |
-| Throttle | R2 | RT | W, ↑ |
-| Front brake | L2 | LT | S, ↓ |
-| Rear brake | L1 | LB | Space |
-| Rider weight left / right | Right stick X | Right stick X | J / L |
-| Rider weight forward / back | Right stick Y | Right stick Y | I / K |
-| Crouch / preload | ✕ | A | Shift |
-| Stunt modifier (Phase 2) | R1 | RB | Ctrl |
-| Power map up / down | D-pad ↑ / ↓ | D-pad ↑ / ↓ | E / Q |
+| Steer / lean | Left stick X | Left stick X | A / D, ← / → (speed-sensitive) |
+| Throttle | R2 | RT | W, ↑ (ramped: 0.18 s Realistic, 0.08 s Arcade) |
+| Front brake | L2 | LT | S, ↓ (progressive) |
+| Rear brake | L1 | LB | Space (tap = 30 % feather, hold = ramp to 100 %) |
+| Rider weight back / forward | Right stick Y | Right stick Y | Shift / Ctrl (or mouse Y in Pro Mouse-Balance) |
+| Whip / scrub / side lean | Right stick X | Right stick X | Q / E (or mouse X in Pro Mouse-Balance) |
+| Jump / bunny hop / rail pop-off (hold = preload) | ✕ | A | Alt, middle click |
+| Stunt modifier (hold) | R1 | RB | F, left click |
+| Air tricks (modifier +) | ✕ □ ○ △, right stick | A X B Y, right stick | 1 One-Footer, 2 No-Footer, 3 Nac-Nac, 4 Superman, 5 Can-Can, 6 Seat-Grab, 7 Heel Clicker |
+| Wheelie stances (modifier +, front wheel up) | ✕ □ ○ △ | A X B Y | 1 Foot Drag, 2 Knee Knock (again: hop), 3 Side Saddle, 4 Seat Stander. Inputs only so far, see docs/CONTROLS.md |
+| Leg out left / right (modifier +, on the ground) | Right stick X | Right stick X | Q / E |
+| Power map up / down / cycle | D-pad ↑ / ↓ | D-pad ↑ / ↓ | X / Z, Tab (optional: mouse wheel) |
 | Regen more / less | D-pad → / ← | D-pad → / ← | ] / [ |
-| Reset upright in place | Touchpad click, Share | View | R |
+| Free look | hold R3 + right stick | hold R3 + right stick | Mouse (hold right click in Pro Mouse-Balance) |
+| Cycle camera (Chase, Far, Low Wheelie, Helmet, Handlebar, Side) | △ | Y | C |
+| Look back | R3 | R3 | V |
+| Photo / drone camera | ○ | B | P (W A S D fly, Q / E down / up, Shift fast, wheel FOV) |
+| Spot Builder | □ | X | B (click place, right click delete, wheel rotate, G slope align) |
+| Reset upright in place | Touchpad click | View | R |
 | Reset to spawn | | | Backspace |
-| Next bike preset | △ | Y | Tab |
-| Look back | R3 | R3 | C |
-| Pause | Options | Menu | Esc |
+| Next bike | L3 | L3 | N |
+| Garage | Mic / Share | Share | G |
+| Pause menu (Resume, Controls, Handling, Quit) | Options | Menu | Esc |
 | Debug overlay | hold R3 + Create | hold R3 + View | F3 |
 | LAN browser | hold R3 + Options | hold R3 + Menu | F2 |
 | Handling: Realistic / Arcade | hold R3 + △ | hold R3 + Y | H |
+
+Button prompts on screen follow the device in your hands (keyboard + mouse, letter
+pad or shape pad) the moment you touch it. Keys and mouse buttons are remapped in
+Pause → Controls → Key bindings (saved to `user://input_bindings.json`). Full
+reference, the virtual analog layer and the Spot Builder: [docs/CONTROLS.md](docs/CONTROLS.md).
 
 Handling is a per-player choice (also offered when joining a server, and in
 the garage menu with △ / Y / H): Realistic is the unassisted simulation,

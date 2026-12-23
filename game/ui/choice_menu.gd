@@ -39,6 +39,7 @@ var _ids: PackedStringArray = []
 
 
 func _ready() -> void:
+	MouseCapture.watch_menu(self, is_visible_in_tree)   # pointer free while the menu is up
 	set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	mouse_filter = Control.MOUSE_FILTER_STOP
 	process_mode = Node.PROCESS_MODE_ALWAYS

@@ -5,6 +5,8 @@ extends RefCounted
 ##   "best_combo"   highest single banked combo score      (higher is better)
 ##   "total_score"  sum of banked combo scores, all time    (higher is better)
 ##   "lap:<venue>"  best valid lap in ms                    (lower is better)
+## The named rail-spot records (`spots`, SpotRecordStore) live in the same
+## file under "spots" and are saved by the same save_file() call.
 
 const VERSION := 1
 const MAX_ROWS := 50
@@ -12,7 +14,10 @@ const MAX_ROWS := 50
 var max_combo_score := 2_000_000   ## sanity cap per banked combo
 var max_multiplier := 25.0
 var path := ""
-var dirty := false
+var dirty := false:
+	get:
+		return dirty or spots.dirty
+var spots := SpotRecordStore.new()   ## "king of the rail" records (one holder per spot / mode / board)
 var _boards: Dictionary = {}       ## board -> { name: value }
 
 
@@ -89,6 +94,7 @@ func load_file(p_path: String) -> bool:
 	if typeof(data) != TYPE_DICTIONARY or typeof(data.get("boards")) != TYPE_DICTIONARY:
 		return false
 	_boards.clear()
+	spots.from_json(data.get("spots"))
 	for board: Variant in data.boards:
 		if typeof(data.boards[board]) != TYPE_DICTIONARY:
 			continue
@@ -108,9 +114,10 @@ func save_file() -> bool:
 	var f := FileAccess.open(tmp, FileAccess.WRITE)
 	if f == null:
 		return false
-	f.store_string(JSON.stringify({"version": VERSION, "boards": _boards}, "\t"))
+	f.store_string(JSON.stringify({"version": VERSION, "boards": _boards, "spots": spots.to_json()}, "\t"))
 	f.close()
 	if DirAccess.rename_absolute(tmp, path) != OK:
 		return false
 	dirty = false
+	spots.dirty = false
 	return true

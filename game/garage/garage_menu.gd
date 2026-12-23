@@ -80,6 +80,7 @@ func _ready() -> void:
 	process_mode = Node.PROCESS_MODE_ALWAYS
 	_build()
 	_root.visible = false
+	MouseCapture.watch_menu(self, is_open)   # pointer free while the garage is open
 	var wallet := get_node_or_null(^"/root/Wallet")
 	if wallet != null:
 		wallet.connect(&"cash_changed", _on_cash_changed)

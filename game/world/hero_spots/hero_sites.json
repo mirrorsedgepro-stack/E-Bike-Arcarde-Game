@@ -1,0 +1,185 @@
+{
+ "schema": 1,
+ "sites": [
+  {
+   "id": "pump_plaza",
+   "zone": 1,
+   "title": "Pump Track Plaza",
+   "locality": "Oran Park",
+   "origin": [
+    48.83,
+    100.59
+   ],
+   "yaw_deg": 0.0,
+   "size": [
+    44.0,
+    30.0
+   ],
+   "aabb": [
+    26.83,
+    85.59,
+    70.83,
+    115.59
+   ],
+   "chunk": [
+    8,
+    8
+   ],
+   "natural_y": 100.17,
+   "relief_m": 0.26,
+   "nearest_building_m": 38.0,
+   "nearest_lane_m": 24.7,
+   "notes": "51 m from the pump-track origin, 16.9 m from its rectangle; not inside any OSM park polygon (open ground in the data); nearest OSM parks: ['Town Park (204 m)', 'Wayne Gardner Reserve (209 m)', 'park (216 m)']"
+  },
+  {
+   "id": "town_podium",
+   "zone": 2,
+   "title": "Town Centre Podium",
+   "locality": "Oran Park",
+   "origin": [
+    -15.62,
+    85.94
+   ],
+   "yaw_deg": 90.0,
+   "size": [
+    60.0,
+    40.0
+   ],
+   "aabb": [
+    -35.62,
+    55.94,
+    4.38,
+    115.94
+   ],
+   "chunk": [
+    7,
+    8
+   ],
+   "natural_y": 99.71,
+   "relief_m": 1.48,
+   "nearest_building_m": 32.2,
+   "nearest_lane_m": 18.2,
+   "notes": "87 m from the town-centre origin, 83 m from the OSM retail polygon 'Oran Park Podium', 91 m from the nearest OSM pedestrian area; nearest parks: ['Town Park (113 m)', 'park (124 m)']"
+  },
+  {
+   "id": "industrial_dock",
+   "zone": 3,
+   "title": "Industrial Dock",
+   "locality": "Smeaton Grange",
+   "origin": [
+    1772.46,
+    4292.97
+   ],
+   "yaw_deg": 90.0,
+   "size": [
+    90.0,
+    30.0
+   ],
+   "aabb": [
+    1757.46,
+    4247.97,
+    1787.46,
+    4337.97
+   ],
+   "chunk": [
+    9,
+    12
+   ],
+   "natural_y": 84.44,
+   "relief_m": 1.22,
+   "nearest_building_m": 22.2,
+   "nearest_lane_m": 17.0,
+   "notes": "100 % of the rectangle is OSM landuse=industrial; 320 m from (1483, 4430) and 805 m from the Smeaton Grange place node"
+  },
+  {
+   "id": "overpass_flow",
+   "zone": 4,
+   "title": "Overpass Flow Line",
+   "locality": "Narellan",
+   "origin": [
+    208.3,
+    4625.68
+   ],
+   "yaw_deg": 83.4,
+   "size": [
+    80.0,
+    24.0
+   ],
+   "aabb": [
+    191.78,
+    4584.57,
+    224.82,
+    4666.79
+   ],
+   "chunk": [
+    8,
+    12
+   ],
+   "natural_y": 87.89,
+   "relief_m": 2.92,
+   "nearest_building_m": 66.4,
+   "nearest_lane_m": 19.1,
+   "notes": "alongside Camden Bypass (highway=primary) at its bridge (OSM way 159148146, 49 m, centre [180, 4540]): long axis parallel to the road, 23.0 m from the carriageway edge, 32 m from the bridge way"
+  },
+  {
+   "id": "race_pits",
+   "zone": 5,
+   "title": "Raceway Pits",
+   "locality": "Rossmore",
+   "origin": [
+    837.89,
+    -4498.05
+   ],
+   "yaw_deg": 90.0,
+   "size": [
+    70.0,
+    20.0
+   ],
+   "aabb": [
+    827.89,
+    -4533.05,
+    847.89,
+    -4463.05
+   ],
+   "chunk": [
+    8,
+    3
+   ],
+   "natural_y": 67.36,
+   "relief_m": 0.12,
+   "nearest_building_m": 93.7,
+   "nearest_lane_m": 236.3,
+   "notes": "15.9 m outside the race circuit rectangle (inside its blend margin is allowed), long axis parallel to the nearest venue edge"
+  },
+  {
+   "id": "mx_deck",
+   "zone": 5,
+   "title": "MX Deck",
+   "locality": "Cobbitty",
+   "origin": [
+    -3925.78,
+    613.28
+   ],
+   "yaw_deg": 0.0,
+   "size": [
+    60.0,
+    20.0
+   ],
+   "aabb": [
+    -3955.78,
+    603.28,
+    -3895.78,
+    623.28
+   ],
+   "chunk": [
+    4,
+    8
+   ],
+   "natural_y": 68.36,
+   "relief_m": 0.17,
+   "nearest_building_m": 446.7,
+   "nearest_lane_m": 469.0,
+   "notes": "15.7 m outside the mx track rectangle (inside its blend margin is allowed), long axis parallel to the nearest venue edge"
+  }
+ ]
+}

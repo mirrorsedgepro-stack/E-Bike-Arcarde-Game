@@ -41,6 +41,8 @@ const DEFAULTS := {
 	"map_select": "first_player",    # first_player = boot without a map (lobby), the first player to join chooses from the maps this server can run (`map` is the highlighted default); fixed = always run `map`
 	"lobby_grace_s": 60.0,           # map_select=first_player: seconds an empty server keeps its map before it returns to the lobby
 	"sim_bundle": "",                # path to <map>.simmap.json; empty = res://assets/sim/<map>.simmap.json, then user://sim/
+	"rail_dir": "res://assets/map_data",   # map data directory holding chunks/rails/index.json (rail spot records; read-only, only the spot table is loaded)
+	"rail_map": "",                  # rail spot table to use while NO map is loaded in fixed mode (demo population / npc_mode=off, tests); a loaded map always uses its own
 	"world_seed": 20240229,
 	"time_of_day": 43200.0,
 	"day_rate": 24.0,
@@ -176,6 +178,7 @@ func _clamp() -> void:
 	values["discovery_interval_s"] = clampf(values["discovery_interval_s"], 1.0, 2.0)
 	values["name"] = NetReader.sanitize(str(values["name"]), NetProtocol.MAX_SERVER_NAME_BYTES)
 	values["map"] = NetReader.sanitize(str(values["map"]).strip_edges().to_lower(), NetProtocol.MAX_MAP_ID_BYTES)
+	values["rail_map"] = NetReader.sanitize(str(values["rail_map"]).strip_edges().to_lower(), NetProtocol.MAX_MAP_ID_BYTES)
 	values["lobby_grace_s"] = clampf(values["lobby_grace_s"], 0.0, 86400.0)
 	values["map_select"] = str(values["map_select"]).strip_edges().to_lower().replace("-", "_")
 	if not (values["map_select"] in ["first_player", "fixed"]):

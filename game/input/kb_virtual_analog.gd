@@ -38,6 +38,10 @@ const DEFAULTS := {
 	# --- throttle (W) -----------------------------------------------------
 	"throttle_ramp_s": [0.18, 0.08],   # 0 -> 1, per HandlingMode (Realistic, Arcade)
 	"throttle_release_s": 0.06,
+	# Feathering: W pressed again this soon after a release climbs back
+	# `gain` times faster (a fresh press still takes the full ramp).
+	"throttle_repress_window_s": 0.30,
+	"throttle_repress_gain": 3.0,
 	"throttle_ramp_scale": 1.0,        # user setting ("throttle ramp speed"): >1 = faster
 	"throttle_ceiling_min": 0.30,
 	"throttle_ceiling_step": 0.05,     # per mouse-wheel notch
@@ -75,6 +79,8 @@ var out := {
 
 var _steer := 0.0
 var _throttle := 0.0           # ramp position before the ceiling
+var _throttle_idle := 10.0     # s since the throttle key was last down
+var _throttle_fast := false    # this press is a feathering re-press
 var _front := 0.0
 var _front_t := 0.0            # s since the front brake key went down
 var _front_down := false
@@ -90,6 +96,8 @@ var _crouch := 0.0
 func reset() -> void:
 	_steer = 0.0
 	_throttle = 0.0
+	_throttle_idle = 10.0
+	_throttle_fast = false
 	_front = 0.0
 	_front_t = 0.0
 	_front_down = false
@@ -144,8 +152,14 @@ func step(dt: float, raw: Dictionary, speed: float, mode: int) -> Dictionary:
 	var ramps: Array = tuning.throttle_ramp_s
 	var ramp_s := float(ramps[clampi(mode, 0, ramps.size() - 1)]) / maxf(float(tuning.throttle_ramp_scale), 0.05)
 	if bool(raw.get("throttle", false)):
+		if _throttle_idle > 0.0:
+			_throttle_fast = _throttle_idle <= float(tuning.throttle_repress_window_s)
+			_throttle_idle = 0.0
+		if _throttle_fast:
+			ramp_s /= maxf(float(tuning.throttle_repress_gain), 1.0)
 		_throttle = minf(1.0, _throttle + dt / maxf(ramp_s, 0.001))
 	else:
+		_throttle_idle += dt
 		_throttle = maxf(0.0, _throttle - dt / maxf(float(tuning.throttle_release_s), 0.001))
 
 	# ---- rear brake: tap = gentle pulse, hold = ramp to lock ----

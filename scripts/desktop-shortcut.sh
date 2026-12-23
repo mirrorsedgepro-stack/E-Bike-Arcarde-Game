@@ -28,11 +28,8 @@ make_copy() {   # $1 = destination dir, $2 = commit
     git -C "${ROOT}" archive "${commit}" | tar -x -C "${dest}"
     mkdir -p "${dest}/game/bin" "${dest}/game/assets"
     cp "${ROOT}"/game/bin/*.so "${dest}/game/bin/"
-    local entry name
-    for entry in "${ROOT}"/game/assets/*; do
-        name="$(basename -- "${entry}")"
-        [[ -e "${dest}/game/assets/${name}" ]] || ln -s "${entry}" "${dest}/game/assets/${name}"
-    done
+    # Symlink every asset file that is not in git (tracked folders already exist).
+    cp -Rsn "${ROOT}/game/assets/." "${dest}/game/assets/"
     if [[ -d "${ROOT}/game/addons" ]]; then
         [[ -e "${dest}/game/addons" ]] || ln -s "${ROOT}/game/addons" "${dest}/game/addons"
     fi

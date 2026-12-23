@@ -50,6 +50,7 @@ var _selected_key := ""
 
 
 func _ready() -> void:
+	MouseCapture.watch_menu(self, is_visible_in_tree)   # pointer free while the browser is up
 	set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	var panel := PanelContainer.new()
 	panel.set_anchors_and_offsets_preset(Control.PRESET_CENTER)

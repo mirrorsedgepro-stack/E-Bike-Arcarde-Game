@@ -242,6 +242,8 @@ func _log_stats(interval: float) -> void:
 		"violations": core.stat_violations, "malformed": core.stat_malformed,
 		"rate_limited": core.stat_rate_limited, "rejected_non_lan": core.stat_rejected_non_lan,
 		"rejected_handshake": core.stat_rejected_handshake,
+		"spot_results": core.stat_spot_results, "spot_rejected": core.stat_spot_rejected,
+		"spot_records": core.stat_spot_records,
 		"mem_mb": OS.get_static_memory_usage() / 1048576.0,
 	})
 	_tick_usec_sum = 0

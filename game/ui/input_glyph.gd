@@ -81,7 +81,10 @@ func _draw() -> void:
 	draw_glyph(self, Rect2(0.0, (size.y - h) * 0.5, _glyph_w, h), _glyph, font)
 	if not caption.is_empty():
 		var fs := int(h * 0.56)
-		draw_string(font, Vector2(_glyph_w + 8.0, size.y * 0.5 + fs * 0.36), caption, HORIZONTAL_ALIGNMENT_LEFT, -1, fs, COL_CAPTION)
+		var at := Vector2(_glyph_w + 8.0, size.y * 0.5 + fs * 0.36)
+		# Outlined: the prompts sit over sky, road and menus alike.
+		draw_string_outline(font, at, caption, HORIZONTAL_ALIGNMENT_LEFT, -1, fs, 5, Color(0.0, 0.0, 0.0, 0.85))
+		draw_string(font, at, caption, HORIZONTAL_ALIGNMENT_LEFT, -1, fs, COL_CAPTION)
 
 
 static func glyph_width(g: Dictionary, h: float, font: Font) -> float:

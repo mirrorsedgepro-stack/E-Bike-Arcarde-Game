@@ -39,6 +39,11 @@ signal map_changed(state: int, map_id: String, picker_id: int)
 signal player_mode_changed(id: int, mode: int)
 ## Session scoreboard, best first: [{ id, name, mode, best }].
 signal scoreboard_updated(rows: Array)
+## Rail spot records changed (docs/NETWORK.md 12b). `records`: the rows of this
+## message, [{ spot, mode, distance_m, distance_holder, xp, xp_holder }];
+## `whole` is true when a complete table has just finished arriving (join / map
+## load), false for a single record somebody just took. `spot_table` has it all.
+signal spot_records_updated(records: Array, whole: bool)
 
 enum State { OFFLINE, CONNECTING, HANDSHAKE, ONLINE }
 
@@ -81,6 +86,9 @@ var picker_id := 0
 ## This player's handling mode (P.MODE_*), sent in HELLO; change it with send_mode().
 var handling_mode := P.MODE_REALISTIC
 var scoreboard: Array = []
+## Rail spot records of the server's map: spot id (String) -> Array[MODE_COUNT]
+## of { distance_m, distance_holder, xp, xp_holder } (null = no record in that mode).
+var spot_table: Dictionary = {}
 var roster: Dictionary = {}            ## id -> { id, role, name, bike_id, heat, spec_hash, spec }
 var world: Dictionary = {}
 var filter := LanFilter.new()
@@ -125,6 +133,8 @@ var _reject_text := ""
 var _transport_event := 0
 var _combo_start_ms := 0
 var _combo_stunts := 0
+var _spot_paging := false          ## inside a paged SPOT_RECORDS table
+var _early_spots: Array[PackedByteArray] = []
 
 
 func _ready() -> void:
@@ -170,6 +180,7 @@ func connect_to(address: String, port: int = P.DEFAULT_PORT) -> Error:
 	server_port = port
 	_started_ms = Time.get_ticks_msec()
 	_reject_text = ""
+	_early_spots = []
 	clock = NetClock.new()
 	_set_state(State.CONNECTING)
 	return OK
@@ -232,6 +243,26 @@ func send_map_select(map_id: String) -> void:
 
 func am_picker() -> bool:
 	return state == State.ONLINE and server_map_state == P.MAP_LOBBY and picker_id == my_id and my_id != 0
+
+
+## Reports a finished grind on a named rail spot. `xp` = XP of the combo that
+## contained it (0 while unknown: send again when the combo banks). The server
+## keeps the best distance and the best XP per spot and mode, if it believes it.
+func send_spot_result(spot_id: String, distance_m: float, xp: int, duration_s: float,
+		entry_speed: float, peak_speed: float, mode: int = -1) -> void:
+	if not NetMessages.spot_id_ok(spot_id):
+		return
+	_send_reliable(NetMessages.encode_spot_result(spot_id, distance_m, xp, duration_s, entry_speed, peak_speed,
+			handling_mode if mode < 0 else mode), P.CH_EVENT)
+
+
+## { distance_m, distance_holder, xp, xp_holder } of a spot in one mode, {} when
+## nobody holds a record there (or offline).
+func spot_record(spot_id: String, mode: int) -> Dictionary:
+	var row: Variant = spot_table.get(spot_id)
+	if row == null or mode < 0 or mode >= P.MODE_COUNT or row[mode] == null:
+		return {}
+	return row[mode]
 
 
 ## Tells the server (and through it everyone) this player's handling mode.
@@ -464,6 +495,14 @@ func _on_packet(peer: int, data: PackedByteArray) -> void:
 	if state == State.HANDSHAKE:
 		if type == P.MSG_WELCOME:
 			_on_welcome(data)
+			# The record table is sent right behind WELCOME on another channel:
+			# if it overtook it, it was kept and is read now.
+			var early := _early_spots
+			_early_spots = []
+			for pkt: PackedByteArray in early:
+				_on_packet(1, pkt)
+		elif type == P.MSG_SPOT_RECORDS and _early_spots.size() < 32:
+			_early_spots.append(data)
 		return
 	if state != State.ONLINE:
 		return
@@ -533,6 +572,8 @@ func _on_packet(peer: int, data: PackedByteArray) -> void:
 			else:
 				server_map_state = mc.state
 				server_map_id = mc.map_id
+				if server_map_state == P.MAP_LOBBY:
+					spot_table.clear()         # records belong to a map (a loaded map sends its whole table, on the bulk channel)
 				picker_id = mc.picker if server_map_state == P.MAP_LOBBY else 0
 				map_changed.emit(mc.state, mc.map_id, mc.picker)
 		P.MSG_PLAYER_MODE:
@@ -553,6 +594,26 @@ func _on_packet(peer: int, data: PackedByteArray) -> void:
 					var who: Dictionary = roster.get(row.id, {})
 					row["name"] = str(who.get("name", "Rider %d" % row.id))
 				scoreboard_updated.emit(scoreboard)
+		P.MSG_SPOT_RECORDS:
+			var sr := NetMessages.decode_spot_records(data)
+			if sr.is_empty():
+				malformed_in += 1
+			else:
+				if (int(sr.flags) & P.SPOT_FULL_BEGIN) != 0:
+					spot_table.clear()
+				for rec: Dictionary in sr.records:
+					var row: Variant = spot_table.get(rec.spot)
+					if row == null:
+						row = []
+						(row as Array).resize(P.MODE_COUNT)
+						spot_table[rec.spot] = row
+					row[rec.mode] = {"distance_m": rec.distance_m, "distance_holder": rec.distance_holder,
+						"xp": rec.xp, "xp_holder": rec.xp_holder}
+				# Pages of a table are announced once, when the last one is in.
+				var paged := (int(sr.flags) & (P.SPOT_FULL_BEGIN | P.SPOT_FULL_END)) != 0 or _spot_paging
+				_spot_paging = paged and (int(sr.flags) & P.SPOT_FULL_END) == 0
+				if not _spot_paging:
+					spot_records_updated.emit(sr.records, paged)
 		P.MSG_AGENT_CHUNKS:
 			var ac := NetMessages.decode_agent_chunks(data)
 			if not ac.is_empty():
@@ -575,6 +636,8 @@ func _on_welcome(data: PackedByteArray) -> void:
 	server_default_map = str(w.get("default_map", ""))
 	picker_id = int(w.get("picker", 0))
 	scoreboard = []
+	spot_table.clear()
+	_spot_paging = false
 	clock.seed(w.server_ms, Time.get_ticks_msec())
 	roster.clear()
 	for e: Dictionary in w.roster:

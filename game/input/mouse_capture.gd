@@ -89,6 +89,20 @@ func wanted() -> int:
 	return CAPTURED if want_capture else VISIBLE
 
 
+## True while a live VISIBLE request exists (some menu is open).
+func menu_open() -> bool:
+	for r: Dictionary in _requests:
+		if int(r.kind) != VISIBLE:
+			continue
+		var ref: WeakRef = r.owner
+		if bool(r.owned) and (ref == null or ref.get_ref() == null):
+			continue
+		var cond: Callable = r.cond
+		if not cond.is_valid() or bool(cond.call()):
+			return true
+	return false
+
+
 ## Recomputes the mode and applies it when it changed. Returns the mode.
 func evaluate() -> int:
 	var want := wanted() if focused else VISIBLE

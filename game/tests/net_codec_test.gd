@@ -302,6 +302,7 @@ func _initialize() -> void:
 	_test_messages()
 	_test_map_mode_board()
 	_test_beacon()
+	_test_spot_records()
 	_test_fuzz()
 	t.finish(self, "net_codec_test")
 
@@ -552,6 +553,101 @@ func _test_map_mode_board() -> void:
 	t.eq(LanBrowser.map_text("", false), "no map", "browser text: none")
 
 
+func _test_spot_records() -> void:
+	t.begin("SPOT_RESULT round trip, quantisation, strict id / length / mode")
+	t.eq(P.PROTOCOL_VERSION, 3, "protocol version")
+	var pkt := NetMessages.encode_spot_result("oran_podium_kink_01", 42.537, 12400, 3.2504, 11.23, 14.87, P.MODE_ARCADE)
+	t.eq(pkt.size(), 20 + 19, "size = 20 + id")
+	t.eq([pkt[0], pkt[1]], [P.PROTOCOL_VERSION, P.MSG_SPOT_RESULT], "header")
+	var d := NetMessages.decode_spot_result(pkt)
+	t.eq([d.get("spot"), d.get("distance_cm"), d.get("xp"), d.get("duration_ms"), d.get("mode")],
+			["oran_podium_kink_01", 4254, 12400, 3250, P.MODE_ARCADE], "fields")
+	t.near(d.get("distance_m", 0.0), 42.54, 0.0001, "distance in cm")
+	t.near(d.get("entry_speed", 0.0), 11.23, 0.0051, "entry speed in cm/s")
+	t.near(d.get("peak_speed", 0.0), 14.87, 0.0051, "peak speed in cm/s")
+	for cut: int in pkt.size():
+		t.check(NetMessages.decode_spot_result(pkt.slice(0, cut)).is_empty(), "truncated at %d" % cut)
+	var longer := pkt.duplicate()
+	longer.append(0)
+	t.check(NetMessages.decode_spot_result(longer).is_empty(), "trailing byte refused")
+	var bad := pkt.duplicate()
+	bad[bad.size() - 1] = 2
+	t.check(NetMessages.decode_spot_result(bad).is_empty(), "mode 2 refused")
+	for id: String in ["", "Oran_Kink", "kink 01", "kink-01", "../etc", "k\u00e9nk", "a".repeat(41)]:
+		var b2 := NetMessages.encode_spot_result("x", 5.0, 0, 1.0, 5.0, 5.0, 0)
+		var raw := id.to_utf8_buffer()
+		b2 = b2.slice(0, 2) + PackedByteArray([raw.size()]) + raw + b2.slice(4)
+		t.check(NetMessages.decode_spot_result(b2).is_empty(), "id '%s' refused" % id)
+		t.check(not NetMessages.spot_id_ok(id), "spot_id_ok('%s')" % id)
+	t.check(NetMessages.spot_id_ok("a".repeat(40)) and NetMessages.spot_id_ok("pump_plaza_rainbow_02"), "valid ids")
+	t.eq(NetMessages.decode_spot_result(NetMessages.encode_spot_result("a".repeat(40), 1.0, 0, 1.0, 1.0, 1.0, 0)).get("spot", ""), "a".repeat(40), "40-byte id")
+	var sat := NetMessages.decode_spot_result(NetMessages.encode_spot_result("s", 1e9, -5, 1e12, 1e6, -3.0, 7))
+	t.eq([sat.get("distance_cm"), sat.get("xp"), sat.get("duration_ms"), sat.get("mode")],
+			[P.MAX_SPOT_DISTANCE_CM, 0, 0xFFFFFFFF, P.MODE_ARCADE], "encoder saturates")
+	var over := NetMessages.encode_spot_result("s", 5.0, 0, 1.0, 1.0, 1.0, 0)
+	over.encode_u32(4, P.MAX_SPOT_DISTANCE_CM + 1)
+	t.check(NetMessages.decode_spot_result(over).is_empty(), "distance above the wire maximum refused")
+	t.note("%d bytes for a 19-character id" % pkt.size())
+
+	t.begin("SPOT_RECORDS round trip, paging, strict counts")
+	var rows: Array = []
+	for i: int in 25:
+		rows.append({"spot": "industrial_dock_run_%02d" % i, "mode": i % 2, "distance_cm": 1000 + i * 37,
+			"distance_holder": "Rider %d" % i, "xp": i * 500, "xp_holder": "Kai" if i > 0 else ""})
+	var one := NetMessages.decode_spot_records(NetMessages.encode_spot_records(0, [rows[3]]))
+	t.eq([one.get("flags"), (one.get("records", []) as Array).size()], [0, 1], "single update")
+	var r3: Dictionary = one.records[0]
+	t.eq([r3.spot, r3.mode, r3.distance_cm, r3.distance_holder, r3.xp, r3.xp_holder],
+			["industrial_dock_run_03", 1, 1111, "Rider 3", 1500, "Kai"], "record fields")
+	t.near(r3.distance_m, 11.11, 0.0001, "distance in metres")
+	var got: Array = []
+	var pages := 0
+	var i0 := 0
+	while i0 < rows.size():
+		var n := mini(rows.size() - i0, P.MAX_SPOT_RECORDS_PER_PACKET)
+		var flags := (P.SPOT_FULL_BEGIN if i0 == 0 else 0) | (P.SPOT_FULL_END if i0 + n >= rows.size() else 0)
+		var page := NetMessages.encode_spot_records(flags, rows, i0, n)
+		t.check(page.size() <= P.MAX_PAYLOAD, "page of %d bytes fits an unfragmented packet" % page.size())
+		var pd := NetMessages.decode_spot_records(page)
+		t.eq(pd.get("flags"), flags, "page flags")
+		got.append_array(pd.get("records", []))
+		pages += 1
+		i0 += n
+	t.eq([pages, got.size()], [3, 25], "25 records in 3 pages")
+	t.eq([got[24].spot, got[24].distance_cm, got[0].xp_holder], ["industrial_dock_run_24", 1888, ""], "last record; no holder without a value")
+	var worst: Array = []
+	for i: int in 40:
+		worst.append({"spot": "z".repeat(40), "mode": 1, "distance_cm": P.MAX_SPOT_DISTANCE_CM, "distance_holder": "W".repeat(24),
+			"xp": 0xFFFFFFFF, "xp_holder": "\u00e9".repeat(12)})
+	var wp := NetMessages.encode_spot_records(P.SPOT_FULL_BEGIN | P.SPOT_FULL_END, worst)
+	t.eq(wp.size(), 4 + P.MAX_SPOT_RECORDS_PER_PACKET * 100, "worst-case page size")
+	t.check(wp.size() <= P.MAX_PAYLOAD, "worst-case page <= MAX_PAYLOAD")
+	t.eq((NetMessages.decode_spot_records(wp).get("records", []) as Array).size(), P.MAX_SPOT_RECORDS_PER_PACKET, "encoder caps a page")
+	var empty := NetMessages.decode_spot_records(NetMessages.encode_spot_records(P.SPOT_FULL_BEGIN | P.SPOT_FULL_END, []))
+	t.eq([empty.get("flags"), (empty.get("records", [0]) as Array).size()], [3, 0], "empty table")
+	var sp := NetMessages.encode_spot_records(0, [rows[3], rows[4]])
+	for cut: int in sp.size():
+		t.check(NetMessages.decode_spot_records(sp.slice(0, cut)).is_empty(), "truncated at %d" % cut)
+	var lie := sp.duplicate()
+	lie[3] = 3
+	t.check(NetMessages.decode_spot_records(lie).is_empty(), "lying count refused")
+	lie = sp.duplicate()
+	lie[3] = P.MAX_SPOT_RECORDS_PER_PACKET + 1
+	t.check(NetMessages.decode_spot_records(lie).is_empty(), "count above the page limit refused")
+	lie = sp.duplicate()
+	lie[2] = 4
+	t.check(NetMessages.decode_spot_records(lie).is_empty(), "unknown flag bits refused")
+	lie = sp.duplicate()
+	lie[5] = 0x41                                      # 'A' in the first spot id
+	t.check(NetMessages.decode_spot_records(lie).is_empty(), "bad spot id in a record refused")
+	lie = sp.duplicate()
+	lie[4 + 1 + 22] = 5                                # mode of record 0
+	t.check(NetMessages.decode_spot_records(lie).is_empty(), "bad mode in a record refused")
+	var ctl := NetMessages.decode_spot_records(NetMessages.encode_spot_records(0, [{"spot": "s", "mode": 0, "distance_cm": 5, "distance_holder": "A\nB\tC", "xp": 0, "xp_holder": "ghost"}]))
+	t.eq([ctl.records[0].distance_holder, ctl.records[0].xp_holder], ["ABC", ""], "holder names sanitised; no holder for xp 0")
+	t.note("worst page %d bytes, %d records" % [wp.size(), P.MAX_SPOT_RECORDS_PER_PACKET])
+
+
 func _test_beacon() -> void:
 	t.begin("discovery beacon round trip + validation")
 	var pkt := LanDiscovery.encode(LanDiscovery.KIND_BEACON, 42421, 3, 8, 2, 14.0 * 3600.0 + 5.0 * 60.0, 0xDEADBEEF, "0.3.0-dev", "Shed Server")
@@ -595,6 +691,7 @@ func _test_fuzz() -> void:
 	t.begin("fuzz: 20000 random packets never crash a decoder")
 	var s := NetBikeSnapshot.new()
 	var accepted := 0
+	var spot_ok := 0
 	for i: int in 20000:
 		var n := rng.randi_range(0, 140)
 		var pkt := PackedByteArray()
@@ -603,7 +700,7 @@ func _test_fuzz() -> void:
 			pkt[k] = rng.randi() & 0xFF
 		if n >= 2 and rng.randf() < 0.7:
 			pkt[0] = P.PROTOCOL_VERSION
-			pkt[1] = [P.MSG_HELLO, P.MSG_BIKE_STATE, P.MSG_NPC_BATCH, P.MSG_HEAT, P.MSG_CHAT, P.MSG_WELCOME][rng.randi() % 6]
+			pkt[1] = [P.MSG_HELLO, P.MSG_BIKE_STATE, P.MSG_NPC_BATCH, P.MSG_HEAT, P.MSG_CHAT, P.MSG_WELCOME, P.MSG_SPOT_RESULT, P.MSG_SPOT_RECORDS][rng.randi() % 8]
 		if NetCodec.decode_bike_state(pkt, s):
 			accepted += 1
 			t.check(n == 61 or n == 97, "accepted a bike state of %d bytes" % n)
@@ -623,6 +720,44 @@ func _test_fuzz() -> void:
 		NetMessages.decode_scoreboard(pkt)
 		NetMessages.decode_combo_banked(pkt)
 		NetMessages.decode_player_join(pkt)
+		var sr := NetMessages.decode_spot_result(pkt)
+		if not sr.is_empty():
+			spot_ok += 1
+			t.check(NetMessages.spot_id_ok(sr.spot) and int(sr.mode) < P.MODE_COUNT and int(sr.distance_cm) <= P.MAX_SPOT_DISTANCE_CM, "accepted a bad spot result")
+		var st := NetMessages.decode_spot_records(pkt)
+		if not st.is_empty():
+			spot_ok += 1
+			for rec: Dictionary in st.records:
+				t.check(NetMessages.spot_id_ok(rec.spot) and int(rec.mode) < P.MODE_COUNT, "accepted a bad spot record")
 		LanDiscovery.decode(pkt)
 		NetCodec.batch_count(pkt, P.MSG_NPC_BATCH)
 	t.note("%d random packets happened to be valid bike states" % accepted)
+
+	t.begin("fuzz: 20000 mutated SPOT_RESULT / SPOT_RECORDS packets never crash, never yield out-of-range fields")
+	var base_result := NetMessages.encode_spot_result("oran_podium_kink_01", 12.5, 900, 1.4, 9.0, 10.5, 1)
+	var base_table := NetMessages.encode_spot_records(3, [
+		{"spot": "oran_podium_kink_01", "mode": 0, "distance_cm": 1250, "distance_holder": "A", "xp": 900, "xp_holder": "B"},
+		{"spot": "pump_plaza_rainbow_02", "mode": 1, "distance_cm": 800, "distance_holder": "Zo\u00eb", "xp": 0, "xp_holder": ""}])
+	var survived := 0
+	for i: int in 20000:
+		var m := (base_result if (i & 1) == 0 else base_table).duplicate()
+		for k: int in rng.randi_range(1, 4):
+			match rng.randi() % 3:
+				0:
+					if m.size() > 2:
+						m[rng.randi_range(2, m.size() - 1)] = rng.randi() & 0xFF
+				1: m.resize(rng.randi_range(2, m.size()))
+				2: m.append(rng.randi() & 0xFF)
+		var a := NetMessages.decode_spot_result(m)
+		if not a.is_empty():
+			survived += 1
+			t.check(NetMessages.spot_id_ok(a.spot) and int(a.mode) < P.MODE_COUNT and int(a.distance_cm) <= P.MAX_SPOT_DISTANCE_CM
+					and m.size() == 20 + (a.spot as String).length(), "mutated spot result accepted out of range")
+		var b := NetMessages.decode_spot_records(m)
+		if not b.is_empty():
+			survived += 1
+			t.check((b.records as Array).size() <= P.MAX_SPOT_RECORDS_PER_PACKET and int(b.flags) <= 3, "mutated table out of range")
+			for rec: Dictionary in b.records:
+				t.check(NetMessages.spot_id_ok(rec.spot) and int(rec.mode) < P.MODE_COUNT and int(rec.distance_cm) <= P.MAX_SPOT_DISTANCE_CM
+						and (rec.distance_holder as String).length() <= P.MAX_NAME_BYTES, "mutated record out of range")
+	t.note("%d mutants still decoded (all in range); %d random packets decoded as spot messages" % [survived, spot_ok])

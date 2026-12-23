@@ -17,6 +17,13 @@ extends Node
 ##   --until-shutdown          stay until the server says goodbye
 ##   --npc-per-chunk=N         expected NPCs per chunk (0 = none expected)
 ##   --bench                   no expectations, just stream and report
+##   --mode=realistic|arcade   handling mode sent in HELLO
+##   --spot=<spot id>          run a SpotRecords node bound to the client (rail spot records)
+##   --spot-grind=D:T:XP       report one grind of D m in T s on that spot (XP > 0: its combo XP too)
+##   --spot-at=S               ... this many seconds after going online (default 4)
+##   --spot-expect=H:D:XP:SHOW at the end the banner data for the spot must be holder H
+##                             ("YOU" = mine), D m, XP, shown (1) or not (0)
+##   --spot-taken=N            record_taken must have fired exactly N times
 
 const P := preload("res://net/net_protocol.gd")
 const S := preload("res://tests/net_test_scenario.gd")
@@ -74,6 +81,10 @@ var _wire_t1 := 0.0
 var _upload_hz := 0.0
 var _wire_out_bps := 0.0
 var _wire_in_bps := 0.0
+var records: SpotRecords
+var _spot_id := ""
+var _spot_sent := false
+var _spot_taken: Array = []
 
 
 func _ready() -> void:
@@ -96,9 +107,21 @@ func _ready() -> void:
 	src.name = me
 	src.client = client
 	client.source = src
+	if args.has("mode"):
+		client.handling_mode = HandlingMode.from_id(str(args["mode"]))
 	add_child(client)
 	add_child(view)
 	view.set_client(client)
+	if args.has("spot"):
+		_spot_id = str(args["spot"])
+		records = SpotRecords.create("oran_park")
+		records.catalog = RailCatalog.new()        # the test needs no positions: nothing is read from disk
+		records.use_save = false
+		add_child(records)
+		records.bind_net(client)
+		records.record_taken.connect(func(spot: StringName, board: StringName, value: float, mode: int) -> void:
+			_spot_taken.append("%s/%s/%s/%d" % [spot, board, value, mode])
+			_log("spot_record_taken", {"spot": spot, "board": board, "value": value, "mode": mode}))
 
 	client.connected.connect(func(w: Dictionary) -> void:
 		_welcome = w
@@ -262,6 +285,14 @@ func _script_events() -> void:
 		client.send_chat("/heat 3")                       # debug command (enabled by the test server)
 		client.send_combo_banked(4200, 42, 2.5, 3)
 		client.send_loadout("apex_test", client.spec)
+	if records != null and args.has("spot_grind") and not _spot_sent and since > float(args.get("spot_at", 4.0)):
+		_spot_sent = true
+		var g := str(args["spot_grind"]).split(":")
+		var dist := g[0].to_float()
+		var dur := g[1].to_float()
+		records.submit_grind(StringName(_spot_id), dist, dur, dist / dur, dist / dur * 1.1, client.handling_mode)
+		if g.size() > 2 and g[2].to_int() > 0:
+			records.submit_xp(StringName(_spot_id), dist, g[2].to_int())
 	if me == "B" and not _sent_events and since > 5.0:
 		_sent_events = true
 		client.send_chat("/weather 3")
@@ -362,6 +393,17 @@ func _finish() -> void:
 		if args.has("until_shutdown"):
 			_expect(_shutdown_notice, "no shutdown notice received")
 			_expect(client.state == NetClient.State.OFFLINE and not _disconnect_text.is_empty(), "not disconnected by the server")
+	var banner: Dictionary = {}
+	if records != null:
+		banner = records.banner_state(StringName(_spot_id), client.handling_mode)
+		if args.has("spot_expect"):
+			var want := str(args["spot_expect"]).split(":")
+			_expect(str(banner.holder) == want[0] and absf(float(banner.distance_m) - want[1].to_float()) < 0.006
+					and int(banner.xp) == want[2].to_int() and bool(banner.show) == (want[3] == "1"),
+					"banner data for %s is %s/%s/%s/show=%s, want %s" % [_spot_id, banner.holder, banner.distance_m, banner.xp, banner.show, args["spot_expect"]])
+		if args.has("spot_taken"):
+			_expect(_spot_taken.size() == int(args["spot_taken"]), "record_taken fired %d times (%s), want %s" % [_spot_taken.size(), _spot_taken, args["spot_taken"]])
+		_expect(client.malformed_in == 0, "received %d malformed packets" % client.malformed_in)
 	if args.has("discovery_port"):
 		_expect(not _beacon.is_empty(), "no discovery beacon received")
 		if not _beacon.is_empty():
@@ -386,6 +428,9 @@ func _finish() -> void:
 				_beacon.get("players", ""), _beacon.get("max_players", ""), _beacon.get("ping_ms", "")] if not _beacon.is_empty() else "",
 		"rejected": _rejected, "shutdown_notice": _shutdown_notice, "disconnect": _disconnect_text,
 		"fail_text": _failed_text,
+		"spot_holder": banner.get("holder", ""), "spot_dist": banner.get("distance_m", 0.0), "spot_xp": banner.get("xp", 0),
+		"spot_show": banner.get("show", false), "spot_tag": banner.get("tag", ""), "spot_heading": str(banner.get("heading", "")).replace(" ", "_"),
+		"spot_taken": _spot_taken.size(), "spot_rows": client.spot_table.size(),
 	})
 	if listener != null:
 		listener.stop()

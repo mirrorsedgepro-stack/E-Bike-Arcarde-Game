@@ -17,6 +17,8 @@ var living: LivingWorld
 var handling: HandlingControl
 ## Top-right session scoreboard (best banked combo per player).
 var scoreboard: ScoreboardHud
+## Pause menu, controls screen, drone camera, Spot Builder, HUD prompts.
+var ride_controls: RideControls
 
 var _garage_dirty := false
 
@@ -80,6 +82,13 @@ func _ready() -> void:
 	session.spawn_transform = session._spawn_on_ground(session._pick_spawn())
 	session.reset_bike(session.spawn_transform)
 	_start_living_world()
+	# Last child: its _input runs before everything above (Esc, drone, builder).
+	ride_controls = RideControls.new()
+	ride_controls.name = "RideControls"
+	add_child(ride_controls)
+	ride_controls.setup(bike, session.rider_input, session.chase_camera, session.world,
+			String(session.map_def.id) if session.map_def != null else "map", handling,
+			func() -> bool: return living != null and living.is_online())
 
 
 # The living city (docs/INTEGRATION.md). Maps without sim data stay as they were.
