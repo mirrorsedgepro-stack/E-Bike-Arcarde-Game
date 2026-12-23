@@ -1,0 +1,919 @@
+// BikeSim — engine-independent two-wheel vehicle dynamics.
+//
+// Model summary (conventions: see ebike/api.hpp):
+//   * chassis: one rigid body carrying the TOTAL mass (bike + rider). Unsprung
+//     masses are lumped into it for everything except motion along the
+//     suspension axis, where each wheel is a real dynamic DOF (travel,
+//     travel velocity) with its own unsprung mass between the tyre spring and
+//     the suspension spring/damper. Gravity on the unsprung mass is therefore
+//     carried through the suspension spring (static loads are exact).
+//   * steering: 1 DOF about the raked steer axis (steer_inertia), driven by
+//     the front contact force through trail, gyroscopic precession of the
+//     front wheel, the damper and the rider's arms (PD torque).
+//   * tyres: brush/relaxation-length transient slip in both directions
+//     (behaves like a spring at standstill -> no creep), normalised
+//     magic-formula combined slip, camber thrust, friction ellipse.
+//   * wheel spin, tyre deflection and unsprung travel are integrated
+//     linearly-implicitly; everything else is semi-implicit Euler.
+//
+//
+// Assist layer (NOT physics; all scaled by AssistSpec, off when crashed):
+//   * lean controller: stick -> target lean (capped by speed and by the grip
+//     left under the tyres) -> PD bar torque on the steering DOF; countersteer
+//     emerges from "steer into the fall".
+//   * feet-down roll righting below ~1.5-3.5 m/s (low_speed_stability).
+//   * wheelie hold: while the front wheel is unloaded and the rear is on the
+//     ground, a roll spring/damper keeps the bike upright (stick gives ~6 deg
+//     of lean authority) and the yaw rate is slaved to the coordinated rate
+//     for that lean. Without it a braked wheelie is yaw-unstable (CoM behind
+//     the contact patch). Scaled by `balance`.
+//   * rider legs: the rider's vertical offset is a compliant DOF (absorbs
+//     landings); `crouch` moves its rest position (preload / bunny hop).
+//
+// No global mutable state, no randomness, no clocks: bit-deterministic.
+#include <algorithm>
+#include <cmath>
+
+#include "ebike/api.hpp"
+#include "math.hpp"
+#include "powertrain.hpp"
+
+namespace ebike {
+
+namespace {
+
+constexpr double kPi = 3.14159265358979323846;
+constexpr double kDeg = kPi / 180.0;
+
+// ---- tunables ---------------------------------------------------------------
+constexpr double kRayAngle = 35.0 * kDeg;      // fore/aft wheel rays
+constexpr double kTopOutRate = 200000.0;       // N/m suspension top-out stop
+constexpr double kBumpStopLoss = 0.35;          // damping ratio of the bump-stop elastomer
+constexpr double kSlipPeakLong = 0.11;         // slip ratio of peak mu on asphalt
+constexpr double kSlipPeakLat = 0.14;          // tan(slip angle) of peak mu on asphalt
+constexpr double kCurveSlope = 2.9;            // normalised initial slope of the mu curve
+constexpr double kRelaxLong = 0.09;            // m
+constexpr double kRelaxLatFront = 0.14;        // m (scaled up by fork_flex)
+constexpr double kRelaxLatRear = 0.16;         // m
+constexpr double kCamberGain = 0.95;           // camber thrust / (Fz * tan(camber))
+constexpr double kLoadSens = 0.08;             // mu drop per 100 % load above static
+constexpr double kLowSpeedDamp = 5.0;          // N s/m per N of load, fades with speed
+constexpr double kSlipStateMax = 12.0;         // clamp of normalised transient slip
+constexpr double kSinkRefLoad = 1500.0;        // N
+constexpr double kSinkRefWidth = 0.06;         // m
+constexpr double kBodyK = 60000.0, kBodyC = 1800.0, kBodyMu = 0.55;
+constexpr double kTailRadius = 0.04;
+constexpr double kWheelieYawDamp = 30.0;        // 1/s, yaw-rate hold of the wheelie assist
+constexpr double kRiderLegFreq = 1.6;          // leg stiffness: natural freq = this * rider.agility
+constexpr double kRiderLegCoupling = 1.0;      // 1 = rider fully suspended on the legs, 0 = rigid
+// crash thresholds
+constexpr double kCrashLean = 70.0 * kDeg;
+constexpr double kCrashLoop = 95.0 * kDeg;
+constexpr double kCrashEndo = -60.0 * kDeg;
+constexpr double kTailStrikeSpeed = 1.5;       // m/s closing speed of a tail slam
+constexpr double kImpactSpeed = 7.0;           // m/s body-contact closing speed
+
+struct WheelState {
+    double spin = 0, rot = 0;
+    double x = 0, xv = 0;          // suspension travel (compressed +) and rate
+    double xi = 0, eta = 0;        // tyre transient deflections (long, lat) in m
+    double rotor_temp = 25;
+    double load_f = 0;             // low-passed normal load
+    double fric_axis = 0;          // friction force component along -d (lagged)
+    bool grounded = false;
+};
+
+struct BodyPoint { Vec3 p; double r; int kind; };  // kind: 0 generic, 1 tail, 2 top
+
+struct Derived {
+    double M = 1;
+    Vec3 I{1, 1, 1}, Iinv{1, 1, 1};
+    double sin_ha = 1, cos_ha = 0;
+    Vec3 a_b;          // steer axis (unit, pointing up/back), body frame
+    Vec3 ef_b;         // unit perpendicular to the steer axis, forward/up
+    Vec3 piv_b;        // point on the steer axis level with the front axle at static sag
+    Vec3 rc_b;         // rear wheel centre at static sag
+    Vec3 d_b[2];       // suspension extension directions
+    double xs[2]{};    // static sag travel
+    double fz0[2]{};   // static wheel loads
+    double trail = 0.1;
+    double kt = 0.1;
+    double balance_pitch = 1.0;
+    Vec3 tail_b, rider_b;
+    BodyPoint pts[6];
+    int npts = 0;
+};
+
+struct Curve { double B, C; };
+inline Curve make_curve(double slide_ratio) {
+    double sr = clampd(slide_ratio, 0.3, 0.995);
+    Curve c;
+    c.C = clampd(2.0 - 2.0 * std::asin(sr) / kPi, 1.05, 1.8);
+    c.B = kCurveSlope / c.C;
+    return c;
+}
+// g(s)/s, where g is the normalised friction curve (peak 1).
+inline double curve_over_s(const Curve& c, double s) {
+    if (s < 1e-6) return c.B * c.C;
+    return std::sin(c.C * std::atan(c.B * s)) / s;
+}
+
+double spring_force(const SuspensionSpec& s, double x, double& k, double& bump) {
+    const double u = clampd(x / std::max(s.travel, 1e-3), 0.0, 1.3);
+    const double xc = x + s.preload;
+    const double rate = s.spring_rate * (1.0 + s.progression * u * u);
+    double f = rate * xc;
+    k = rate + s.spring_rate * xc * s.progression * 2.0 * u / std::max(s.travel, 1e-3);
+    if (k < s.spring_rate) k = s.spring_rate;
+    bump = 0;
+    const double xb = x - (s.travel - s.bump_stop_len);
+    if (xb > 0) {
+        bump = s.bump_stop_rate * xb;
+        k += s.bump_stop_rate;
+        const double xo = x - s.travel;           // metal-to-metal past full stroke
+        if (xo > 0) { bump += 4.0 * s.bump_stop_rate * xo; k += 4.0 * s.bump_stop_rate; }
+        f += bump;
+    }
+    if (x < 0) { f += kTopOutRate * x; k += kTopOutRate; }
+    return f;
+}
+
+double solve_sag(const SuspensionSpec& s, double force) {
+    double lo = -0.02, hi = s.travel * 1.2;
+    for (int i = 0; i < 60; ++i) {
+        double mid = 0.5 * (lo + hi), k, b;
+        if (spring_force(s, mid, k, b) < force) lo = mid; else hi = mid;
+    }
+    return 0.5 * (lo + hi);
+}
+
+double roughness(const SurfaceParams& sp, const Vec3& p) {
+    if (sp.roughness_amp <= 0) return 0;
+    const double f = 2.0 * kPi * sp.roughness_freq;
+    return sp.roughness_amp * (0.6 * std::sin(f * p.x + 1.3) * std::sin(0.83 * f * p.z + 0.7) +
+                               0.4 * std::sin(f * (0.71 * p.x + 0.9 * p.z) + 2.1));
+}
+
+}  // namespace
+
+// ============================================================================
+struct BikeSim::Impl {
+    BikeSpec spec;
+    SimConfig cfg;
+    Derived d;
+
+    WheelState w[2];
+    double steer = 0, steer_rate = 0;
+    Vec3 rider_off, rider_vel;       // body frame
+    Vec3 acc_f;                      // low-passed chassis linear acceleration (world)
+    PowertrainState pt;
+    PowertrainOut pt_out;
+    double air_time = 0, landing_impact = 0;
+    bool crashed = false;
+    CrashReason reason = CrashReason::None;
+    double lean_target = 0, lean_int = 0;
+    bool tail_prev = false;
+    double since_wheelie = 10.0;     // s since the bike was last in a grounded wheelie
+    double mu_est = 1.0;
+    BikeTelemetry tel;
+
+    void derive();
+    void reset_state();
+    void substep(double dt, const BikeInput& in, const IGroundQuery& ground, ChassisState& cs);
+};
+
+void BikeSim::Impl::derive() {
+    const BikeSpec& s = spec;
+    const GeometrySpec& g = s.geo;
+    d.M = std::max(s.bike_mass + s.rider.mass, 1.0);
+    const double L = std::max(g.wheelbase, 0.3);
+    const double h = std::max(g.com_height, 0.1);
+    // principal inertias from geometry: bike as a frame of length ~L, rider as
+    // a compact mass above the CoM.
+    const double mb = std::max(s.bike_mass, 1.0), mr = s.rider.mass;
+    const double pitch = mb * (0.34 * L) * (0.34 * L) + mr * 0.30 * 0.30;
+    const double yaw = mb * (0.30 * L) * (0.30 * L) + mr * 0.17 * 0.17;
+    const double roll = mb * (0.42 * h) * (0.42 * h) + mr * 0.30 * 0.30;
+    d.I = {pitch, yaw, roll};
+    d.Iinv = {1.0 / pitch, 1.0 / yaw, 1.0 / roll};
+
+    const double ha = clampd(g.head_angle_deg, 45.0, 89.0) * kDeg;
+    d.sin_ha = std::sin(ha);
+    d.cos_ha = std::cos(ha);
+    d.a_b = {0, d.sin_ha, d.cos_ha};
+    d.ef_b = {0, d.cos_ha, -d.sin_ha};
+    d.d_b[0] = -d.a_b;
+    d.d_b[1] = {0, -1, 0};
+    d.trail = (s.wheel[0].radius * d.cos_ha - g.fork_offset) / d.sin_ha;
+
+    const double W = d.M * cfg.gravity;
+    const double bias = clampd(g.com_rear_bias, 0.05, 0.95);
+    d.fz0[0] = W * (1.0 - bias);
+    d.fz0[1] = W * bias;
+    // The front spring only carries the component of the load along the fork.
+    d.xs[0] = solve_sag(s.susp[0], d.fz0[0] * d.sin_ha);
+    d.xs[1] = solve_sag(s.susp[1], d.fz0[1]);
+    const double defl_f = d.fz0[0] / std::max(s.wheel[0].tire_stiffness, 1.0);
+    const double defl_r = d.fz0[1] / std::max(s.wheel[1].tire_stiffness, 1.0);
+    const Vec3 fc{0, s.wheel[0].radius - defl_f - h, -L * bias};
+    d.piv_b = fc - d.ef_b * g.fork_offset;
+    d.rc_b = {0, s.wheel[1].radius - defl_r - h, L * (1.0 - bias)};
+    d.kt = motor_kt(s.power);
+    d.balance_pitch = std::atan2(L * (1.0 - bias), std::max(h - s.wheel[1].radius, 0.05));
+
+    // tail_y is the height above the ground at static sag, tail_z the distance
+    // behind the CoM.
+    d.tail_b = {g.tail_x, g.tail_y - h, g.tail_z};
+    d.rider_b = {0, 0.32, 0.05};
+    int n = 0;
+    d.pts[n++] = {d.tail_b, kTailRadius, 1};
+    const double bar_z = -L * bias + 0.28, bar_y = std::min(1.05, h + 0.45) - h;
+    d.pts[n++] = {{0.38, bar_y, bar_z}, 0.04, 0};
+    d.pts[n++] = {{-0.38, bar_y, bar_z}, 0.04, 0};
+    d.pts[n++] = {{0.24, 0.42 - h, 0.12}, 0.04, 0};      // footpegs (inside peg/pedal up)
+    d.pts[n++] = {{-0.24, 0.42 - h, 0.12}, 0.04, 0};
+    d.pts[n++] = {{0, 0.72, 0.10}, 0.12, 2};       // rider's head / top of the bike
+    d.npts = n;
+}
+
+void BikeSim::Impl::reset_state() {
+    for (int i = 0; i < 2; ++i) {
+        w[i] = WheelState{};
+        w[i].x = d.xs[i];
+        w[i].rotor_temp = cfg.ambient_temp;
+        w[i].load_f = d.fz0[i];
+    }
+    steer = steer_rate = 0;
+    rider_off = rider_vel = acc_f = Vec3{};
+    pt = PowertrainState{};
+    pt.motor_temp = pt.ctrl_temp = cfg.ambient_temp;
+    pt.v_batt = pack_open_circuit_voltage(spec.power, pt.soc);
+    pt_out = PowertrainOut{};
+    air_time = landing_impact = 0;
+    crashed = false;
+    reason = CrashReason::None;
+    lean_target = lean_int = 0;
+    tail_prev = false;
+    since_wheelie = 10.0;
+    mu_est = 1.0;
+    tel = BikeTelemetry{};
+    tel.battery_voltage = pt.v_batt;
+    tel.motor_temp = tel.ctrl_temp = cfg.ambient_temp;
+    for (int i = 0; i < 2; ++i) {
+        tel.wheel[i].susp_travel = w[i].x;
+        tel.wheel[i].rotor_temp = cfg.ambient_temp;
+    }
+}
+
+// ----------------------------------------------------------------------------
+void BikeSim::Impl::substep(double dt, const BikeInput& in_raw, const IGroundQuery& ground,
+                            ChassisState& cs) {
+    const BikeSpec& s = spec;
+    const GeometrySpec& geo = s.geo;
+    const double grav = cfg.gravity;
+    const Vec3 Y{0, 1, 0};
+
+    BikeInput in = in_raw;
+    in.steer = clampd(in.steer, -1, 1);
+    in.throttle = clampd(in.throttle, 0, 1);
+    in.front_brake = clampd(in.front_brake, 0, 1);
+    in.rear_brake = clampd(in.rear_brake, 0, 1);
+    in.body_lat = clampd(in.body_lat, -1, 1);
+    in.body_fore = clampd(in.body_fore, -1, 1);
+    in.crouch = clampd(in.crouch, 0, 1);
+    if (crashed) in.throttle = 0;
+
+    // ---- frames -------------------------------------------------------------
+    const Quat q = cs.rot;
+    const Vec3 right = qrot(q, {1, 0, 0});
+    const Vec3 up = qrot(q, {0, 1, 0});
+    const Vec3 fwd = qrot(q, {0, 0, -1});
+    const Vec3 v = cs.lin_vel, om = cs.ang_vel;
+    Vec3 head = cross(Y, right);                    // horizontal heading
+    {
+        double l = length(head);
+        head = l > 1e-3 ? head * (1.0 / l) : normalized(Vec3{fwd.x, 0, fwd.z}, {0, 0, -1});
+    }
+    const Vec3 right_h = cross(head, Y);
+    const double cos_lean = std::sqrt(right.x * right.x + right.z * right.z);
+    const double lean = std::atan2(-right.y, cos_lean);
+    const double pitch = std::atan2(fwd.y * cos_lean, up.y);
+    const double lean_rate = dot(om, head);
+    const double pitch_rate = dot(om, right);
+    const double vfwd = dot(v, head);
+    const double speed = length(v);
+
+    Vec3 F = Y * (-d.M * grav);
+    Vec3 T{};
+
+    // ---- powertrain ---------------------------------------------------------
+    double throttle = in.throttle;
+    if (s.assist.wheelie_assist > 0 && w[1].grounded) {
+        // optional wheelie limiter: fade torque towards the balance point
+        const double lead = pitch + 0.25 * pitch_rate;
+        throttle *= 1.0 - clampd(s.assist.wheelie_assist, 0, 1) *
+                              smoothstep(d.balance_pitch - 0.40, d.balance_pitch + 0.05, lead);
+    }
+    pt_out = powertrain_eval(s.power, pt, throttle, in.power_map, in.regen_level,
+                             w[1].spin, s.wheel[1].radius);
+
+    // ---- wheels -------------------------------------------------------------
+    const Vec3 a_w = right * d.a_b.x + up * d.a_b.y - fwd * d.a_b.z;   // steer axis, world
+    Vec3 front_force{}, front_rc{}, front_axis_pt{};
+    Vec3 Lspin[2];
+    bool any_contact = false;
+    double impact_speed = 0;
+    const double steer_now = steer, steer_rate_now = steer_rate;
+    double mu_min = 10.0;
+
+    for (int i = 0; i < 2; ++i) {
+        const WheelSpec& ws = s.wheel[i];
+        const SuspensionSpec& ss = s.susp[i];
+        WheelState& wh = w[i];
+        WheelTelemetry& wt = tel.wheel[i];
+        const double R = ws.radius;
+
+        // kinematics (body frame -> world, relative to the CoM)
+        Vec3 c_b, s_b, axis_pt_b{};
+        if (i == 0) {
+            axis_pt_b = d.piv_b - d.d_b[0] * (wh.x - d.xs[0]);
+            c_b = axis_pt_b + rot_axis(d.ef_b * geo.fork_offset, d.a_b, -steer_now);
+            s_b = rot_axis({-1, 0, 0}, d.a_b, -steer_now);
+        } else {
+            c_b = d.rc_b - d.d_b[1] * (wh.x - d.xs[1]);
+            s_b = {-1, 0, 0};
+        }
+        auto to_w = [&](const Vec3& b) { return right * b.x + up * b.y - fwd * b.z; };
+        const Vec3 c_w = to_w(c_b);
+        const Vec3 s_w = to_w(s_b);
+        const Vec3 d_w = to_w(d.d_b[i]);
+        const Vec3 axis_pt_w = to_w(axis_pt_b);
+        const Vec3 centre = cs.pos + c_w;
+        Lspin[i] = s_w * (ws.spin_inertia * wh.spin);
+
+        // in-plane "down": world down projected into the wheel plane
+        Vec3 down = Y * -1.0 - s_w * dot(Y * -1.0, s_w);
+        if (length(down) < 0.2) {
+            const Vec3 bd = up * -1.0;
+            down = bd - s_w * dot(bd, s_w);
+        }
+        down = normalized(down, up * -1.0);
+        const Vec3 fwd_p = cross(down, s_w);
+
+        // ---- ground contact: 3 rays, deepest penetration wins
+        bool hit_any = false;
+        GroundHit best;
+        double best_pen = 0, best_dist = R;
+        const double ang[3] = {0.0, kRayAngle, -kRayAngle};
+        for (int k = 0; k < 3; ++k) {
+            const Vec3 dir = k == 0 ? down : normalized(down * std::cos(ang[k]) + fwd_p * std::sin(ang[k]));
+            GroundHit hit;
+            if (!ground.raycast(centre, dir, R + 0.06, hit)) continue;
+            const SurfaceParams& sp = surface_params(hit.surface);
+            const double cosn = std::max(0.0, -dot(dir, hit.normal));
+            const double pen = (R - hit.distance) * cosn + roughness(sp, hit.point);
+            if (pen > best_pen) {
+                best_pen = pen; best = hit; best_dist = hit.distance; hit_any = true;
+            }
+        }
+
+        const bool was_grounded = wh.grounded;
+        double Fn = 0;
+        Vec3 n = Y;
+        Vec3 r_c = c_w + down * R;
+        Vec3 v_c{};
+        double gamma = 0, Fn0 = 0;
+        const double kt_ = ws.tire_stiffness, ct_ = ws.tire_damping;
+        if (hit_any) {
+            n = best.normal;
+            r_c = best.point - cs.pos;
+            v_c = v + cross(om, r_c);
+            if (i == 0) v_c += cross(a_w * -1.0, r_c - axis_pt_w) * steer_rate_now;
+            gamma = std::max(0.0, -dot(d_w, n));
+            const double pen_rate = -dot(v_c, n) - wh.xv * gamma;
+            Fn0 = kt_ * best_pen + ct_ * pen_rate;
+            if (Fn0 < 0) Fn0 = 0;
+        }
+
+        // ---- unsprung DOF, linearly implicit in (x, xv)
+        double ks, bump;
+        const double fs_spring = spring_force(ss, wh.x, ks, bump);
+        double cs_ = wh.xv >= 0 ? ss.damp_compression : ss.damp_rebound;
+        // bump-stop elastomer is lossy (hysteresis): no trampoline on bottom-out
+        if (bump > 0) cs_ += kBumpStopLoss * 2.0 * std::sqrt(ss.bump_stop_rate * 0.5 * d.M);
+        const double mu_ = std::max(ws.unsprung_mass, 0.5);
+        double k_eff = ks, c_eff = cs_;
+        if (Fn0 > 0) { k_eff += kt_ * gamma * gamma; c_eff += ct_ * gamma * gamma; }
+        const double rhs = gamma * Fn0 + (Fn0 > 0 ? wh.fric_axis + ct_ * gamma * gamma * wh.xv : 0.0) - fs_spring;
+        const double xv_new = (wh.xv + dt / mu_ * rhs) / (1.0 + dt / mu_ * (k_eff * dt + c_eff));
+        const double dxv = xv_new - wh.xv;
+        double Fs = fs_spring + ks * dt * xv_new + cs_ * xv_new;   // force on the chassis mount
+        if (Fn0 > 0) Fn = std::max(0.0, Fn0 - kt_ * gamma * dt * xv_new - ct_ * gamma * dxv);
+        wh.xv = xv_new;
+        wh.x += dt * xv_new;
+        const bool grounded = Fn > 0;
+        wh.grounded = grounded;
+        if (grounded) any_contact = true;
+        if (grounded && !was_grounded) {
+            const double closing = -dot(v_c, n);
+            if (closing > impact_speed) impact_speed = closing;
+            if (air_time > 0.08 && closing > landing_impact) landing_impact = closing;
+        }
+
+        // suspension force on the chassis (acts along the slider axis through the wheel centre)
+        F += d_w * -Fs;
+        T += cross(c_w, d_w * -Fs);
+
+        // ---- brakes / drive
+        const double brake_lever = i == 0 ? in.front_brake : in.rear_brake;
+        const double Tb = brake_lever * ws.brake_torque_max;
+        const double Tdrive = i == 1 ? pt_out.wheel_torque : 0.0;
+        const double dTdw = i == 1 ? pt_out.dtorque_dspin : 0.0;
+        const double Iw = std::max(ws.spin_inertia, 1e-3);
+        const double c_bearing = 0.004;
+        const double spin_old = wh.spin;
+
+        double Fx = 0, Fy = 0, slip_ratio = 0, slip_angle = 0, usage = 0, sink = 0;
+        Vec3 Ftire{};
+        Vec3 fwd_t = fwd_p, right_t = s_w * -1.0;
+        const Vec3 sxn = cross(s_w, n);
+        const double sxn_len = length(sxn);
+        bool locked = false;
+
+        if (grounded && sxn_len > 0.15) {
+            const SurfaceParams& sp = surface_params(best.surface);
+            fwd_t = sxn * (1.0 / sxn_len);
+            right_t = cross(fwd_t, n);
+            const double vx = dot(v_c, fwd_t);
+            const double vy = dot(v_c, right_t);
+            const double vy_nosteer = dot(v + cross(om, r_c), right_t);
+            const double grip = tire_surface_grip(ws.tire, best.surface);
+            const double ls = clampd(1.0 - kLoadSens * (Fn / std::max(d.fz0[i], 1.0) - 1.0), 0.75, 1.08);
+            const double mux = std::max(sp.mu_long * grip * ls, 0.02);
+            const double muy = std::max(sp.mu_lat * grip * ls, 0.02);
+            const double stiff = clampd(sp.stiffness, 0.15, 1.5);
+            const double kp = kSlipPeakLong / stiff, ap = kSlipPeakLat / stiff;
+            const Curve cv = make_curve(sp.slide_ratio);
+            const double sigx = kRelaxLong;
+            const double sigy = i == 0 ? kRelaxLatFront * (1.0 + 1.5 * clampd(geo.fork_flex, 0, 1)) : kRelaxLatRear;
+            const double Rl = clampd(best_dist, 0.5 * R, R);
+            const double avx = std::fabs(vx);
+            const double fade = 1.0 / (1.0 + (avx / 1.5) * (avx / 1.5));
+
+            // lateral transient slip (implicit decay)
+            wh.eta = (wh.eta - dt * vy) / (1.0 + dt * avx / sigy);
+            wh.eta = clampd(wh.eta, -kSlipStateMax * sigy * ap, kSlipStateMax * sigy * ap);
+            const double sy = wh.eta / (sigy * ap);
+            const double sx_old = wh.xi / (sigx * kp);
+            const double gs = curve_over_s(cv, std::sqrt(sx_old * sx_old + sy * sy));
+            const double kx = mux * Fn * gs / (sigx * kp);          // secant stiffness N/m
+            // low-speed damping, capped so the explicit chassis roll/pitch response to it stays stable
+            const double c_cap = 0.2 * std::min(d.I.x, d.I.z) / (std::max(dot(r_c, r_c), 0.05) * dt);
+            const double cx = std::min(kLowSpeedDamp * Fn, c_cap) * fade;
+            const double cy = std::min(kLowSpeedDamp * Fn, c_cap) * fade;
+
+            // camber thrust (needs a rolling tyre)
+            const double sn = clampd(dot(s_w, n), -0.9, 0.9);
+            const double camber_tan = sn / std::sqrt(1.0 - sn * sn);
+            const double roll_f = std::min(1.0, avx / 2.0);
+            Fy = muy * Fn * gs * sy + kCamberGain * Fn * clampd(camber_tan, -1.2, 1.2) * roll_f * std::min(1.0, muy) -
+                 cy * vy_nosteer;
+
+            // longitudinal: implicit solve of spin + tyre deflection
+            const double a = 1.0 / (1.0 + dt * avx / sigx);
+            const double Kc = Rl * (kx * a * dt * Rl + cx * Rl);
+            const double D = Iw / dt - dTdw + c_bearing + Kc;
+            const double rhs_w = (Iw / dt - dTdw) * spin_old + Tdrive - Rl * (kx * a * (wh.xi - dt * vx) - cx * vx);
+            double spin_new = rhs_w / D;
+            const double db = Tb / D;
+            if (std::fabs(spin_new) <= db) { spin_new = 0; locked = Tb > 0; }
+            else spin_new -= sgn(spin_new) * db;
+            double xi_new = a * (wh.xi + dt * (Rl * spin_new - vx));
+            Fx = kx * xi_new + cx * (Rl * spin_new - vx);
+
+            // friction ellipse
+            usage = std::sqrt((Fx / (mux * Fn)) * (Fx / (mux * Fn)) + (Fy / (muy * Fn)) * (Fy / (muy * Fn)));
+            if (usage > 1.0) {
+                Fx /= usage; Fy /= usage;
+                // force is saturated -> independent of spin: redo the spin step explicitly
+                const double D2 = Iw / dt - dTdw + c_bearing;
+                spin_new = ((Iw / dt - dTdw) * spin_old + Tdrive - Rl * Fx) / D2;
+                const double db2 = Tb / D2;
+                locked = false;
+                if (std::fabs(spin_new) <= db2) { spin_new = 0; locked = Tb > 0; }
+                else spin_new -= sgn(spin_new) * db2;
+                xi_new = a * (wh.xi + dt * (Rl * spin_new - vx));
+            }
+            wh.xi = clampd(xi_new, -kSlipStateMax * sigx * kp, kSlipStateMax * sigx * kp);
+            wh.spin = spin_new;
+
+            // rolling resistance + sinkage drag (on the chassis, not the spin)
+            wh.load_f += (Fn - wh.load_f) * std::min(1.0, dt / 0.05);
+            if (sp.sinkage > 0)
+                sink = sp.sinkage * clampd(wh.load_f / kSinkRefLoad * kSinkRefWidth / std::max(ws.tire_width, 0.02), 0.0, 1.0);
+            const double drag = (sp.rolling_resist + sp.sink_drag * sink) * Fn * std::tanh(vx / 0.4);
+
+            Ftire = n * Fn + fwd_t * (Fx - drag) + right_t * Fy;
+            wh.fric_axis = -dot(fwd_t * (Fx - drag) + right_t * Fy, d_w);
+
+            const double vden = std::max(avx, 0.5);
+            slip_ratio = clampd((spin_new * Rl - vx) / vden, -5.0, 5.0);
+            slip_angle = std::atan2(vy, vden);
+            locked = locked && avx > 0.3;
+
+            // lateral grip left over for the lean-cap assist once drive/brake/drag took their share
+            {
+                const double ux = std::min(std::fabs(Fx - drag) / (mux * Fn), 0.85);
+                mu_min = std::min(mu_min, sp.mu_lat * grip * std::sqrt(1.0 - ux * ux));
+            }
+            // chassis: perpendicular part at the contact point, axial part via the spring
+            const double along = dot(Ftire, d_w);
+            const Vec3 Fperp = Ftire - d_w * along;
+            F += Fperp;
+            T += cross(r_c, Fperp) + cross(r_c - c_w, d_w * along);
+            // the wheel is free about its axle: that moment goes into the spin instead
+            T -= s_w * dot(cross(r_c - c_w, Ftire), s_w);
+            // drive/brake reaction on the chassis (equal & opposite to what the wheel got)
+            const double T_applied = Iw * (spin_new - spin_old) / dt + Rl * Fx;
+            T -= s_w * T_applied;
+
+            if (i == 0) { front_force = Ftire; front_rc = r_c; front_axis_pt = axis_pt_w; }
+        } else {
+            // airborne wheel (or lying flat): spin dynamics only
+            if (grounded) {
+                // degenerate contact (wheel plane ~ parallel to the ground): normal force only
+                const double along = dot(n * Fn, d_w);
+                const Vec3 Fperp = n * Fn - d_w * along;
+                F += Fperp;
+                T += cross(r_c, Fperp) + cross(r_c - c_w, d_w * along);
+            } else {
+                wh.load_f += (0.0 - wh.load_f) * std::min(1.0, dt / 0.05);
+            }
+            wh.fric_axis = 0;
+            wh.xi *= 0.9; wh.eta *= 0.9;
+            const double D = Iw / dt - dTdw + c_bearing;
+            double spin_new = ((Iw / dt - dTdw) * spin_old + Tdrive) / D;
+            const double db = Tb / D;
+            if (std::fabs(spin_new) <= db) spin_new = 0;
+            else spin_new -= sgn(spin_new) * db;
+            wh.spin = spin_new;
+            T -= s_w * (Iw * (spin_new - spin_old) / dt);
+        }
+        wh.rot += wh.spin * dt;
+
+        // rotor temperature
+        {
+            const double heat = Tb * std::fabs(wh.spin);      // zero when locked
+            const double Crotor = 90.0 + 0.9 * ws.brake_torque_max;
+            const double cool = (1.5 + 0.5 * speed) * (wh.rotor_temp - cfg.ambient_temp);
+            wh.rotor_temp += dt * (heat - cool) / Crotor;
+        }
+
+        // telemetry
+        wt.grounded = grounded;
+        if (grounded) { wt.surface = best.surface; wt.contact_point = best.point; wt.contact_normal = n; }
+        wt.load = Fn;
+        wt.slip_ratio = slip_ratio;
+        wt.slip_angle = slip_angle;
+        wt.spin = wh.spin;
+        wt.long_force = Fx;
+        wt.lat_force = Fy;
+        wt.grip_usage = usage;
+        wt.susp_travel = wh.x;
+        wt.susp_travel_norm = clampd(wh.x / std::max(ss.travel, 1e-3), 0.0, 1.0);
+        wt.susp_velocity = wh.xv;
+        wt.bottomed = bump > 0;
+        wt.bottom_out_force = bump;
+        wt.sinkage = sink;
+        wt.locked = locked;
+        wt.rotor_temp = wh.rotor_temp;
+        wt.center = centre;
+    }
+    if (mu_min < 10.0) mu_est += (mu_min - mu_est) * std::min(1.0, dt / (mu_min < mu_est ? 0.08 : 0.4));
+
+    // ---- rider balance controller (assist layer) ---------------------------
+    const double steer_lim = clampd(geo.steer_limit_deg, 5.0, 85.0) * kDeg;
+    const double front_w = clampd(w[0].load_f / std::max(0.25 * d.fz0[0], 1.0), 0.0, 1.0);
+    const double bal = crashed ? 0.0 : clampd(s.assist.balance, 0.0, 2.0);
+    double steer_target = 0, kp_arm = 0, kd_arm = 0, raw_torque = 0;
+    {
+        const double av = std::fabs(vfwd);
+        const double max_lean = clampd(s.assist.max_lean_deg, 5.0, 75.0) * kDeg;
+        const double lean_grip = s.assist.grip_lean_margin > 0 ? std::atan(s.assist.grip_lean_margin * mu_est) : max_lean;
+        const double lean_speed = std::atan(av * av / (grav * 3.0));
+        const double want = in.steer * std::min(max_lean, std::min(lean_grip, lean_speed));
+        const double slew = 2.2 * dt;                                   // rad/s target slew
+        lean_target += clampd(want - lean_target, -slew, slew);
+        const double blend = smoothstep(1.5, 4.0, av);
+        // slow trim so the steady-state lean matches the request
+        if (blend > 0.99 && front_w > 0.9 && !crashed)
+            lean_int = clampd(lean_int + (lean - lean_target) * dt, -0.12, 0.12);
+        else
+            lean_int *= 1.0 - std::min(1.0, dt / 0.5);
+        const double k_lean = 2.6, k_rate = 0.42, k_int = 1.5;
+        double a_c = grav * (std::tan(lean_target) + k_lean * (lean - lean_target) + k_rate * lean_rate + k_int * lean_int);
+        const double a_lim = 1.25 * grav * std::max(mu_est, 0.2);
+        a_c = clampd(a_c, -a_lim, a_lim);
+        const double ve = std::max(av, 2.5);
+        const double tan_gs = geo.wheelbase * a_c / (ve * ve);          // ground-plane steer
+        const double steer_ctrl = std::atan(tan_gs * std::cos(lean) / d.sin_ha);
+        const double steer_direct = in.steer * 0.7 * steer_lim;
+        steer_target = lerp(steer_direct, steer_ctrl, blend) * front_w;
+        steer_target = clampd(steer_target, -0.95 * steer_lim, 0.95 * steer_lim);
+        const double Is = std::max(geo.steer_inertia, 0.01);
+        kp_arm = bal * std::max(380.0, Is * 1600.0);
+        kd_arm = 2.0 * std::sqrt(std::max(kp_arm, 0.0) * Is);
+        raw_torque = (1.0 - std::min(bal, 1.0)) * in.steer * 35.0;      // balance=0: stick = bar torque
+
+        // roll assists (documented departures from pure physics):
+        //  * feet-down righting below ~2-3 m/s,
+        //  * modest roll hold while the front wheel is unloaded (wheelie).
+        if (!crashed && any_contact) {
+            // CoM height above the contact patch (grows a lot in a wheelie)
+            double h = geo.com_height;
+            if (w[1].grounded) h = clampd(cs.pos.y - tel.wheel[1].contact_point.y, 0.5 * h, 2.5 * h);
+            else if (w[0].grounded) h = clampd(cs.pos.y - tel.wheel[0].contact_point.y, 0.5 * h, 2.5 * h);
+            const double Ig = d.I.z + d.M * h * h;
+            const double mgh = d.M * grav * h;
+            const double w_fd = (1.0 - smoothstep(1.5, 3.5, av)) * clampd(s.assist.low_speed_stability, 0.0, 2.0);
+            const double w_wh = (1.0 - front_w) * (w[1].grounded ? 1.0 : 0.0) * std::min(bal, 1.0) * smoothstep(1.0, 3.0, av);
+            const double K = w_fd * 3.0 * mgh + w_wh * 3.0 * mgh;
+            // feet-down: hold the coordinated lean for the current turn; wheelie: a little stick authority
+            const double lean_turn = std::atan(clampd(vfwd * -om.y / grav, -0.45, 0.45));
+            const double lean_ref = K > 0 ? (w_fd * 3.0 * mgh * lean_turn + w_wh * 3.0 * mgh * in.steer * 0.10) / K : 0.0;
+            const double Dm = 2.0 * std::sqrt(std::max(K, 0.0) * Ig) * 0.8;
+            // Apply as an angular acceleration purely about the heading axis
+            // (T = I*alpha): with the bike pitched up, a plain torque about
+            // `head` would leak into yaw through the unequal roll/yaw inertias.
+            auto inertia_mul = [&](const Vec3& a) {
+                const Vec3 ab{dot(a, right), dot(a, up), -dot(a, fwd)};
+                const Vec3 ib = mul(d.I, ab);
+                return right * ib.x + up * ib.y - fwd * ib.z;
+            };
+            const Vec3 Ih = inertia_mul(head);
+            const double tau = -(K * (lean - lean_ref) + Dm * lean_rate);
+            T += Ih * (tau / std::max(dot(Ih, head), 1e-6));
+            // wheelie: nothing but the rear tyre resists yaw, so the rider also
+            // damps the yaw rate towards the coordinated rate for the current lean
+            if (w_wh > 0) {
+                const double om_y_des = -grav * std::tan(clampd(lean, -0.6, 0.6)) / std::max(av, 2.0);
+                T += inertia_mul(Y) * (-kWheelieYawDamp * w_wh * (om.y - om_y_des));
+            }
+        }
+    }
+
+    // ---- steering DOF -------------------------------------------------------
+    double steer_acc = 0;
+    {
+        const double Is = std::max(geo.steer_inertia, 0.01);
+        const Vec3 nega = a_w * -1.0;
+        const double Qc = dot(cross(front_rc - front_axis_pt, front_force), nega);
+        const double Qg = dot(cross(om, Lspin[0]) * -1.0, nega);
+        const double Q = Qc + Qg + raw_torque;
+        const double cdamp = std::max(geo.steer_damping, 0.0) + kd_arm;
+        double rate_new = (steer_rate + dt / Is * (Q + kp_arm * (steer_target - steer))) /
+                          (1.0 + dt * cdamp / Is + dt * dt * kp_arm / Is);
+        double steer_new = steer + dt * rate_new;
+        if (steer_new > steer_lim) { steer_new = steer_lim; if (rate_new > 0) rate_new = 0; }
+        if (steer_new < -steer_lim) { steer_new = -steer_lim; if (rate_new < 0) rate_new = 0; }
+        steer_acc = (rate_new - steer_rate) / dt;
+        steer_rate = rate_new;
+        steer = steer_new;
+        // gyroscopic torques: front (minus its steer-axis part), rear fully
+        const Vec3 om_f = om + nega * steer_rate;
+        const Vec3 tg = cross(om_f, Lspin[0]) * -1.0;
+        T += tg + a_w * (Is * steer_acc);
+        T += cross(om, Lspin[1]) * -1.0;
+    }
+
+    // ---- aero ---------------------------------------------------------------
+    F += v * (-0.5 * cfg.air_density * geo.drag_area * speed);
+
+    // ---- tail + body contacts ----------------------------------------------
+    bool tail_contact = false, top_contact = false;
+    double tail_scrape = 0, tail_closing = 0, body_closing = 0;
+    Surface tail_surface = tel.tail_surface;
+    {
+        const int n = cfg.body_contacts ? d.npts : 1;
+        const double lift = 0.5;
+        for (int k = 0; k < n; ++k) {
+            const BodyPoint& bp = d.pts[k];
+            const Vec3 r = right * bp.p.x + up * bp.p.y - fwd * bp.p.z;
+            GroundHit hit;
+            if (!ground.raycast(cs.pos + r + Y * lift, Y * -1.0, lift + bp.r, hit)) continue;
+            const double pen = (lift + bp.r - hit.distance) * std::max(0.0, hit.normal.y);
+            if (pen <= 0) continue;
+            const Vec3 vp = v + cross(om, r);
+            const double vn = dot(vp, hit.normal);
+            const Vec3 vt = vp - hit.normal * vn;
+            const double vt_len = length(vt);
+            if (bp.kind == 1) {
+                tail_contact = true;
+                tail_scrape = vt_len;
+                tail_surface = hit.surface;
+                tail_closing = -vn;
+            } else {
+                if (bp.kind == 2) top_contact = true;
+                if (-vn > body_closing) body_closing = -vn;
+            }
+            if (cfg.body_contacts) {
+                any_contact = true;
+                double N = kBodyK * pen - kBodyC * vn;
+                if (N < 0) N = 0;
+                const double mu_s = kBodyMu * std::min(1.0, surface_params(hit.surface).mu_long + 0.2);
+                const Vec3 Fc = hit.normal * N - vt * (mu_s * N / (vt_len + 0.25));
+                F += Fc;
+                T += cross(r, Fc);
+            }
+        }
+    }
+    const bool tail_strike = tail_contact && !tail_prev && tail_closing > kTailStrikeSpeed;
+    tail_prev = tail_contact;
+    tel.tail_contact = tail_contact;
+    tel.tail_scrape_speed = tail_contact ? tail_scrape : 0.0;
+    tel.tail_surface = tail_surface;
+
+    // ---- rider body ---------------------------------------------------------
+    // Lateral / fore-aft shift: prescribed 2nd-order servo towards the stick.
+    // Vertical: the same servo, but the legs are compliant - the rider mass is
+    // base-excited by the chassis' proper acceleration along its up axis, so
+    // landings and whoops are partly absorbed by the rider (soft end stops).
+    {
+        const RiderSpec& r = s.rider;
+        Vec3 target;
+        target.x = in.body_lat * r.shift_lat;
+        target.z = in.body_fore >= 0 ? -in.body_fore * r.shift_fore : -in.body_fore * r.shift_aft;
+        target.y = -in.crouch * r.shift_vert;
+        const double wn = std::max(r.agility, 0.5), zeta = 0.9;
+        const double den = 1.0 + dt * 2.0 * zeta * wn + dt * dt * wn * wn;
+        Vec3 vel_new = (rider_vel + (target - rider_off) * (wn * wn * dt)) * (1.0 / den);
+        // legs
+        const double wy = kRiderLegFreq * wn;
+        double sy = wy * wy * (target.y - rider_off.y) - 2.0 * zeta * wy * rider_vel.y;
+        const double lo = -r.shift_vert - 0.01, hi = 0.3 * r.shift_vert + 0.01;
+        const double ws_ = 30.0;
+        if (rider_off.y < lo) sy += ws_ * ws_ * (lo - rider_off.y) - 2.0 * ws_ * std::min(rider_vel.y, 0.0);
+        if (rider_off.y > hi) sy += ws_ * ws_ * (hi - rider_off.y) - 2.0 * ws_ * std::max(rider_vel.y, 0.0);
+        const double kc = kRiderLegCoupling;
+        const double m_eff = std::max(d.M - kc * r.mass, 0.2 * d.M);
+        const double g_term = kc * grav * (up.y - 1.0);
+        const double a_u = (dot(F, up) - r.mass * sy + r.mass * g_term) / m_eff;
+        const double ry = sy - kc * a_u - g_term;
+        vel_new.y = rider_vel.y + ry * dt;
+        const Vec3 rider_acc = (vel_new - rider_vel) * (1.0 / dt);
+        rider_vel = vel_new;
+        rider_off += rider_vel * dt;
+        const bool in_air = !w[0].grounded && !w[1].grounded;
+        const double air_scale = in_air ? s.assist.air_control : 1.0;
+        const Vec3 off_w = right * rider_off.x + up * rider_off.y - fwd * rider_off.z;
+        // (a) shifted weight / inertial load of the rider acting off-centre
+        const Vec3 spec_force = (Y * (-grav) - acc_f) * r.mass;
+        T += cross(off_w, spec_force);
+        // (b) reaction of accelerating the rider relative to the bike
+        const Vec3 acc_w = right * rider_acc.x + up * rider_acc.y - fwd * rider_acc.z;
+        const Vec3 Fr = acc_w * (-r.mass);
+        const Vec3 pos_b = d.rider_b + rider_off;
+        const Vec3 pos_w = right * pos_b.x + up * pos_b.y - fwd * pos_b.z;
+        F += Fr;
+        T += cross(pos_w, Fr) * air_scale;
+    }
+
+    // ---- integrate chassis --------------------------------------------------
+    const Vec3 acc = F * (1.0 / d.M);
+    acc_f += (acc - acc_f) * std::min(1.0, dt / 0.02);
+    cs.lin_vel = v + acc * dt;
+    {
+        const Vec3 wb = qrot_inv(q, om);
+        const Vec3 tb = qrot_inv(q, T);
+        const Vec3 Iw_ = mul(d.I, wb);
+        const Vec3 wdot = mul(d.Iinv, tb - cross(wb, Iw_));
+        cs.ang_vel = qrot(q, wb + wdot * dt);
+    }
+    cs.pos = cs.pos + cs.lin_vel * dt;
+    cs.rot = qintegrate(q, cs.ang_vel, dt);
+
+    // ---- powertrain state, flight bookkeeping -------------------------------
+    powertrain_integrate(s.power, pt, pt_out, speed, cfg.ambient_temp, dt);
+    const bool airborne = !w[0].grounded && !w[1].grounded;
+    if (airborne) air_time += dt; else air_time = 0;
+    landing_impact *= 1.0 - std::min(1.0, dt / 0.6);
+    tel.airborne = airborne;
+    tel.air_time = air_time;
+
+    // ---- crash detection ----------------------------------------------------
+    // A loop-out can throw the bike clear of the ground before it passes
+    // vertical, so remember recent grounded wheelies (a back-flip off a jump
+    // never sets this and is not a crash while airborne).
+    if (w[1].grounded && pitch > 45.0 * kDeg) since_wheelie = 0; else since_wheelie += dt;
+    if (cfg.crash_detection && !crashed) {
+        CrashReason r = CrashReason::None;
+        if (pitch > kCrashLoop && since_wheelie < 1.5) {
+            r = CrashReason::LoopOut;
+        } else if (any_contact || tail_contact) {
+            if (std::fabs(lean) > kCrashLean) {
+                const double vlat = dot(v, right_h);
+                r = (lean * vlat > 0 && std::fabs(vlat) > 1.5) ? CrashReason::HighSide : CrashReason::LowSide;
+            } else if (pitch > kCrashLoop || (tail_strike && pitch > 50.0 * kDeg)) {
+                r = CrashReason::LoopOut;
+            } else if (pitch < kCrashEndo) {
+                r = CrashReason::Endo;
+            } else if (top_contact || body_closing > kImpactSpeed || impact_speed > 14.0) {
+                r = CrashReason::Impact;
+            }
+        }
+        if (r != CrashReason::None) { crashed = true; reason = r; }
+    }
+}
+
+// ============================================================================
+BikeSim::BikeSim(const BikeSpec& spec, const SimConfig& cfg) : impl_(new Impl) {
+    impl_->spec = spec;
+    impl_->cfg = cfg;
+    impl_->derive();
+    impl_->reset_state();
+}
+BikeSim::~BikeSim() { delete impl_; }
+
+void BikeSim::reset(const ChassisState& chassis) {
+    impl_->derive();
+    impl_->reset_state();
+    Impl& m = *impl_;
+    m.tel.speed = length(chassis.lin_vel);
+    const Vec3 right = qrot(chassis.rot, {1, 0, 0}), up = qrot(chassis.rot, {0, 1, 0}), fwd = qrot(chassis.rot, {0, 0, -1});
+    const Vec3 cb[2] = {m.d.piv_b + m.d.ef_b * m.spec.geo.fork_offset, m.d.rc_b};
+    for (int i = 0; i < 2; ++i)
+        m.tel.wheel[i].center = chassis.pos + right * cb[i].x + up * cb[i].y - fwd * cb[i].z;
+}
+
+void BikeSim::advance(double dt, int substeps, const BikeInput& input,
+                      const IGroundQuery& ground, ChassisState& chassis) {
+    Impl& m = *impl_;
+    if (!(dt > 0)) return;
+    if (substeps < 1) substeps = 1;
+    const double h = dt / substeps;
+    const Vec3 v0 = chassis.lin_vel;
+    chassis.rot = qnormalized(chassis.rot);
+    for (int i = 0; i < substeps; ++i) m.substep(h, input, ground, chassis);
+
+    // ---- telemetry ----------------------------------------------------------
+    BikeTelemetry& t = m.tel;
+    const Vec3 Y{0, 1, 0};
+    const Vec3 right = qrot(chassis.rot, {1, 0, 0});
+    const Vec3 up = qrot(chassis.rot, {0, 1, 0});
+    const Vec3 fwd = qrot(chassis.rot, {0, 0, -1});
+    Vec3 head = cross(Y, right);
+    {
+        double l = length(head);
+        head = l > 1e-3 ? head * (1.0 / l) : normalized(Vec3{fwd.x, 0, fwd.z}, {0, 0, -1});
+    }
+    const Vec3 right_h = cross(head, Y);
+    const double cos_lean = std::sqrt(right.x * right.x + right.z * right.z);
+    t.speed = length(chassis.lin_vel);
+    t.forward_speed = dot(chassis.lin_vel, head);
+    t.lean_angle = std::atan2(-right.y, cos_lean);
+    t.pitch_angle = std::atan2(fwd.y * cos_lean, up.y);
+    t.steer_angle = m.steer;
+    t.yaw_rate = -chassis.ang_vel.y;
+    const double vlat = dot(chassis.lin_vel, right_h);
+    t.drift_angle = t.speed > 1.0 ? std::atan2(vlat, std::fabs(t.forward_speed)) : 0.0;
+    const Vec3 acc = (chassis.lin_vel - v0) * (1.0 / dt);
+    t.accel_long = dot(acc, head);
+    t.accel_lat = dot(acc, right_h);
+    t.landing_impact = m.landing_impact;
+    const PowertrainOut& po = m.pt_out;
+    t.motor_rpm = std::fabs(m.w[1].spin) * m.spec.power.gear_ratio * 60.0 / (2.0 * kPi);
+    t.motor_torque = po.motor_torque;
+    t.wheel_torque = po.wheel_torque;
+    t.power_kw = po.power_w * 1e-3;
+    t.battery_voltage = m.pt.v_batt;
+    t.battery_current = po.battery_current;
+    t.phase_current = po.phase_current;
+    t.soc = m.pt.soc;
+    t.motor_temp = m.pt.motor_temp;
+    t.motor_temp_norm = clampd((m.pt.motor_temp - m.cfg.ambient_temp) /
+                               std::max(m.spec.power.motor_temp_limit - m.cfg.ambient_temp, 1.0), 0.0, 1.0);
+    t.ctrl_temp = m.pt.ctrl_temp;
+    t.thermal_derate = thermal_derate(m.spec.power, m.pt);
+    t.power_map = input.power_map;
+    t.regen_level = std::clamp(input.regen_level, 0, 3);
+    t.rider_offset = m.rider_off;
+    t.crashed = m.crashed;
+    t.crash_reason = m.reason;
+}
+
+const BikeTelemetry& BikeSim::telemetry() const { return impl_->tel; }
+const BikeSpec& BikeSim::spec() const { return impl_->spec; }
+void BikeSim::set_spec(const BikeSpec& spec) {
+    impl_->spec = spec;
+    impl_->derive();
+}
+double BikeSim::steer_angle() const { return impl_->steer; }
+double BikeSim::wheel_rotation(int i) const { return impl_->w[i == 0 ? 0 : 1].rot; }
+void BikeSim::clear_crash() {
+    impl_->crashed = false;
+    impl_->reason = CrashReason::None;
+}
+double BikeSim::total_mass() const { return impl_->d.M; }
+Vec3 BikeSim::inertia_diagonal() const { return impl_->d.I; }
+
+}  // namespace ebike

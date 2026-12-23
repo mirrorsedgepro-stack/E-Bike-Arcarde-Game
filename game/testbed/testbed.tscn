@@ -1,0 +1,28 @@
+[gd_scene load_steps=6 format=3]
+
+[ext_resource type="Script" path="res://testbed/testbed.gd" id="1_testbed"]
+[ext_resource type="PackedScene" path="res://bike/player_bike.tscn" id="2_bike"]
+[ext_resource type="Script" path="res://camera/chase_camera.gd" id="3_camera"]
+[ext_resource type="Script" path="res://input/rider_input.gd" id="4_input"]
+[ext_resource type="Script" path="res://ui/hud.gd" id="5_hud"]
+
+[node name="Testbed" type="Node3D"]
+script = ExtResource("1_testbed")
+
+[node name="Bike" parent="." instance=ExtResource("2_bike")]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0.7, 0)
+
+[node name="RiderInput" type="Node" parent="."]
+script = ExtResource("4_input")
+bike_path = NodePath("../Bike")
+
+[node name="ChaseCamera" type="Camera3D" parent="."]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 2.2, 4.4)
+current = true
+far = 900.0
+script = ExtResource("3_camera")
+target_path = NodePath("../Bike")
+
+[node name="HUD" type="CanvasLayer" parent="."]
+script = ExtResource("5_hud")
+bike_path = NodePath("../Bike")

@@ -146,6 +146,10 @@ struct AssistSpec {
     double max_lean_deg = 52.0;      // stick full deflection
     double wheelie_assist = 0.0;     // 0 = manual balance point only
     double air_control = 1.0;        // scales rider reaction torques in the air
+    // (addition) stick lean is capped at atan(grip_lean_margin * mu), mu being
+    // the lateral grip left under the tyres after drive/brake forces took
+    // their share, so full stick never asks for more than the grip can give. <= 0 disables the cap (raw: the rider can low-side at will).
+    double grip_lean_margin = 0.84;
 };
 struct BikeSpec {
     const char*    name = "unnamed";
@@ -160,8 +164,8 @@ struct BikeSpec {
 
 enum class BikePreset : uint8_t {
     DiyHub1000W = 0,   // Tier 1: heavy MTB frame, rear hub motor, weak brakes
-    LightEmoto6kW,     // Tier 2: Light Bee / Sting class mid-drive
-    Emoto20kW,         // Tier 3: 72V Ultra-class
+    LightEmoto6kW,     // Tier 2: light mid-drive e-moto
+    Emoto20kW,         // Tier 3: 72V high-power e-moto
     Apex60kW,          // Tier 4: 80 hp full-size MX e-moto class
     Count
 };
@@ -291,6 +295,13 @@ public:
     double               steer_angle() const;
     double               wheel_rotation(int i) const;     // accumulated rad, for visuals
     void                 clear_crash();
+
+    // --- additions (core v1) -------------------------------------------------
+    // Mass / principal inertia (body axes x=pitch, y=yaw, z=roll) the core
+    // integrates the chassis with. Hosts that let their own engine integrate
+    // the pose (Jolt) should give the body the same values.
+    double               total_mass() const;
+    Vec3                 inertia_diagonal() const;
 
 private:
     struct Impl;

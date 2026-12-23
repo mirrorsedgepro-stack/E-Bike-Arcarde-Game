@@ -1,0 +1,21 @@
+# E-Bike sim: let the logged-in seat user open the DualSense hidraw node so the
+# game can drive adaptive triggers + rumble directly (native/feedback).
+#
+# You probably do NOT need this file: Steam's `steam-devices` rules (Arch:
+# package `steam` or `game-devices-udev`) already grant uaccess for these
+# controllers. Check with:   ls -l /dev/hidraw*   /   getfacl /dev/hidrawN
+#
+# Install (needs root, not done by the build):
+#   sudo cp 70-ebike-dualsense.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload && sudo udevadm trigger
+# then re-plug / re-pair the controller.
+
+# DualSense (054c:0ce6) — USB
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="054c", ATTRS{idProduct}=="0ce6", MODE="0660", TAG+="uaccess"
+# DualSense — Bluetooth
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", KERNELS=="*054C:0CE6*", MODE="0660", TAG+="uaccess"
+
+# DualSense Edge (054c:0df2) — USB
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="054c", ATTRS{idProduct}=="0df2", MODE="0660", TAG+="uaccess"
+# DualSense Edge — Bluetooth
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", KERNELS=="*054C:0DF2*", MODE="0660", TAG+="uaccess"

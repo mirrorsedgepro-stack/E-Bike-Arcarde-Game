@@ -1,0 +1,10 @@
+# Headless verification of ebike_core. No test framework; plain CHECK macro.
+if(TARGET ebike_core_tests)
+    return()
+endif()
+add_executable(ebike_core_tests core_tests.cpp)
+target_link_libraries(ebike_core_tests PRIVATE ebike_core)
+target_compile_features(ebike_core_tests PRIVATE cxx_std_20)
+target_compile_options(ebike_core_tests PRIVATE -O2 -Wall -Wextra)
+add_test(NAME ebike_core_tests COMMAND ebike_core_tests)
+set_tests_properties(ebike_core_tests PROPERTIES TIMEOUT 300)

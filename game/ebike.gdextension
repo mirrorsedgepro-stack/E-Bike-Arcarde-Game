@@ -1,0 +1,12 @@
+[configuration]
+
+entry_symbol = "ebike_library_init"
+compatibility_minimum = "4.8"
+reloadable = true
+
+[libraries]
+
+; Built by scripts/build.sh. The editor and `godot --path game` load the
+; debug entry; exported release builds load the release entry.
+linux.debug.x86_64 = "res://bin/libebike.linux.template_debug.x86_64.so"
+linux.release.x86_64 = "res://bin/libebike.linux.template_release.x86_64.so"

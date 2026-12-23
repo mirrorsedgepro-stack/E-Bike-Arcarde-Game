@@ -1,0 +1,42 @@
+// Electric powertrain model (battery sag, controller limits, motor, thermal).
+#pragma once
+#include "ebike/api.hpp"
+
+namespace ebike {
+
+struct PowertrainState {
+    double soc = 1.0;
+    double v_batt = 0.0;       // sagged terminal voltage (lagged one sub-step)
+    double motor_temp = 25.0;
+    double ctrl_temp = 25.0;
+};
+
+struct PowertrainOut {
+    double wheel_torque = 0;   // N m at the rear wheel (- = regen)
+    double dtorque_dspin = 0;  // d(wheel_torque)/d(wheel spin), <= 0
+    double motor_torque = 0;   // N m at the shaft
+    double phase_current = 0;  // A (magnitude)
+    double battery_current = 0;// A (- = charging)
+    double voltage = 0;        // V sagged
+    double power_w = 0;        // electrical W (- = regen)
+    double derate = 1;
+};
+
+struct PowerMapParams { double power_frac, phase_frac, curve; };
+PowerMapParams power_map_params(PowerMap m);
+
+double pack_open_circuit_voltage(const PowertrainSpec& s, double soc);
+double motor_kt(const PowertrainSpec& s);
+double thermal_derate(const PowertrainSpec& s, const PowertrainState& st);
+
+// Pure function of the current state; does not modify `st`.
+PowertrainOut powertrain_eval(const PowertrainSpec& s, const PowertrainState& st,
+                              double throttle, PowerMap map, int regen_level,
+                              double wheel_spin, double wheel_radius);
+
+// Integrate SoC, sag and temperatures using the currents of `out`.
+void powertrain_integrate(const PowertrainSpec& s, PowertrainState& st,
+                          const PowertrainOut& out, double speed,
+                          double ambient, double dt);
+
+}  // namespace ebike
