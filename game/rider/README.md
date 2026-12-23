@@ -1,9 +1,11 @@
 # Rider (`res://rider`)
 
-Procedural, physically coupled rider for the player bike: a `Skeleton3D` posed
-every physics tick with analytic two-bone IK from the bike's telemetry, the
-freestyle trick system, leg-out cornering and a ragdoll bail. No imported
-assets; everything is built in code.
+Procedural, physically coupled rider for the player bike (and for every other
+player's bike): a complete human body on a `Skeleton3D`, posed every physics
+tick with analytic two-bone IK from the bike's telemetry and the rider's
+controls, on top of a spring-damper body driven by the bike's real
+accelerations; the freestyle trick system, leg-out cornering and a ragdoll
+bail. No imported assets; everything is built in code.
 
 | File | What |
 |---|---|
@@ -14,17 +16,25 @@ assets; everything is built in code.
 | `trick_library.gd` | `TrickLibrary`: the seven default tricks, `register()` for more |
 | `trick_controller.gd` | `TrickController`: the state machine (no scene access) |
 | `leg_out.gd` | `LegOutController`: when the inside leg comes out, foot-down at a stop |
-| `rider_ragdoll.gd` | `RiderRagdoll`: 11 capsule bodies + 10 joints |
-| `rider_mesh_builder.gd` | `RiderMeshBuilder`: the placeholder's single skinned mesh |
+| `rider_body_dynamics.gd` | `RiderBodyDynamics`: pelvis / torso / head as damped springs driven by the bike's acceleration |
+| `rider_ragdoll.gd` | `RiderRagdoll`: 11 capsule bodies (+ boots) + 10 joints |
+| `rider_mesh_builder.gd` | `RiderMeshBuilder`: the body mesh (two LODs), the colour kits, the material |
 
 Tests: `tests/rider_logic_test.gd` (fake bikes, ~500 checks),
-`tests/rider_ride_test.tscn` (real bike in the testbed), and two scenes that
-need a display: `tests/rider_pose_shots.tscn` (contact sheets of every pose)
-and `tests/rider_render_check.tscn` (kicker jump + bail in the testbed).
+`tests/rider_body_test.gd` (the body: parts and proportions, joint limits
+over a sweep of everything, response to braking / throttle / lean / jumps,
+frame-rate independence, a 60 s ride with crash, ragdoll and re-seat, cost),
+`tests/rider_ride_test.tscn` (real bike in the testbed), and three scenes
+that need a display: `tests/rider_body_shots.tscn` (three views of each
+riding situation, close-ups of hands and feet, a remote rider near and far),
+`tests/rider_pose_shots.tscn` (contact sheets of every pose) and
+`tests/rider_render_check.tscn` (kicker jump + bail in the testbed).
 
 ```
 tools/godot --headless --path game --import
 tools/godot --headless --path game -s res://tests/rider_logic_test.gd
+tools/godot --headless --path game -s res://tests/rider_body_test.gd
+tools/godot --path game res://tests/rider_body_shots.tscn -- --out=../build/rider_shots [--preset=0..3] [--kit=0..5] [--tag=name]
 tools/godot --headless --path game --fixed-fps 120 res://tests/rider_ride_test.tscn
 tools/godot --path game res://tests/rider_pose_shots.tscn -- --out=/tmp/shots [--preset=0..3]
 ```
@@ -83,47 +93,141 @@ per-frame allocation): read it, do not keep or modify it.
 
 ## Rig structure
 
-Bones (real `Skeleton3D`, 17 bones, parents first):
+Bones (real `Skeleton3D`, 19 bones, parents first):
 
 ```
 pelvis
 ├─ spine ─ chest ─ neck ─ head
-│            ├─ upper_arm_l ─ lower_arm_l ─ hand_l
-│            └─ upper_arm_r ─ lower_arm_r ─ hand_r
+│            ├─ upper_arm_l ─ lower_arm_l ─ hand_l ─ fingers_l
+│            └─ upper_arm_r ─ lower_arm_r ─ hand_r ─ fingers_r
 ├─ upper_leg_l ─ lower_leg_l ─ foot_l
 └─ upper_leg_r ─ lower_leg_r ─ foot_r
 ```
 
-Placeholder proportions: 1.78 m standing (`rider_height` scales everything),
-thigh 0.42, shin 0.395, upper arm 0.30, forearm 0.27, hips 0.18 wide,
-shoulders 0.38. The body is one rigid-skinned `ArrayMesh` (one surface, one
-draw call, ~2 k vertices, vertex colours): MX helmet with peak, chin bar
-and goggles, jersey with chest plate, elbow/knee guards, gloves, boots.
+`fingers_*` are optional in a replacement skeleton (`FIRST_OPTIONAL_BONE`).
+
+### The body
+
+1.78 m standing (`rider_height` scales everything): hip joints at 0.945 m,
+thigh 0.43, shin 0.43, upper arm 0.31, forearm 0.26, hips 0.18 wide,
+shoulders 0.38, torso (hip to shoulder) 0.485. One skinned `ArrayMesh` per
+LOD, one surface, one shared `ShaderMaterial` (vertex colour = albedo, vertex
+alpha = roughness), so a rider is one draw call:
+
+| | triangles | shown |
+|---|---|---|
+| LOD 0 (`Body`) | 3804 | up to `lod_distance` (22 m) |
+| LOD 1 (`BodyFar`) | 1232 | beyond it (2 m hysteresis) |
+
+Every limb is a lofted tube of rounded rings that runs *through* its joint
+with a blended ring at the joint (two bones per vertex), with a ball at the
+shoulder and hip, so elbows, knees, shoulders and hips stay closed at any
+bend. Parts: MX helmet with peak, chin bar and a dark visor; neck; jersey
+(chest, abdomen) with flank panels; pants (pelvis, thighs, shins) with knee
+guards; elbow guards; gloves with cuff, knuckle guard, thumb and a separate
+finger block (it curls round the grip, and opens over the brake lever);
+tall boots with a sole. No logos or brand marks.
+
+Colours: `kit_preset` picks one of `RiderMeshBuilder.KITS` (Cobalt, Ember,
+Lime, Sand, Violet, Slate: jersey, accent, pants, gloves, boots, helmet,
+visor); `kit_preset = -1` uses the four `*_color` exports instead;
+`set_kit(i)` switches at run time. Meshes are cached per (scale, kit, LOD),
+so riders in the same kit share one mesh. Other players' riders take a kit
+from their `entity_id` unless one was set.
 
 Solve order per physics tick (all in the bike body frame, +X right, +Y up,
 -Z forward, origin = centre of mass):
 
-1. **Pelvis** = seat + stand-up offset + telemetry `rider_offset` x
-   `shift_visual_gain` + a vertical spring (`bob_*`) driven by the bike's
-   acceleration along its up axis (the pelvis lags the bike over whoops and
-   sinks on landings) + the trick's `pelvis_offset`.
+1. **What the bike does**: the frame's specific force minus 1 g (from the
+   change of `linear_velocity`, in bike axes, clipped and low-passed over
+   25 ms) and its angular acceleration. Zero when cruising, `(0, -g, 0)` in
+   free fall, forward under braking, up in a compression or a banked corner.
+2. **What the rider does**: `steer`, `throttle`, `front_brake`,
+   `rear_brake`, `body_lat`, `body_fore` are read from the bike when it has
+   them (`EBikeBody3D` does: they are what `RiderInput` wrote this tick).
+   Bikes without them (AI, other players) get an estimate: throttle / brake
+   from the fore-aft acceleration (or the proxy's replicated `throttle`),
+   lean and weight from the replicated `rider_offset`, steer from the steer
+   angle. `get_control_state()` returns what was used.
+3. **Body dynamics** (`RiderBodyDynamics`, see below) turn 1 into a pelvis
+   offset, torso pitch / roll and head lag.
+4. **Pelvis** = seat + stand-up offset + telemetry `rider_offset` x
+   `shift_visual_gain` (so the visible weight shift is the one the sim
+   applied) + hang-off + the dynamics' offset + the trick's `pelvis_offset`.
    "Standing" blends in when airborne, on rough ground (suspension
    velocity), on loose surfaces at speed, when the rider shifts fore/aft or
    crouches; it blends out for leg-out.
-2. **Torso** pitch / roll / yaw: forward lean (seated 0.36 rad, standing
-   0.68), more when weight is forward, in a wheelie and under acceleration;
-   roll leans *with* the bike on asphalt and stays upright (bike leaned under
-   the rider) on dirt; spread over pelvis, spine and chest.
-3. **Reach**: the pelvis is pulled toward the pegs, then the grips, until
-   every limb that is holding on can reach (hands win).
-4. **Arms / legs**: `TwoBoneIK`, wrists to the steered grips (the grips turn
+5. **Torso** pitch / roll / yaw: forward lean (seated 0.36 rad, standing
+   0.68), more when weight is forward and in a wheelie, plus the dynamics;
+   roll leans *with* the bike on asphalt and stays upright (bike leaned
+   under the rider) on dirt. **Hang-off**: lean input moves hips and
+   shoulders to the inside, scaled by lean angle and speed (`hang_off`), the
+   inside knee opens; a fresh steering input shows as a push of the
+   shoulders before the bike has leaned (countersteer). Spread over pelvis,
+   spine and chest.
+6. **Reach**: the pelvis is moved until every limb that is holding on is
+   within its joint range: not straighter than `max_limb_stretch` (elbows /
+   knees stop at ~154 degrees) and not folded past `min_arm_fold` /
+   `min_leg_fold`. A limb that is letting go stops pulling gradually.
+7. **Arms / legs**: `TwoBoneIK`, wrists to the steered grips (the grips turn
    about `steer_axis` by `bike.get_steer_angle()`), ankles to the pegs;
-   elbows out, knees forward-out. Trick limbs follow a quadratic Bezier from
-   their mount to the trick target (`limb_via` bulges the path).
-5. **Head**: stays `head_level` (75 %) level against the bike's lean and
-   pitch, yaws into the turn (lean + steer), within neck limits.
-6. Bone poses are written as rotations relative to the parent (plus the
-   pelvis position).
+   elbows out, knees forward-out. The bend direction of each elbow / knee
+   swings at no more than `joint_swing_rate` rad/s, so it cannot flip.
+   Trick limbs follow a quadratic Bezier from their mount to the trick
+   target (`limb_via` bulges the path).
+8. **Hands**: the right wrist rolls about the bar with the throttle
+   (`throttle_wrist_roll`), the fingers of each hand open from the grip onto
+   the lever with that hand's brake.
+9. **Head**: stays `head_level` (75 %) level against the bike's lean and
+   pitch, yaws into the turn (lean + steer), lags the torso (its own
+   spring), within neck limits.
+10. Bone poses are written as rotations relative to the parent (plus the
+    pelvis position).
+
+### Body dynamics
+
+`RiderBodyDynamics` is five damped oscillators `x'' + 2 z w x' + w^2 x =
+w^2 * target`, where the target is `-gain * acceleration`: the body is a mass
+on the legs / arms / spine, pushed by the bike. Each is integrated with the
+exact transition matrix for the tick's `dt` (computed once per `dt`), so the
+motion is the same at 60, 120 or 240 Hz and stable at any step (tested).
+
+| Spring | Driven by | Hz / damping | Gain | Limit |
+|---|---|---|---|---|
+| pelvis up-down, standing | vertical accel | 2.3 / 0.50 | 4.8 mm per m/s^2 | -0.20 .. +0.09 m |
+| pelvis up-down, seated | vertical accel | 5.0 / 0.75 | 1.2 mm per m/s^2 | -0.022 .. +0.06 m |
+| pelvis fore-aft slide | fore-aft accel | 2.6 / 0.75 | 3.0 (seated) / 6.5 (standing) mm per m/s^2 | 0.09 m |
+| torso pitch / roll | fore-aft / lateral accel + angular accel | 1.9 / 0.55 | 0.024 / 0.018 rad per m/s^2 | 0.36 / 0.30 rad |
+| head pitch / roll (lag) | same | 2.8 / 0.45 | 0.012 rad per m/s^2 | 0.30 rad |
+
+So: 8 m/s^2 of braking pitches the chest ~0.22 rad forward, slides the hips
+2.4 cm forward and bends the elbows ~20 degrees; 6 m/s^2 of drive does the
+opposite (-0.16 rad, elbows +18 degrees); in free fall the standing rider
+rises 4.6 cm off the bike; a 40 m/s^2 landing sinks the pelvis 12.5 cm into
+the legs; in a coordinated corner the force is along the bike's up axis, so
+the rider is pressed down, not thrown sideways.
+
+Where to tune: the fields of `RiderBodyDynamics` (`rig.get_dynamics()`) for
+each spring; on the rig `dynamics_gain` (all of it, 0 = off), `hang_off`,
+`input_response` (control-driven posture), `throttle_wrist_roll`,
+`joint_swing_rate`, `max_limb_stretch`, `min_arm_fold`, `min_leg_fold`,
+`head_level`, `shift_visual_gain`.
+
+Teleports (more than 3 m in a tick), re-seats and re-binds reset every
+velocity history, so nothing lurches. Weight shift and leg-out are low-passed
+over 30 ms before posing, lean input twice, so a reversal changes the body's
+velocity gradually.
+
+### Other players' riders
+
+`NetWorldView` adds a `RiderRig` to every `RemoteBikeProxy` (group
+`remote_bikes`). The rig needs nothing beyond what is already replicated:
+the proxy's interpolated transform and velocities (-> the same body
+dynamics, over an 80 ms low-pass because velocity arrives in steps),
+`rider_offset`, `throttle`, lean / pitch / steer angle, the trick and
+leg-out state. Brake fingers and lean input are estimates there. Beyond
+`remote_full_rate_distance` (30 m) from the camera the rig solves every 3rd
+tick, beyond three times that every 8th.
 
 ### Swapping in a real character
 
@@ -227,9 +331,11 @@ not reported to the bike; `foot_down_when_stopped`).
 ## Ragdoll
 
 On the bike's `crashed` signal (or telemetry `crashed`), on a landing bail,
-or `rig.bail(reason)`: 11 `RigidBody3D` capsules (pelvis, chest, head,
-2 x upper/lower arm, 2 x upper/lower leg; mass split of the spec's rider
-mass, 78 kg by default) joined by 6 `ConeTwistJoint3D` (spine, neck,
+or `rig.bail(reason)`: 11 `RigidBody3D` capsules sized like the body
+(pelvis, chest, head, 2 x upper/lower arm, 2 x upper/lower leg, the lower
+legs with a second capsule for the boot; the spec's rider mass, 78 kg by
+default, split by standard segment fractions: head 8.1 %, trunk 49.7 %, each
+arm 5.0 %, each leg 16.1 %) joined by 6 `ConeTwistJoint3D` (spine, neck,
 shoulders, hips) and 4 limited `HingeJoint3D` (elbows, knees; limits offset
 by the bend the joint already has, because Jolt takes the spawn pose as
 zero). Each body starts with the bike's linear + angular velocity plus its
@@ -238,18 +344,27 @@ Bodies are on layer 3 (`ragdoll_layer` = 4) and collide with layer 1 only:
 not with the bike (layer 2) and not with each other. CCD is on.
 
 The skeleton is not hidden: while ragdolled it is switched to world space
-(`top_level`) and posed from the bodies, so a replacement character
+(`top_level`, the node itself follows the pelvis so culling and the LOD
+ranges keep working) and posed from the bodies, so a replacement character
 ragdolls too. `ragdoll_settled` fires when the fastest body has been below
 0.3 m/s for 0.5 s (or Jolt put them to sleep); 1.5 s later the bodies are
 frozen (static) and cost nothing. `recover()` frees the bodies and re-seats
-the rider.
+the rider: when the body lies within `recover_blend_radius` (2.5 m) of the
+bike the pose blends from where it lay onto the bike over
+`recover_blend_time` (0.45 s, `is_reseating()`), else it snaps. A landing
+bail with the ragdoll switched off blends the limbs back over 0.3 s.
 
 ## Performance
 
 Measured headless on the target mini PC (GDScript, 120 Hz physics):
 
-* rig tick (telemetry read, trick + leg-out logic, full pose solve, 17 bone
-  writes): ~37 us riding, ~41 us mid-trick = ~0.5 % of a 60 FPS frame;
+* rig tick (telemetry + control read, body dynamics, trick + leg-out logic,
+  full pose solve, 19 bone writes), best of 12 runs of 960 ticks: ~42 us for
+  the local rider (the old 17-bone rig without dynamics: ~29 us measured the
+  same way); a single run on a busy machine reads 50-65 us;
+* other players' riders: ~42 us within 30 m of the camera, ~14 us per tick
+  beyond (every 3rd tick), ~6 us beyond 90 m (every 8th);
+* 3804 triangles (LOD 0) / 1232 (LOD 1), one draw call per rider;
 * no per-tick allocations in the solve (one shared `TwoBoneIK`, preallocated
   arrays, the contract Dictionary is reused); the only per-tick Dictionary is
   the bike's own `get_telemetry()`;
@@ -266,14 +381,30 @@ velocity inheritance, settling, cleanup; with the real bike: a clean
 one-footer off the kicker, a superman held into the landing (bail +
 ragdoll), a loop-out crash (ragdoll, automatic recover).
 
-Looked at in screenshots (virtual compositor, placeholder bike): seated,
-standing, wheelie, cornering, leg-out, all seven tricks, foot-down, ragdoll.
+Also by `rider_body_test.gd`: every body part has a bone and skin, segment
+lengths in adult ranges, both LODs within budget; over a 40 s sweep of lean,
+steer, pitch, weight shift, brake, throttle, bumps, jumps, all seven tricks,
+leg-out and stops on three bike geometries: elbows 34..154 degrees, knees
+47..154, none bent the wrong way, no joint step above 0.11 m per tick and no
+change of step above 5.2 cm (a knee, when the swing limiter engages); the
+response numbers quoted above; 60 / 120 / 240 Hz give the same motion; 60 s
+ride with crash, ragdoll and re-seat stays finite and bounded.
+
+Looked at in screenshots (virtual compositor, two placeholder bikes of 1.16
+and 1.485 m wheelbase): seated, braking, accelerating, wheelie, full lean,
+airborne, landing, tricks, foot-down, standing on dirt, ragdoll, re-seat,
+a remote rider near and far (LOD 1), close-ups of hands and boots.
 They read as the intended poses.
 
 Not verified:
 
 * motion quality - nobody has watched it move: trick transitions, the
-  pelvis spring over whoops, head motion, leg-out timing in real corners;
+  body springs over whoops, head motion, leg-out timing in real corners;
+  the spring rates and gains are by calculation and still frames;
+* the re-seat blend passes the body through the bike when it lay in front
+  of it (0.45 s);
+* full lean with full lean input is a deep hang-off (hips 0.2 m, shoulders
+  0.3 m inside); `hang_off` scales it;
 * pose tuning beyond "reads correctly" (the legs pass close to the bike in
   can-can / nac-nac, limbs can clip the placeholder bike and each other);
 * the trick input on a real controller (no pad attached): thresholds, how

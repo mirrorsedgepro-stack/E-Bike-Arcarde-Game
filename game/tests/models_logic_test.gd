@@ -53,13 +53,12 @@ func _run() -> void:
 
 func _test_registry() -> void:
 	print("registry")
-	for id: StringName in [&"testbed", &"tokyo", &"tokyo_centre", &"sydney"]:
+	for id: StringName in [&"testbed", &"tokyo", &"tokyo_centre", &"oran_park"]:
 		_check(MapRegistry.has_map(id), "registry has %s" % id)
 	var tokyo := MapRegistry.get_map(&"tokyo")
 	_check(tokyo != null and tokyo.left_hand_traffic, "tokyo keeps left")
 	_check(tokyo != null and tokyo.playable and ResourceLoader.exists(tokyo.scene_path), "tokyo scene exists")
-	_check(not MapRegistry.get_map(&"sydney").playable, "sydney is a placeholder")
-	_check(MapRegistry.get_map(&"sydney").instantiate() == null, "placeholder map does not instantiate")
+	_check(not MapRegistry.has_map(&"sydney"), "sydney placeholder is gone")
 	_check(MapRegistry.playable_ids().has(&"testbed"), "testbed is playable")
 	if tokyo != null:
 		_notes.append("tokyo installed=%s missing=%d" % [tokyo.is_installed(), tokyo.missing_files().size()])

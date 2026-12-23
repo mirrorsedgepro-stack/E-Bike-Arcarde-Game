@@ -1,0 +1,19 @@
+[gd_resource type="Resource" script_class="StuntDefinition" format=3]
+
+[ext_resource type="Script" path="res://stunts/stunt_definition.gd" id="1_g5m2n"]
+
+[resource]
+script = ExtResource("1_g5m2n")
+id = &"grind_feeble"
+display_name = "Feeble / Smith Grind"
+order = 7
+tier = 2
+category = &"grind"
+difficulty = 5
+base_xp = 110.0
+base_cash = 45.0
+per_second = true
+requirement = "Angled rail grind that needs active roll-balance counter-steering"
+params = {
+"max_roll_error_deg": 20.0
+}

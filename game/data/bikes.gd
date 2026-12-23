@@ -50,6 +50,7 @@ const TIER_STOCK := {
 			"flags": {"left_hand_rear_brake": true}},
 		"bars": {"name": "720 mm alloy bars", "mass": 0.5},
 		"pegs": {"name": "Flat pedals", "mass": 0.4},
+		"scrape_bar": {"name": "No scrape bar", "mass": 0.0},
 		"wrap": {"name": "Rattle-can factory finish", "mass": 0.0},
 	},
 	2: {
@@ -68,6 +69,7 @@ const TIER_STOCK := {
 			"flags": {"left_hand_rear_brake": false}},
 		"bars": {"name": "Stock bars", "mass": 0.9},
 		"pegs": {"name": "Stock pegs", "mass": 0.5},
+		"scrape_bar": {"name": "Plastic tail guard", "mass": 0.0},
 		"wrap": {"name": "Factory plastics", "mass": 0.0},
 	},
 	3: {
@@ -86,6 +88,7 @@ const TIER_STOCK := {
 			"flags": {"left_hand_rear_brake": false}},
 		"bars": {"name": "Stock bars", "mass": 1.0},
 		"pegs": {"name": "Stock pegs", "mass": 0.6},
+		"scrape_bar": {"name": "Plastic tail guard", "mass": 0.0},
 		"wrap": {"name": "Factory plastics", "mass": 0.0},
 	},
 	4: {
@@ -104,6 +107,7 @@ const TIER_STOCK := {
 			"flags": {"left_hand_rear_brake": false}},
 		"bars": {"name": "Stock bars", "mass": 1.1},
 		"pegs": {"name": "Stock pegs", "mass": 0.7},
+		"scrape_bar": {"name": "Plastic tail guard", "mass": 0.0},
 		"wrap": {"name": "Factory plastics", "mass": 0.0},
 	},
 }

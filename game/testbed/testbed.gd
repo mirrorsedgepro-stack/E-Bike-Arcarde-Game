@@ -54,6 +54,8 @@ var garage_menu: GarageMenu
 var scorer: StuntScorer
 var stunt_hud: StuntHud
 var rider: RiderRig
+## Realistic / Arcade handling of the player's bike (H, garage menu).
+var handling: HandlingControl
 
 var _garage_dirty := false
 
@@ -118,6 +120,11 @@ func _ready() -> void:
 	stunt_hud.name = "StuntHud"
 	stunt_layer.add_child(stunt_hud)
 	stunt_hud.set_scorer(scorer)
+	handling = HandlingControl.new()
+	handling.name = "HandlingControl"
+	add_child(handling)
+	handling.setup(bike, scorer, hud)
+	garage_menu.handling = handling
 
 	# Physics-driven effects; the director finds the bike through the
 	# "player_bike" group on its own.
@@ -174,6 +181,7 @@ func _on_garage_closed() -> void:
 func _refit_bike() -> void:
 	_garage_dirty = false
 	garage.apply_to_bike(bike)
+	handling.reapply()
 	hud.refresh_bike_name()
 	rider.rebuild_mounts()
 	_apply_dirt_materials()

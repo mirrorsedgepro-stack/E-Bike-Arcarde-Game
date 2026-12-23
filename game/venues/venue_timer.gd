@@ -40,6 +40,9 @@ var bike: Node3D
 var info: VenueInfo
 var layout: VenueInfo.Layout
 var tier_override := 0             # 1..4 to force a tier (tests)
+## Handling mode the laps are recorded under (HandlingMode.*). -1 = follow the
+## scene's HandlingControl (Realistic when there is none).
+var mode_override := -1
 
 var running := false
 var valid := true
@@ -98,12 +101,29 @@ func record() -> Dictionary:
 		return {}
 	var save := get_node_or_null(^"/root/SaveGame")
 	var times: Dictionary = save.get_section(SECTION) if save != null else _memory
-	var key := "%s/%s/t%d" % [info.id, layout.id, tier()]
+	var key := record_key(String(info.id), String(layout.id), tier(), handling_mode())
 	if not times.has(key):
-		times[key] = {"best_lap": 0.0, "best_sectors": [], "medal": 0, "laps": 0, "trap_kmh": 0.0}
+		times[key] = {"best_lap": 0.0, "best_sectors": [], "medal": 0, "laps": 0, "trap_kmh": 0.0,
+			"mode": HandlingMode.IDS[handling_mode()]}
 	return times[key]
 
 var _memory := {}
+
+
+## Handling mode of the rider being timed.
+func handling_mode() -> int:
+	if mode_override >= 0:
+		return mode_override
+	var control := get_tree().get_first_node_in_group(HandlingControl.GROUP) if is_inside_tree() else null
+	return int(control.get(&"mode")) if control != null else HandlingMode.REALISTIC
+
+
+## Key of a record in the "times" section. Realistic keeps the key the saves
+## always had (every existing entry is a realistic lap); other modes get their
+## own board, so an arcade lap never replaces a realistic best or medal.
+static func record_key(venue_id: String, layout_id: String, p_tier: int, mode: int) -> String:
+	var key := "%s/%s/t%d" % [venue_id, layout_id, p_tier]
+	return key if mode == HandlingMode.REALISTIC else "%s/%s" % [key, HandlingMode.IDS[mode]]
 
 
 func best_lap() -> float:

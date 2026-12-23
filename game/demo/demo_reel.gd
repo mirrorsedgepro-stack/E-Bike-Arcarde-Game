@@ -24,6 +24,8 @@ func _ready() -> void:
 	add_child(_testbed)
 	_bike = _testbed.bike
 	_testbed.rider_input.enabled = false
+	if _testbed.get(&"handling") != null:
+		_testbed.handling.release()             # the reel sets the assists it needs per segment
 	_bike.crashed.connect(_on_crashed)
 
 

@@ -1,0 +1,19 @@
+[gd_resource type="Resource" script_class="StuntDefinition" format=3]
+
+[ext_resource type="Script" path="res://stunts/stunt_definition.gd" id="1_vur7b"]
+
+[resource]
+script = ExtResource("1_vur7b")
+id = &"grind_5050"
+display_name = "50-50 Peg Grind"
+order = 3
+category = &"grind"
+difficulty = 3
+base_xp = 60.0
+base_cash = 25.0
+per_second = true
+requirement = "Both pegs / bash guard locked on a rail spline"
+params = {
+"max_roll_error_deg": 15.0,
+"min_time_s": 0.25
+}

@@ -65,6 +65,7 @@ func _ready() -> void:
 	_testbed.rider_input.enabled = false
 	_bike.crashed.connect(func(_reason: int) -> void: _crash_count += 1)
 
+	Garage.default_level_gates = false   # cash / fit rules only; the level gates have their own test (progression_test.gd)
 	_garage = Garage.new()
 	_garage.name = "Garage"
 	add_child(_garage)

@@ -55,8 +55,10 @@ for p in players: ctx.set_player(p.id, p.position, p.velocity, p.state_dict)
   chunk. A slot that should not drive (chunk without car lanes, night density)
   stays alive but DORMANT: `state == 255`, parked at the chunk centre at
   `y = -1000`, not registered on any lane, re-checked every 15 s. Clients must
-  not draw traffic records with `state == 255`. Optional bandwidth patch in
-  `game/server/npc_world.gd` (not applied, outside this agent's scope):
+  not draw traffic records with `state == 255`. Applied by the integration
+  (`NpcWorld.due()` / `is_idle_slot()`, the server's send loop and
+  `NetWorldView`; idle slots are also ticked only every 8th tick), in this
+  form:
 
   ```gdscript
   func due(a: NpcAgent) -> bool:

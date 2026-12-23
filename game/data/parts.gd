@@ -24,14 +24,15 @@ extends RefCounted
 ## result of earlier ones (the sprocket multiplies the motor's gear ratio).
 const SLOTS: Array[StringName] = [
 	&"battery", &"controller", &"motor", &"sprocket", &"fork", &"shock",
-	&"tire_front", &"tire_rear", &"brakes", &"brake_control", &"bars", &"pegs", &"wrap",
+	&"tire_front", &"tire_rear", &"brakes", &"brake_control", &"bars", &"pegs", &"scrape_bar", &"wrap",
 ]
 
 const SLOT_NAMES := {
 	&"battery": "Battery", &"controller": "Controller", &"motor": "Motor",
 	&"sprocket": "Gearing", &"fork": "Fork", &"shock": "Shock",
 	&"tire_front": "Front tyre", &"tire_rear": "Rear tyre", &"brakes": "Brakes",
-	&"brake_control": "Brake controls", &"bars": "Bars", &"pegs": "Pegs", &"wrap": "Wrap",
+	&"brake_control": "Brake controls", &"bars": "Bars", &"pegs": "Pegs", &"scrape_bar": "Scrape bar",
+	&"wrap": "Wrap",
 }
 
 ## Shop tabs, in order.
@@ -43,7 +44,7 @@ const CATEGORIES: Array[Dictionary] = [
 	{"id": &"suspension", "name": "SUSPENSION", "slots": [&"fork", &"shock"]},
 	{"id": &"tires", "name": "TYRES", "slots": [&"tire_front", &"tire_rear"]},
 	{"id": &"brakes", "name": "BRAKES", "slots": [&"brakes", &"brake_control"]},
-	{"id": &"controls", "name": "PEGS / BARS", "slots": [&"bars", &"pegs"]},
+	{"id": &"controls", "name": "PEGS / BARS", "slots": [&"bars", &"pegs", &"scrape_bar"]},
 	{"id": &"wraps", "name": "WRAPS", "slots": [&"wrap"]},
 ]
 
@@ -52,6 +53,7 @@ const SELL_FRACTION_BIKE := 0.6
 
 const KNOWN_FLAGS: Array[StringName] = [
 	&"power_maps", &"regen_adjustable", &"left_hand_rear_brake", &"stunt_pegs",
+	&"scrape_bar", &"waxed_pegs",
 ]
 const KNOWN_TAGS: Array[String] = ["bicycle", "moto", "hub", "hardtail", "cruiser", "hv"]
 
@@ -318,6 +320,12 @@ const PARTS: Array[Dictionary] = [
 		"ops": [["mul", "front_susp.spring_rate", 1.12], ["add", "front_susp.progression", 0.05],
 			["mul", "front_susp.damp_compression", 1.40], ["mul", "front_susp.damp_rebound", 1.35],
 			["mul", "front_susp.bump_stop_rate", 1.50], ["add", "front_susp.bump_stop_len", 0.005], ["mul", "geo.fork_flex", 0.50]]},
+	{"id": &"fork_pro_mx", "slot": &"fork", "name": "Pro MX fork valving", "price": 2400, "tiers": [4],
+		"desc": "Works-style shim stacks for the flagship's fork: firmer mid-stroke and far more bottoming control for big landings.",
+		"mass_delta": 0.0,
+		"ops": [["mul", "front_susp.spring_rate", 1.05], ["add", "front_susp.progression", 0.08],
+			["mul", "front_susp.damp_compression", 1.25], ["mul", "front_susp.damp_rebound", 1.20],
+			["mul", "front_susp.bump_stop_rate", 1.40]]},
 	{"id": &"shock_revalve", "slot": &"shock", "name": "Shock re-valve and spring", "price": 380, "tiers": T_MOTO,
 		"desc": "Firmer spring and 20 % more damping.",
 		"mass_delta": 0.0,
@@ -443,6 +451,12 @@ const PARTS: Array[Dictionary] = [
 		"mass_delta": 0.35,
 		"flags": {"left_hand_rear_brake": true},
 		"ops": []},
+	{"id": &"shock_pro_mx", "slot": &"shock", "name": "Pro MX shock valving", "price": 2200, "tiers": [4],
+		"desc": "Works-style valving for the flagship's shock: holds up on jump faces and flat landings.",
+		"mass_delta": 0.0,
+		"ops": [["mul", "rear_susp.spring_rate", 1.05], ["add", "rear_susp.progression", 0.08],
+			["mul", "rear_susp.damp_compression", 1.25], ["mul", "rear_susp.damp_rebound", 1.20],
+			["mul", "rear_susp.bump_stop_rate", 1.40]]},
 
 	# ===================================================== PEGS / BARS ======
 	{"id": &"bars_wide", "slot": &"bars", "name": "Wide riser bars", "price": 70, "tiers": T_ALL,
@@ -470,6 +484,18 @@ const PARTS: Array[Dictionary] = [
 		"desc": "Feet back and up for tarmac: more forward body range, less rearward.",
 		"mass_delta": 0.10,
 		"ops": [["add", "rider.shift_fore", 0.025], ["add", "rider.shift_aft", -0.02], ["mul", "rider.agility", 1.04]]},
+	# "level": rider level needed to buy (default: the gate of the lowest tier
+	# the part fits, StuntTuning.tier_gates).
+	{"id": &"pegs_waxed", "slot": &"pegs", "name": "Waxed stunt pegs", "price": 420, "tiers": T_ALL, "level": 15,
+		"desc": "Hardened, waxed grind pegs front and rear: made to slide on rails and ledges.",
+		"mass_delta": {"sprung": 0.4, "rear_unsprung": 0.4},
+		"flags": {"stunt_pegs": true, "waxed_pegs": true},
+		"ops": [["add", "rider.shift_aft", 0.035], ["add", "rider.shift_fore", 0.015]]},
+	{"id": &"scrape_bar_ti", "slot": &"scrape_bar", "name": "Titanium scrape bar", "price": 650, "tiers": T_ALL, "level": 15,
+		"desc": "A titanium skid bar under the tail for 12 o'clock wheelies: showers of white sparks on tarmac.",
+		"mass_delta": 0.35,
+		"flags": {"scrape_bar": true},
+		"ops": []},
 
 	# ===================================================== WRAPS ============
 	# Cosmetic only: no ops, no mass. `pattern` is an id for the art pipeline.
@@ -485,4 +511,9 @@ const PARTS: Array[Dictionary] = [
 		"desc": "Red-dirt camouflage.", "cosmetic": {"frame": "#a4532b", "accent": "#3f2a1c", "pattern": "camo"}},
 	{"id": &"wrap_southern_cross", "slot": &"wrap", "name": "Midnight Chrome", "price": 400, "tiers": T_ALL,
 		"desc": "Mirror-dark chrome with a star-field graphic.", "cosmetic": {"frame": "#3d4654", "accent": "#b9c4d6", "pattern": "stars"}},
+	# Flagship-only liveries (tier 4 = rider level 25).
+	{"id": &"wrap_works_stripe", "slot": &"wrap", "name": "Works Stripe", "price": 900, "tiers": [4],
+		"desc": "Factory race team white with a tiger stripe.", "cosmetic": {"frame": "#f2f2ee", "accent": "#e2671c", "pattern": "stripe"}},
+	{"id": &"wrap_circuit_club", "slot": &"wrap", "name": "Circuit Club", "price": 1200, "tiers": [4],
+		"desc": "Members-only circuit livery: deep green with gold numbers.", "cosmetic": {"frame": "#0f3d2e", "accent": "#d4a938", "pattern": "two_tone"}},
 ]

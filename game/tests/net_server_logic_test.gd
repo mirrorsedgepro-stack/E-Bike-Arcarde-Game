@@ -44,7 +44,7 @@ var _seq: Dictionary = {}
 
 func _make(args: Array = []) -> void:
 	var cfg := ServerConfig.new()
-	var a := PackedStringArray(["--state-dir=user://net_logic_test", "--npc-per-chunk=4", "--npc-linger-s=0.5", "--lan-cidrs=any"])
+	var a := PackedStringArray(["--state-dir=user://net_logic_test", "--npc-per-chunk=4", "--npc-linger-s=0.5", "--lan-cidrs=any", "--map-select=fixed"])
 	for x: String in args:
 		a.append(x)
 	cfg.load_all(a, false)

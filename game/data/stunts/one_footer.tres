@@ -1,0 +1,18 @@
+[gd_resource type="Resource" script_class="StuntDefinition" format=3]
+
+[ext_resource type="Script" path="res://stunts/stunt_definition.gd" id="1_exv64"]
+
+[resource]
+script = ExtResource("1_exv64")
+id = &"one_footer"
+display_name = "One-Footer"
+order = 2
+category = &"leg"
+difficulty = 2
+base_xp = 80.0
+base_cash = 30.0
+requirement = "Airborne > 0.4 s, one foot off the peg and back before impact"
+params = {
+"feet_off": 1,
+"min_air_s": 0.4
+}

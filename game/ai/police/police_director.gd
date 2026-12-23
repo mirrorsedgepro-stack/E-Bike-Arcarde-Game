@@ -31,6 +31,10 @@ var world: NpcWorld
 var units: Array = []                  ## PoliceUnit, shared with HeatSystem
 var coordinators: Dictionary = {}      ## group id -> PursuitCoordinator
 var world_seed := 1
+## First slot of every chunk the roaming units take their ids from (the slots
+## below belong to chunk-seeded agents). Set before attach_world(); the
+## default is ROAM_SLOT_FIRST, a map with its own slot split passes its own.
+var roam_slot_first := ROAM_SLOT_FIRST
 
 # statistics
 var stat_paths := 0
@@ -73,7 +77,7 @@ func setup(p_ctx: WorldContext, p_pursuit: PursuitState, p_seed: int = 1, p_tuni
 func attach_world(w: NpcWorld) -> void:
 	world = w
 	if w != null:
-		w.per_chunk_cap = mini(w.per_chunk_cap, ROAM_SLOT_FIRST)
+		w.per_chunk_cap = mini(w.per_chunk_cap, roam_slot_first)
 		for u: PoliceUnit in units:
 			_host_add(u)
 
@@ -429,7 +433,7 @@ func _alloc_id(chunk: int) -> int:
 				var c := z * NetProtocol.GRID + x
 				if world != null and ring > 0 and world.chunk_state(c) != NpcWorld.ChunkState.ACTIVE:
 					continue
-				for slot: int in range(ROAM_SLOT_FIRST, NetProtocol.NPC_SLOTS_PER_CHUNK):
+				for slot: int in range(roam_slot_first, NetProtocol.NPC_SLOTS_PER_CHUNK):
 					var id := NpcWorld.npc_id(c, slot)
 					if not _used_ids.has(id) and (world == null or not world.agents.has(id)):
 						return id
@@ -483,6 +487,19 @@ func _host_remove(u: PoliceUnit) -> void:
 # Home chunk left every bubble: re-home the unit, or let it go.
 func _check_homes() -> void:
 	if world.has_method(&"add_roaming"):
+		# Roaming API: ids never change. Only the old rule remains: a unit
+		# that is itself outside every player's bubble is given up.
+		for i: int in range(units.size() - 1, -1, -1):
+			var ru: PoliceUnit = units[i]
+			if world.chunk_state(NetProtocol.chunk_index_of(ru.gx, ru.gz)) < NpcWorld.ChunkState.HIBERNATED \
+					and world.chunk_state(NetProtocol.chunk_index_of(ru.gx, ru.gz)) != NpcWorld.ChunkState.NONE:
+				continue
+			var rc: PursuitCoordinator = coordinators.get(ru.group_id)
+			if rc != null:
+				rc.units.erase(ru)
+				pursuit.release_unit(ru.group_id, ru.id)
+			ru.on_duty = true
+			despawn(ru)
 		return
 	for i: int in range(units.size() - 1, -1, -1):
 		var u: PoliceUnit = units[i]

@@ -1,9 +1,13 @@
 class_name RiderRig
 extends Node3D
-## Procedural, physically coupled rider: a Skeleton3D posed every physics
-## tick with analytic two-bone IK (hands on the grips, feet on the pegs),
-## driven by the bike's telemetry, plus the trick state machine, leg-out
-## cornering and the ragdoll bail. See res://rider/README.md.
+## Procedural, physically coupled rider: a complete human body (helmet, torso,
+## arms, gloved hands with fingers, legs, boots) on a Skeleton3D, posed every
+## physics tick. Hands and feet are held on the grips / pegs by analytic
+## two-bone IK; everything between them is a physical layer
+## (RiderBodyDynamics: spring-damper masses driven by the bike's real
+## accelerations) plus the direct response to the player's controls (lean,
+## steer, weight shift, throttle wrist, brake fingers). Also the trick state
+## machine, leg-out cornering and the ragdoll bail. See res://rider/README.md.
 ##
 ## Add it as a child of the bike (identity transform):
 ##   var rig := RiderRig.new(); bike.add_child(rig)
@@ -32,8 +36,11 @@ enum B {
 	UPPER_ARM_R, LOWER_ARM_R, HAND_R,
 	UPPER_LEG_L, LOWER_LEG_L, FOOT_L,
 	UPPER_LEG_R, LOWER_LEG_R, FOOT_R,
+	FINGERS_L, FINGERS_R,
 	COUNT,
 }
+## Bones a replacement character may leave out.
+const FIRST_OPTIONAL_BONE := B.FINGERS_L
 
 ## Bone names a replacement character must provide (extra bones are fine).
 const BONE_NAMES: Array[StringName] = [
@@ -42,6 +49,7 @@ const BONE_NAMES: Array[StringName] = [
 	&"upper_arm_r", &"lower_arm_r", &"hand_r",
 	&"upper_leg_l", &"lower_leg_l", &"foot_l",
 	&"upper_leg_r", &"lower_leg_r", &"foot_r",
+	&"fingers_l", &"fingers_r",
 ]
 ## Logical parent (index into B) - parents always come first.
 const BONE_PARENT: PackedInt32Array = [
@@ -50,6 +58,7 @@ const BONE_PARENT: PackedInt32Array = [
 	B.CHEST, B.UPPER_ARM_R, B.LOWER_ARM_R,
 	B.PELVIS, B.UPPER_LEG_L, B.LOWER_LEG_L,
 	B.PELVIS, B.UPPER_LEG_R, B.LOWER_LEG_R,
+	B.HAND_L, B.HAND_R,
 ]
 ## Bone whose origin is this bone's far end (-1 = end bone).
 const BONE_CHILD: PackedInt32Array = [
@@ -58,17 +67,24 @@ const BONE_CHILD: PackedInt32Array = [
 	B.LOWER_ARM_R, B.HAND_R, -1,
 	B.LOWER_LEG_L, B.FOOT_L, -1,
 	B.LOWER_LEG_R, B.FOOT_R, -1,
+	-1, -1,
 ]
-## Placeholder rest pose, skeleton space: 1.78 m rider standing, facing -Z,
-## arms hanging, soles at y = 0.
+## Knuckle line relative to the wrist (right hand; mirror X for the left).
+const FINGER_PIVOT := Vector3(0.030, -0.106, 0.0)
+## Rest pose, skeleton space: 1.78 m adult standing, facing -Z, arms hanging,
+## boot soles at y = 0. Thigh 0.43, shin 0.43, upper arm 0.31, forearm 0.26,
+## hip joints 0.18 apart, shoulder joints 0.38.
 const REST_POS: Array[Vector3] = [
-	Vector3(0.0, 0.93, 0.0), Vector3(0.0, 1.05, 0.0), Vector3(0.0, 1.21, 0.0),
-	Vector3(0.0, 1.47, 0.0), Vector3(0.0, 1.56, 0.0),
-	Vector3(-0.19, 1.43, 0.0), Vector3(-0.21, 1.13, 0.0), Vector3(-0.22, 0.86, 0.0),
-	Vector3(0.19, 1.43, 0.0), Vector3(0.21, 1.13, 0.0), Vector3(0.22, 0.86, 0.0),
-	Vector3(-0.09, 0.90, 0.0), Vector3(-0.09, 0.48, 0.0), Vector3(-0.09, 0.085, 0.0),
-	Vector3(0.09, 0.90, 0.0), Vector3(0.09, 0.48, 0.0), Vector3(0.09, 0.085, 0.0),
+	Vector3(0.0, 0.975, 0.0), Vector3(0.0, 1.09, 0.0), Vector3(0.0, 1.25, 0.0),
+	Vector3(0.0, 1.48, 0.0), Vector3(0.0, 1.56, 0.0),
+	Vector3(-0.19, 1.43, 0.0), Vector3(-0.215, 1.12, 0.0), Vector3(-0.232, 0.857, 0.0),
+	Vector3(0.19, 1.43, 0.0), Vector3(0.215, 1.12, 0.0), Vector3(0.232, 0.857, 0.0),
+	Vector3(-0.09, 0.945, 0.0), Vector3(-0.09, 0.515, 0.0), Vector3(-0.09, 0.085, 0.0),
+	Vector3(0.09, 0.945, 0.0), Vector3(0.09, 0.515, 0.0), Vector3(0.09, 0.085, 0.0),
+	Vector3(-0.232 - 0.030, 0.857 - 0.106, 0.0), Vector3(0.232 + 0.030, 0.857 - 0.106, 0.0),
 ]
+## Leg length (hip -> ankle) of the rest pose above.
+const REST_LEG_LENGTH := 0.86
 ## "Second axis" of each bone in the rest pose (skeleton space). Spine and
 ## arms: backward. Legs: forward (the way the knee points). Feet: up.
 const REST_HINT: Array[Vector3] = [
@@ -77,6 +93,7 @@ const REST_HINT: Array[Vector3] = [
 	Vector3.BACK, Vector3.BACK, Vector3.BACK,
 	Vector3.FORWARD, Vector3.FORWARD, Vector3.UP,
 	Vector3.FORWARD, Vector3.FORWARD, Vector3.UP,
+	Vector3.BACK, Vector3.BACK,
 ]
 ## Ragdoll segment that carries each bone.
 const BONE_SEG: PackedInt32Array = [
@@ -86,10 +103,12 @@ const BONE_SEG: PackedInt32Array = [
 	RiderRagdoll.Seg.UPPER_ARM_R, RiderRagdoll.Seg.LOWER_ARM_R, RiderRagdoll.Seg.LOWER_ARM_R,
 	RiderRagdoll.Seg.UPPER_LEG_L, RiderRagdoll.Seg.LOWER_LEG_L, RiderRagdoll.Seg.LOWER_LEG_L,
 	RiderRagdoll.Seg.UPPER_LEG_R, RiderRagdoll.Seg.LOWER_LEG_R, RiderRagdoll.Seg.LOWER_LEG_R,
+	RiderRagdoll.Seg.LOWER_ARM_L, RiderRagdoll.Seg.LOWER_ARM_R,
 ]
 const SURFACE_LOOSE_FIRST := 4   # hardpack
 const SURFACE_LOOSE_LAST := 8    # grass
 const FOOT_LEN := 0.19
+const GRAVITY := 9.81
 const HAND_LEN := 0.09
 const HEAD_LEN := 0.22
 
@@ -103,10 +122,15 @@ const HEAD_LEN := 0.22
 
 @export_group("Look")
 @export var rider_height := 1.78
+## Riding-gear colours: an index into RiderMeshBuilder.KITS, or -1 to use the
+## four colours below. Remote players get a kit from their entity id.
+@export var kit_preset := 0
 @export var jersey_color := Color(0.15, 0.2, 0.55)
 @export var pants_color := Color(0.10, 0.10, 0.12)
 @export var boot_color := Color(0.04, 0.04, 0.05)
 @export var helmet_color := Color(0.9, 0.9, 0.92)
+## Camera distance (m) beyond which the cheap mesh is drawn.
+@export var lod_distance := 22.0
 ## Hide the bike's own placeholder rider (a node named "Rider" under a
 ## child of the bike whose name contains "Visual").
 @export var hide_bike_placeholder := true
@@ -115,15 +139,25 @@ const HEAD_LEN := 0.22
 ## The sim moves the rider's centre of mass; a real rider's hips move further.
 @export var shift_visual_gain := 1.6
 @export var crouch_visual_gain := 1.3
-## Pelvis-on-legs spring (Hz, damping ratio) and how much of the bike's
-## vertical acceleration reaches it.
-@export var bob_frequency := 2.3
-@export var bob_damping := 0.55
-@export var bob_coupling := 0.0045
+## Overall strength of the physical layer (RiderBodyDynamics): 0 = statue,
+## 1 = as tuned. Fine tuning: get_dynamics() exposes every spring.
+@export_range(0.0, 2.0) var dynamics_gain := 1.0
+## Extra hang-off of the upper body when leaned over at speed on tarmac.
+@export_range(0.0, 2.0) var hang_off := 1.0
+## How far the shoulders follow the lean / steer inputs (0 = not at all).
+@export_range(0.0, 2.0) var input_response := 1.0
+## Radians the throttle hand rolls at full throttle.
+@export var throttle_wrist_roll := 0.5
 ## 0 = head rolls with the bike, 1 = head stays level with the horizon.
 @export_range(0.0, 1.0) var head_level := 0.75
-## Arms / legs never go straighter than this fraction of their length.
-@export_range(0.8, 1.0) var max_limb_stretch := 0.985
+## Arms / legs never go straighter than this fraction of their length, nor
+## fold tighter than the second (elbow / knee flexion limits).
+@export_range(0.8, 1.0) var max_limb_stretch := 0.975
+@export_range(0.0, 0.6) var min_arm_fold := 0.30
+@export_range(0.0, 0.6) var min_leg_fold := 0.40
+## Elbows / knees swing at most this fast (rad/s) around the limb's axis: an
+## IK pole change can never pop a joint from one tick to the next.
+@export var joint_swing_rate := 14.0
 
 @export_group("Tricks")
 ## Touching down with a trick open past TrickController.bail_extension
@@ -143,14 +177,26 @@ const HEAD_LEN := 0.22
 @export var auto_recover := true
 @export var bail_recover_delay := 1.2
 @export var bail_recover_timeout := 7.0
+## Seconds the body takes to blend from where the ragdoll lay back onto the
+## bike (only when it is within `recover_blend_radius` m; else it snaps).
+@export var recover_blend_time := 0.45
+@export var recover_blend_radius := 2.5
+
+@export_group("Remote")
+## Riders of bikes in group "remote_bikes" (other players) are solved less
+## often with distance from the camera: every tick up to this many metres,
+## every 3rd up to 3x that, every 8th beyond.
+@export var remote_full_rate_distance := 30.0
 
 var _bike: Node
 var _mounts: RiderMounts
 var _skel: Skeleton3D
 var _mesh: MeshInstance3D
+var _mesh_far: MeshInstance3D
 var _tricks: TrickController
 var _leg := LegOutController.new()
 var _ik := TwoBoneIK.new()
+var _dyn := RiderBodyDynamics.new()
 var _ragdoll: RiderRagdoll
 
 # Bike capabilities (duck typing resolved once in bind_bike).
@@ -161,7 +207,14 @@ var _has_ang_velocity := false
 var _has_feet_off := false
 var _has_hands_off := false
 var _has_leg_out := false
+var _has_inputs := false         # steer / throttle / brakes / body_* inputs readable
+var _has_throttle := false
+var _bike_3d := false
+var _remote := false
 var _rider_mass := 78.0
+var _shift_lat := 0.16
+var _shift_fore := 0.22
+var _shift_aft := 0.30
 
 # Skeleton tables, indexed by B.
 var _bone_idx := PackedInt32Array()
@@ -170,10 +223,10 @@ var _rest_off := PackedVector3Array()    # rest origin - logical parent's rest o
 var _rest_frame_inv: Array[Basis] = []
 var _anc_to_parent: Array[Basis] = []    # rest basis of the real parent, relative to the logical parent
 var _root_parent_inv := Transform3D.IDENTITY
-var _len_upper_arm := 0.30
-var _len_lower_arm := 0.27
-var _len_upper_leg := 0.42
-var _len_lower_leg := 0.40
+var _len_upper_arm := 0.31
+var _len_lower_arm := 0.26
+var _len_upper_leg := 0.43
+var _len_lower_leg := 0.43
 var _scale := 1.0
 
 # Pose, rig space: delta rotation from rest + origin per bone.
@@ -188,13 +241,14 @@ var _pose_count := 0          # consecutive solves (>= 2: _O_prev is one tick ol
 var _stand := 0.0
 var _rough := 0.0
 var _loose := 0.0
-var _bob := 0.0
-var _bob_vel := 0.0
 var _look := 0.0
-var _accel_pitch := 0.0
+var _hang := 0.0              # signed hang-off, + = right
 var _prev_velocity := Vector3.ZERO
+var _prev_ang_velocity := Vector3.ZERO
 var _prev_position := Vector3.ZERO
 var _have_prev := false
+var _frame_accel := Vector3.ZERO       # what the masses feel, bike axes (see RiderBodyDynamics)
+var _frame_ang_accel := Vector3.ZERO
 var _was_airborne := false
 var _airborne := false
 var _crash_handled := false
@@ -202,6 +256,43 @@ var _poll := 0
 var _last_dt := 1.0 / 120.0
 var _grip_l := Vector3.ZERO
 var _grip_r := Vector3.ZERO
+# Controls as the body shows them (smoothed).
+var _in_throttle := 0.0
+var _in_front_brake := 0.0
+var _in_rear_brake := 0.0
+var _in_steer := 0.0
+var _in_steer_slow := 0.0
+var _in_lat := 0.0
+var _in_fore := 0.0
+var _in_lat_pre := 0.0
+# Weight shift / leg-out as posed: a short low-pass, so a reversal of either
+# changes the body's velocity gradually (the sources move at fixed rates).
+var _off_s := Vector3.ZERO
+var _leg_s := 0.0
+var _dab_s := 0.0
+var _soft_valid := false
+var _k_soft := 0.0
+var _torso_pitch := 0.0       # last solved chest pitch (rad, + = forward), for tests / tuning
+var _torso_roll := 0.0
+# Elbow / knee swing limiter: last bend direction per limb (arm L, arm R, leg L, leg R).
+var _bend_prev: Array[Vector3] = [Vector3.ZERO, Vector3.ZERO, Vector3.ZERO, Vector3.ZERO]
+var _bend_cos := 1.0
+var _solve_dt := 0.0
+# Low-pass coefficients 1 - exp(-dt / tau), re-derived when dt changes.
+var _rate_dt := -1.0
+var _k_accel := 0.0
+var _k_ang := 0.0
+var _k_hand := 0.0
+var _k_body := 0.0
+var _k_steer := 0.0
+var _k_steer_slow := 0.0
+var _k_rough := 0.0
+var _k_look := 0.0
+var _k_hang := 0.0
+# Remote level of detail.
+var _tick_div := 1
+var _tick_phase := 0
+var _dt_acc := 0.0
 
 # Ragdoll bookkeeping.
 var _rag_rel: Array[Basis] = []
@@ -211,6 +302,12 @@ var _rag_age := 0.0
 var _rag_settled_for := -1.0
 var _rag_points := PackedVector3Array()
 var _rag_velocities := PackedVector3Array()
+# Blend from the ragdoll's last pose back onto the bike.
+var _skel_origin := Vector3.ZERO          # world position of the skeleton node while ragdolled
+var _blend_left := 0.0
+var _blend_time := 0.0
+var _blend_D: Array[Basis] = []
+var _blend_pelvis := Vector3.ZERO
 
 
 func _init() -> void:
@@ -243,9 +340,10 @@ func bind_bike(bike: Node) -> void:
 			and _bike.is_connected(&"crashed", _on_bike_crashed):
 		_bike.disconnect(&"crashed", _on_bike_crashed)
 	_bike = bike
-	_have_prev = false
+	_reset_motion()
 	if _bike == null:
 		return
+	_bike_3d = _bike is Node3D
 	_has_steer = _bike.has_method(&"get_steer_angle")
 	_has_wheel_xf = _bike.has_method(&"get_wheel_transform")
 	_has_velocity = &"linear_velocity" in _bike
@@ -253,6 +351,16 @@ func bind_bike(bike: Node) -> void:
 	_has_feet_off = &"feet_off" in _bike
 	_has_hands_off = &"hands_off" in _bike
 	_has_leg_out = &"leg_out" in _bike
+	# The controls the player gives the bike (EBikeBody3D properties). AI and
+	# remote bikes do not have them: the body then reads them off the motion.
+	_has_throttle = &"throttle" in _bike
+	_has_inputs = _has_throttle and &"front_brake" in _bike and &"rear_brake" in _bike \
+			and &"body_lat" in _bike and &"body_fore" in _bike and &"steer" in _bike
+	_remote = _bike.is_in_group(&"remote_bikes")
+	_rate_dt = -1.0
+	_tick_div = 1
+	if _remote and kit_preset >= 0 and &"entity_id" in _bike:
+		set_kit(int(_bike.entity_id))
 	if _bike.has_signal(&"crashed"):
 		_bike.connect(&"crashed", _on_bike_crashed)
 	rebuild_mounts()
@@ -280,8 +388,13 @@ func rebuild_mounts() -> void:
 		var spec: Dictionary = _bike.get_spec()
 		var rider: Dictionary = spec.get("rider", {})
 		_rider_mass = rider.get("mass", 78.0)
+		# The sim's own weight-shift range: the body's "full lean" matches it.
+		_shift_lat = maxf(float(rider.get("shift_lat", 0.16)), 0.02)
+		_shift_fore = maxf(float(rider.get("shift_fore", 0.22)), 0.02)
+		_shift_aft = maxf(float(rider.get("shift_aft", 0.30)), 0.02)
 	_grip_l = _mounts.grip_left
 	_grip_r = _mounts.grip_right
+	_hide_placeholder()
 
 
 func get_mounts() -> RiderMounts:
@@ -351,9 +464,53 @@ func get_skeleton() -> Skeleton3D:
 	return _skel
 
 
-## The placeholder's skinned mesh (null with a replacement character).
-func get_mesh_instance() -> MeshInstance3D:
-	return _mesh
+## The built body mesh (null with a replacement character). `far` = the
+## distance LOD.
+func get_mesh_instance(far := false) -> MeshInstance3D:
+	return _mesh_far if far else _mesh
+
+
+## The physical layer (springs, gains, limits): tune it here, then call
+## get_dynamics().invalidate().
+func get_dynamics() -> RiderBodyDynamics:
+	return _dyn
+
+
+## What the body's masses feel right now, bike axes, m/s^2: the bike's
+## acceleration beyond standing still under gravity (+Z = braking,
+## +Y = compression, -9.81 on Y = free fall).
+func get_frame_acceleration() -> Vector3:
+	return _frame_accel
+
+
+## 0 = seated .. 1 = standing on the pegs.
+func get_stance() -> float:
+	return _stand
+
+
+## Chest pitch (rad, + = forward) and roll (+ = right) of the last solve.
+func get_torso_pitch() -> float:
+	return _torso_pitch
+
+
+func get_torso_roll() -> float:
+	return _torso_roll
+
+
+## The controls as the body shows them (smoothed): steer, lean, fore -1..1,
+## throttle, front_brake, rear_brake 0..1. New Dictionary: not for per-tick use.
+func get_control_state() -> Dictionary:
+	return {&"steer": _in_steer, &"lean": _in_lat, &"fore": _in_fore, &"throttle": _in_throttle,
+		&"front_brake": _in_front_brake, &"rear_brake": _in_rear_brake, &"from_inputs": _has_inputs}
+
+
+func is_remote() -> bool:
+	return _remote
+
+
+## True while the body is blending from the ragdoll back onto the bike.
+func is_reseating() -> bool:
+	return _blend_left > 0.0
 
 
 ## Bone origin in rig space (= bike body frame), by B index.
@@ -373,6 +530,12 @@ func get_hand_position(right: bool) -> Vector3:
 	return _O[b] + _D[b] * (_rest_dir(b) * HAND_LEN * 0.9 * _scale)
 
 
+## Switch the riding gear to RiderMeshBuilder.KITS[index] (wraps).
+func set_kit(index: int) -> void:
+	kit_preset = posmod(index, RiderMeshBuilder.KITS.size())
+	_apply_meshes()
+
+
 ## Throw the rider off now (ragdoll) and emit bailed(reason).
 func bail(reason: StringName = &"crash") -> void:
 	if _ragdoll != null:
@@ -385,28 +548,55 @@ func bail(reason: StringName = &"crash") -> void:
 ## Delete the ragdoll and put the rider back on the bike. Call it after
 ## resetting the bike (it also happens automatically, see `auto_recover`).
 func recover() -> void:
+	var blend := false
 	if _ragdoll != null:
+		# Where the body lies, in the bike's frame: the re-seat blends from it.
+		if recover_blend_time > 0.0 and is_inside_tree() and _pose_valid:
+			var xf := global_transform
+			var inv := xf.basis.orthonormalized().inverse()
+			var pelvis := xf.affine_inverse() * _O[B.PELVIS]
+			if pelvis.is_finite() and pelvis.length() < recover_blend_radius:
+				blend = true
+				_blend_pelvis = pelvis
+				for i in B.COUNT:
+					_blend_D[i] = (inv * _D[i]).orthonormalized()
 		remove_child(_ragdoll)
 		_ragdoll.queue_free()
 		_ragdoll = null
 		_skel.top_level = false
 		_skel.transform = Transform3D.IDENTITY
+		_skel_origin = Vector3.ZERO
 	_tricks.reset()
 	_leg.reset()
 	_stand = 0.0
-	_bob = 0.0
-	_bob_vel = 0.0
 	_look = 0.0
-	_accel_pitch = 0.0
-	_have_prev = false
+	_hang = 0.0
+	_reset_motion()
 	_was_airborne = false
 	_pose_valid = false
 	_pose_count = 0
+	_blend_time = recover_blend_time
+	_blend_left = recover_blend_time if blend else 0.0
 	if _bike != null and is_instance_valid(_bike) and _skel != null:
 		_solve_pose(0.0, _bike.get_telemetry())
+		if _blend_left > 0.0:
+			_apply_blend()
 		_write_bones()
 		if is_inside_tree():
 			_skel.reset_physics_interpolation()
+
+
+## Forget every velocity / acceleration history (teleport, re-seat, rebind).
+func _reset_motion() -> void:
+	_have_prev = false
+	_frame_accel = Vector3.ZERO
+	_frame_ang_accel = Vector3.ZERO
+	_dyn.reset()
+	for i in 4:
+		_bend_prev[i] = Vector3.ZERO
+	_tick_phase = 0
+	_dt_acc = 0.0
+	_soft_valid = false
 
 
 # ------------------------------------------------------------------ tick ---
@@ -418,15 +608,24 @@ func _physics_process(delta: float) -> void:
 		if _poll % 60 == 0:
 			bind_bike(get_tree().get_first_node_in_group(&"player_bike"))
 		return
-	_last_dt = delta
 	_poll += 1
 	if _poll % 60 == 0:
 		_housekeeping()
+	# Other players far from the camera: solve every 3rd / 8th tick.
+	if _tick_div > 1:
+		_dt_acc += delta
+		_tick_phase += 1
+		if _tick_phase < _tick_div:
+			return
+		_tick_phase = 0
+		delta = _dt_acc
+		_dt_acc = 0.0
+	_last_dt = delta
 
 	var t: Dictionary = _bike.get_telemetry()
 	var crashed: bool = t.get(&"crashed", false)
-	var pos: Vector3 = _bike.global_position
-	var teleported := _have_prev and pos.distance_squared_to(_prev_position) > 9.0
+	var pos: Vector3 = (_bike as Node3D).global_position if _bike_3d else Vector3.ZERO
+	var teleported := _have_prev and pos.distance_squared_to(_prev_position) > 9.0 * float(_tick_div * _tick_div)
 
 	if _ragdoll != null:
 		_tick_ragdoll(delta, crashed, teleported)
@@ -456,11 +655,14 @@ func _physics_process(delta: float) -> void:
 	_write_bike(_tricks.feet_off(), _tricks.hands_off(), _leg.value)
 
 	if teleported:
-		_have_prev = false
+		_reset_motion()
 		_pose_count = 0
-		_bob = 0.0
-		_bob_vel = 0.0
+		_blend_left = 0.0
 	_solve_pose(delta, t)
+	if _blend_left > 0.0:
+		_blend_left -= delta
+		if _blend_left > 0.0:
+			_apply_blend()
 	_write_bones()
 	_prev_position = pos
 
@@ -483,6 +685,23 @@ func _housekeeping() -> void:
 		var front: Vector3 = _bike.get_wheel_rest_position(0)
 		if not front.is_equal_approx(_mounts.steer_pivot):
 			rebuild_mounts()
+	_hide_placeholder()
+	if _remote and _bike_3d and is_inside_tree():
+		var camera := get_viewport().get_camera_3d()
+		var div := 1
+		if camera != null:
+			var dist := camera.global_position.distance_to((_bike as Node3D).global_position)
+			if dist > remote_full_rate_distance * 3.0:
+				div = 8
+			elif dist > remote_full_rate_distance:
+				div = 3
+		if div != _tick_div:
+			_tick_div = div
+			_tick_phase = 0
+			_dt_acc = 0.0
+
+
+func _hide_placeholder() -> void:
 	if hide_bike_placeholder:
 		var placeholder := _find_bike_visual(^"Rider") as Node3D
 		if placeholder != null and placeholder.visible:
@@ -538,6 +757,10 @@ func _rest_dir(bone: int) -> Vector3:
 		return Vector3.UP
 	if bone == B.FOOT_L or bone == B.FOOT_R:
 		return Vector3.FORWARD
+	if bone == B.FINGERS_L:
+		return _rest_dir(B.LOWER_ARM_L)
+	if bone == B.FINGERS_R:
+		return _rest_dir(B.LOWER_ARM_R)
 	return _rest_dir(BONE_PARENT[bone])   # hands continue the forearm
 
 
@@ -569,12 +792,118 @@ func _swap_pose_buffers() -> void:
 	_O = previous
 
 
+## The frame acceleration the rider's masses feel (see RiderBodyDynamics):
+## bike specific force minus 1 g along the bike's up axis, bike axes, plus the
+## bike's angular acceleration. From the body's velocities when it has them
+## (any bike: local, AI, remote), else from telemetry.
+func _measure_frame(dt: float, t: Dictionary) -> void:
+	var raw := Vector3.ZERO
+	var raw_ang := Vector3.ZERO
+	if _has_velocity and _bike_3d:
+		var basis := (_bike as Node3D).global_basis
+		var v: Vector3 = _bike.linear_velocity
+		var w: Vector3 = _bike.angular_velocity if _has_ang_velocity else Vector3.ZERO
+		if _have_prev:
+			var force := (v - _prev_velocity) / dt
+			force.y += GRAVITY                 # specific force = acceleration - gravity
+			raw = force * basis                # world -> bike axes
+			raw.y -= GRAVITY                   # minus the 1 g of standing still
+			raw_ang = ((w - _prev_ang_velocity) / dt) * basis
+		_prev_velocity = v
+		_prev_ang_velocity = w
+		_have_prev = true
+	else:
+		raw.z = -float(t.get(&"accel_long", 0.0))
+	if not raw.is_finite() or not raw_ang.is_finite():
+		raw = Vector3.ZERO
+		raw_ang = Vector3.ZERO
+	raw = raw.clampf(-60.0, 60.0)
+	raw_ang = raw_ang.clampf(-90.0, 90.0)
+	_frame_accel += (raw - _frame_accel) * _k_accel
+	_frame_ang_accel += (raw_ang - _frame_ang_accel) * _k_ang
+
+
+## The player's controls, as the body shows them. Read from the bike when it
+## has them (the same values RiderInput gave it), else estimated from what the
+## bike does, so AI and remote riders move too.
+func _read_controls(t: Dictionary, off: Vector3, steer_angle: float) -> void:
+	var steer := 0.0
+	var throttle := 0.0
+	var front := 0.0
+	var rear := 0.0
+	var lat := 0.0
+	var fore := 0.0
+	if _has_inputs:
+		steer = _bike.steer
+		throttle = _bike.throttle
+		front = _bike.front_brake
+		rear = _bike.rear_brake
+		lat = _bike.body_lat
+		fore = _bike.body_fore
+	else:
+		steer = clampf(steer_angle / 0.4, -1.0, 1.0)
+		# Longitudinal acceleration without the share of gravity a pitched bike feels.
+		var az := _frame_accel.z + GRAVITY * sin(float(t.get(&"pitch_angle", 0.0)))
+		if _has_throttle:
+			throttle = _bike.throttle
+		elif not _airborne:
+			throttle = clampf(-az / 5.0, 0.0, 1.0)
+		if not _airborne and throttle < 0.1:
+			front = clampf((az - 1.5) / 6.0, 0.0, 1.0)
+			rear = front * 0.6
+		lat = clampf(off.x / _shift_lat, -1.0, 1.0)
+		fore = clampf(-off.z / (_shift_fore if off.z < 0.0 else _shift_aft), -1.0, 1.0)
+	var k := _k_hand
+	_in_throttle += (clampf(throttle, 0.0, 1.0) - _in_throttle) * k
+	_in_front_brake += (clampf(front, 0.0, 1.0) - _in_front_brake) * k
+	_in_rear_brake += (clampf(rear, 0.0, 1.0) - _in_rear_brake) * k
+	_in_lat_pre += (clampf(lat, -1.0, 1.0) - _in_lat_pre) * _k_hand
+	_in_lat += (_in_lat_pre - _in_lat) * _k_body
+	_in_fore += (clampf(fore, -1.0, 1.0) - _in_fore) * _k_body
+	steer = clampf(steer, -1.0, 1.0)
+	_in_steer += (steer - _in_steer) * _k_steer
+	_in_steer_slow += (steer - _in_steer_slow) * _k_steer_slow
+
+
+## Every smoothing here is 1 - exp(-dt / tau): the same motion at any tick rate.
+func _update_rates(dt: float) -> void:
+	_rate_dt = dt
+	_bend_cos = cos(minf(joint_swing_rate * dt, 3.0)) if dt > 0.0 else -2.0
+	if dt <= 0.0:
+		return
+	# One-tick spikes (contacts, network steps) are clipped, then smoothed
+	# over ~25 ms (remote bikes: 80 ms, their velocity arrives in steps).
+	_k_accel = 1.0 - exp(-dt / (0.08 if _remote else 0.025))
+	_k_ang = 1.0 - exp(-dt / 0.04)
+	_k_hand = 1.0 - exp(-dt / 0.06)
+	_k_body = 1.0 - exp(-dt / 0.09)
+	_k_soft = 1.0 - exp(-dt / 0.03)
+	_k_steer = 1.0 - exp(-dt / 0.07)
+	_k_steer_slow = 1.0 - exp(-dt / 0.55)
+	_k_rough = 1.0 - exp(-dt * 3.0)
+	_k_look = 1.0 - exp(-dt * 8.0)
+	_k_hang = 1.0 - exp(-dt * 4.0)
+
+
 func _solve_pose(dt: float, t: Dictionary) -> void:
 	_swap_pose_buffers()
 	_pose_count = _pose_count + 1 if dt > 0.0 else 0
+	_solve_dt = dt
+	if dt != _rate_dt:
+		_update_rates(dt)
 	var m := _mounts
 	var s := _scale
 	var off: Vector3 = t.get(&"rider_offset", Vector3.ZERO)
+	if _soft_valid and dt > 0.0:
+		_off_s += (off - _off_s) * _k_soft
+		_leg_s += (_leg.value - _leg_s) * _k_soft
+		_dab_s += (_leg.dab - _dab_s) * _k_soft
+	else:
+		_off_s = off
+		_leg_s = _leg.value
+		_dab_s = _leg.dab
+		_soft_valid = true
+	off = _off_s
 	var lean: float = t.get(&"lean_angle", 0.0)
 	var bike_pitch: float = t.get(&"pitch_angle", 0.0)
 	var speed: float = t.get(&"speed", 0.0)
@@ -583,17 +912,20 @@ func _solve_pose(dt: float, t: Dictionary) -> void:
 	var surface: int = t.get(&"rear_surface", 0)
 	var trick := _tricks.trick
 	var w := _tricks.pose_weight() if trick != null else 0.0
-	var leg_out := _leg.value
-	var dab := _leg.dab
+	var leg_out := _leg_s
+	var dab := _dab_s
 	var leg_w := _smooth(absf(leg_out))
 	var dab_w := _smooth(absf(dab))
+	var dyn := _dyn
+	var dg := dynamics_gain
 
 	# --- smoothed drivers ---------------------------------------------------
 	var susp_v := absf(t.get(&"front_susp_velocity", 0.0)) + absf(t.get(&"rear_susp_velocity", 0.0))
-	var blend_slow := minf(dt * 3.0, 1.0)
-	_rough = lerpf(_rough, clampf(susp_v * 0.6, 0.0, 1.0), blend_slow)
+	_rough += (clampf(susp_v * 0.6, 0.0, 1.0) - _rough) * _k_rough
 	var is_loose := surface >= SURFACE_LOOSE_FIRST and surface <= SURFACE_LOOSE_LAST
 	_loose = move_toward(_loose, 1.0 if is_loose else 0.0, dt * 3.0)
+	# Stand on the pegs in the air, on rough ground, off-road at speed, when
+	# the weight goes far forward / back or the rider crouches; sit otherwise.
 	var stand_target := maxf(1.0 if airborne else 0.0, clampf(_rough * 1.5, 0.0, 1.0))
 	stand_target = maxf(stand_target, clampf(absf(off.z) / (0.12 * s), 0.0, 1.0))
 	stand_target = maxf(stand_target, clampf(-off.y / (0.05 * s), 0.0, 1.0))
@@ -604,30 +936,25 @@ func _solve_pose(dt: float, t: Dictionary) -> void:
 	_stand = move_toward(_stand, stand_target, dt * 4.0)
 	var st := _smooth(_stand)
 
-	# Pelvis-on-legs spring driven by the bike's acceleration along its up axis.
-	var accel_up := 0.0
-	var accel_long: float = t.get(&"accel_long", 0.0)
-	if _has_velocity and dt > 0.0:
-		var v: Vector3 = _bike.linear_velocity
-		if _have_prev:
-			var up: Vector3 = (_bike as Node3D).global_basis.y
-			accel_up = clampf((v - _prev_velocity).dot(up) / dt, -60.0, 60.0)
-		_prev_velocity = v
-		_have_prev = true
 	if dt > 0.0:
-		var omega := TAU * bob_frequency
-		var push := -accel_up * bob_coupling * omega * omega * (0.3 + 0.7 * st)
-		_bob_vel += (-omega * omega * _bob - 2.0 * bob_damping * omega * _bob_vel + push) * dt
-		_bob += _bob_vel * dt
-		if _bob < -0.16 * s:
-			_bob = -0.16 * s
-			_bob_vel = maxf(_bob_vel, 0.0)
-		elif _bob > 0.07 * s:
-			_bob = 0.07 * s
-			_bob_vel = minf(_bob_vel, 0.0)
-		_accel_pitch = lerpf(_accel_pitch, clampf(accel_long, -12.0, 12.0) * 0.012, minf(dt * 6.0, 1.0))
+		# The physical layer: what the bike's motion does to the body.
+		_measure_frame(dt, t)
+		dyn.step(dt, _frame_accel, _frame_ang_accel, st, s)
+		_read_controls(t, off, steer)
 		var look := clampf(steer * 0.5 + lean * 0.45, -0.7, 0.7)
-		_look = lerpf(_look, look, minf(dt * 8.0, 1.0))
+		_look += (look - _look) * _k_look
+		# Hang-off: leaned over at speed on a grippy surface, the body goes inside.
+		var hang_target := _smooth((absf(lean) - 0.22) / 0.42) * _smooth((speed - 6.0) / 9.0) * (1.0 - _loose)
+		if airborne:
+			hang_target = 0.0
+		_hang += (signf(lean) * hang_target * hang_off - _hang) * _k_hang
+	var hang := _hang
+	var hang_abs := absf(hang)
+	var gi := input_response
+	# Countersteer: the transient of the steering input, at speed, shows as a
+	# push of the shoulders into the turn.
+	var push := clampf(_in_steer - _in_steer_slow, -1.0, 1.0) * _smooth((speed - 3.0) / 6.0) * gi
+	var lat_in := _in_lat * gi
 
 	# --- steering: grips turn about the head axis ---------------------------
 	var steer_rot := Basis(m.steer_axis, -steer)
@@ -639,23 +966,33 @@ func _solve_pose(dt: float, t: Dictionary) -> void:
 	_grip_l = pivot + axle_shift + steer_rot * (m.grip_left - pivot)
 	_grip_r = pivot + axle_shift + steer_rot * (m.grip_right - pivot)
 	var bars := (_grip_l + _grip_r) * 0.5
-	# The wrist sits behind and a little above the grip (hand wraps the bar).
-	var wrist_off := steer_rot * Vector3(0.0, 0.03 * s, 0.075 * s)
-	var wrist_l := _grip_l + wrist_off
-	var wrist_r := _grip_r + wrist_off
+	# The wrist sits behind and a little above the grip (hand wraps the bar);
+	# the throttle hand rolls about the grip.
+	var wrist_rest := Vector3(0.0, 0.03 * s, 0.075 * s)
+	var hand_rest := Vector3(0.0, -0.37, -0.93)
+	var wrist_l := _grip_l + steer_rot * wrist_rest
+	var twist := Basis(Vector3.RIGHT, _in_throttle * throttle_wrist_roll)
+	var wrist_r := _grip_r + steer_rot * (twist * wrist_rest)
+	var hand_dir_l := steer_rot * hand_rest
+	var hand_dir_r := steer_rot * (twist * hand_rest)
 
 	# --- torso ----------------------------------------------------------------
 	var pelvis := m.seat + Vector3(0.0, 0.10 * s, 0.0)
 	pelvis += Vector3(0.0, 0.17, -0.02) * (st * s)
+	# The sim's own centre-of-mass shift (lean / fore-aft / crouch inputs go
+	# through its body servo): the hips follow it, so what is seen is what the
+	# physics used.
 	pelvis += Vector3(off.x * shift_visual_gain, off.y * crouch_visual_gain, off.z * shift_visual_gain)
-	pelvis.y += _bob
+	pelvis += dyn.pelvis * dg
 	pelvis.z -= 0.09 * s * leg_w
-	pelvis.x += sin(lean) * 0.05 * s * (1.0 - _loose) + signf(leg_out) * 0.03 * s * leg_w
-	var pitch := lerpf(0.36, 0.68, st) - off.z * 0.9 + clampf(bike_pitch, -0.6, 1.0) * 0.45 + _accel_pitch
-	pitch -= 0.10 * leg_w
-	# Dirt: the bike leans under an upright rider. Asphalt: lean in with it.
-	var roll := -lean * lerpf(-0.12, 0.40, _loose) + off.x * 1.2
-	var yaw := steer * 0.25
+	pelvis.x += hang * 0.04 * s + signf(leg_out) * 0.03 * s * leg_w
+	var pitch := lerpf(0.36, 0.68, st) - off.z * 0.9 + clampf(bike_pitch, -0.6, 1.0) * 0.45
+	pitch += dyn.torso_pitch * dg - 0.10 * leg_w + 0.10 * hang_abs
+	# Dirt: the bike leans under an upright rider. Asphalt: lean in with it,
+	# and hang off inside at speed. Lean input moves the shoulders with the hips.
+	var roll := -lean * lerpf(-0.04, 0.40, _loose) + off.x * 0.45 + hang * 0.07
+	roll += lat_in * (0.03 + 0.04 * hang_abs) + push * 0.08 + dyn.torso_roll * dg
+	var yaw := steer * 0.25 + hang * 0.12 + lat_in * 0.05 + push * 0.06
 	if trick != null:
 		pelvis += trick.pelvis_offset * (w * s)
 		pitch += trick.torso_pitch * w
@@ -663,6 +1000,8 @@ func _solve_pose(dt: float, t: Dictionary) -> void:
 		yaw += trick.torso_yaw * w
 	pitch = clampf(pitch, -0.2, 1.45)
 	roll = clampf(roll, -0.6, 0.6)
+	_torso_pitch = pitch * 1.1
+	_torso_roll = roll
 	_D[B.PELVIS] = _rot(yaw * 0.3, pitch * 0.55, roll * 0.5)
 	_D[B.SPINE] = _rot(yaw * 0.65, pitch * 0.85, roll * 0.8)
 	_D[B.CHEST] = _rot(yaw, pitch * 1.1, roll)
@@ -682,22 +1021,29 @@ func _solve_pose(dt: float, t: Dictionary) -> void:
 	var ankle_off := Vector3(0.0, 0.085 * s, 0.07 * s)
 	var peg_l := m.peg_left + ankle_off
 	var peg_r := m.peg_right + ankle_off
-	var arm_len := (_len_upper_arm + _len_lower_arm) * max_limb_stretch
-	var leg_len := (_len_upper_leg + _len_lower_leg) * max_limb_stretch
+	var arm_full := _len_upper_arm + _len_lower_arm
+	var leg_full := _len_upper_leg + _len_lower_leg
+	var arm_len := arm_full * max_limb_stretch
+	var leg_len := leg_full * max_limb_stretch
+	var arm_min := arm_full * min_arm_fold
+	var leg_min := leg_full * min_leg_fold
 
-	# Keep the limbs that hold on within reach: pull the whole body toward
-	# the pegs first, then toward the grips (hands win).
+	# Keep the limbs that hold on within their joint range: move the whole
+	# body toward (or away from) the pegs first, then the grips (hands win).
+	# A limb that is letting go stops pulling gradually (no step at any weight).
 	var fix := Vector3.ZERO
-	if wl_foot_l < 0.5 and leg_w * float(leg_out < 0.0) + dab_w * float(dab < 0.0) < 0.5:
-		fix = _reach_fix(pelvis + hip_l, peg_l, leg_len, fix)
-	if wl_foot_r < 0.5 and leg_w * float(leg_out > 0.0) + dab_w * float(dab > 0.0) < 0.5:
-		fix = _reach_fix(pelvis + hip_r, peg_r, leg_len, fix)
+	var hold := (1.0 - _smooth(wl_foot_l * 1.6)) * (1.0 - leg_w * float(leg_out < 0.0)) * (1.0 - dab_w * float(dab < 0.0))
+	if hold > 0.0:
+		fix = _reach_fix(pelvis + hip_l, peg_l, leg_min, leg_len, fix, hold)
+	hold = (1.0 - _smooth(wl_foot_r * 1.6)) * (1.0 - leg_w * float(leg_out > 0.0)) * (1.0 - dab_w * float(dab > 0.0))
+	if hold > 0.0:
+		fix = _reach_fix(pelvis + hip_r, peg_r, leg_min, leg_len, fix, hold)
 	pelvis += fix
 	fix = Vector3.ZERO
-	if wl_hand_l < 0.5:
-		fix = _reach_fix(pelvis + sho_l, wrist_l, arm_len, fix)
-	if wl_hand_r < 0.5:
-		fix = _reach_fix(pelvis + sho_r, wrist_r, arm_len, fix)
+	if wl_hand_l < 0.625:
+		fix = _reach_fix(pelvis + sho_l, wrist_l, arm_min, arm_len, fix, 1.0 - _smooth(wl_hand_l * 1.6))
+	if wl_hand_r < 0.625:
+		fix = _reach_fix(pelvis + sho_r, wrist_r, arm_min, arm_len, fix, 1.0 - _smooth(wl_hand_r * 1.6))
 	pelvis += fix
 
 	# Forward kinematics of the spine.
@@ -713,13 +1059,16 @@ func _solve_pose(dt: float, t: Dictionary) -> void:
 	# --- arms -----------------------------------------------------------------
 	var chest := _D[B.CHEST]
 	var elbow_up := lerpf(-0.25, 0.40, st)
-	var hand_dir := steer_rot * Vector3(0.0, -0.37, -0.93)
 	wrist_l = _limb_target(TrickDef.Limb.HAND_L, wrist_l, pelvis, bars, wl_hand_l)
 	wrist_r = _limb_target(TrickDef.Limb.HAND_R, wrist_r, pelvis, bars, wl_hand_r)
-	_solve_arm(B.UPPER_ARM_L, wrist_l, chest * Vector3(-0.9, elbow_up, 0.5), hand_dir,
-			steer_rot * Vector3.LEFT, wl_hand_l)
-	_solve_arm(B.UPPER_ARM_R, wrist_r, chest * Vector3(0.9, elbow_up, 0.5), hand_dir,
-			steer_rot * Vector3.RIGHT, wl_hand_r)
+	# Fingers: wrapped round the grip; two of them reach for the lever and
+	# pull it with the brake (right hand = front, left = rear).
+	var curl_l := lerpf(1.30, 0.62, _smooth(_in_rear_brake * 4.0)) + 0.40 * _in_rear_brake
+	var curl_r := lerpf(1.30, 0.62, _smooth(_in_front_brake * 4.0)) + 0.40 * _in_front_brake
+	_solve_arm(0, B.UPPER_ARM_L, wrist_l, chest * Vector3(-0.9, elbow_up, 0.5), hand_dir_l,
+			steer_rot * Vector3.LEFT, wl_hand_l, curl_l, -1.0)
+	_solve_arm(1, B.UPPER_ARM_R, wrist_r, chest * Vector3(0.9, elbow_up, 0.5), hand_dir_r,
+			steer_rot * Vector3.RIGHT, wl_hand_r, curl_r, 1.0)
 
 	# --- legs -----------------------------------------------------------------
 	var ankle_l := _limb_target(TrickDef.Limb.FOOT_L, peg_l, pelvis, bars, wl_foot_l)
@@ -730,7 +1079,7 @@ func _solve_pose(dt: float, t: Dictionary) -> void:
 	if leg_w > 0.0 or dab_w > 0.0:
 		# Ground plane under the bike, in rig space.
 		var ground_p := Vector3(0.0, m.peg_left.y - 0.38 * s, 0.0)
-		if t.get(&"rear_grounded", false) and t.has(&"rear_contact_point"):
+		if t.get(&"rear_grounded", false) and t.has(&"rear_contact_point") and _bike_3d:
 			var inv := (_bike as Node3D).global_transform.affine_inverse()
 			ground_p = inv * (t[&"rear_contact_point"] as Vector3)
 			ground_n = (inv.basis * (t.get(&"rear_contact_normal", Vector3.UP) as Vector3)).normalized()
@@ -758,34 +1107,68 @@ func _solve_pose(dt: float, t: Dictionary) -> void:
 				ankle_l = ankle_l.lerp(down, dab_w)
 	var pel := _D[B.PELVIS]
 	var knee_out := (trick.knee_out * w) if trick != null else 0.0
-	_solve_leg(B.UPPER_LEG_L, ankle_l, pel * Vector3(-0.30 - knee_out, 0.25, -1.0), free_l, ground_n)
-	_solve_leg(B.UPPER_LEG_R, ankle_r, pel * Vector3(0.30 + knee_out, 0.25, -1.0), free_r, ground_n)
+	# The inside knee opens into the turn (hang-off, lean input).
+	var knee_l := knee_out + maxf(-hang, 0.0) * 0.55 + maxf(-lat_in, 0.0) * 0.20
+	var knee_r := knee_out + maxf(hang, 0.0) * 0.55 + maxf(lat_in, 0.0) * 0.20
+	_solve_leg(2, B.UPPER_LEG_L, ankle_l, pel * Vector3(-0.30 - knee_l, 0.25, -1.0), free_l, ground_n)
+	_solve_leg(3, B.UPPER_LEG_R, ankle_r, pel * Vector3(0.30 + knee_r, 0.25, -1.0), free_r, ground_n)
 
 	# --- head -----------------------------------------------------------------
+	# Levelled against the bike's lean and pitch, looking into the turn; the
+	# head mass adds its own lag (nods under braking, sways after the torso).
 	var chest_pitch := pitch * 1.1
 	var head_yaw := clampf(yaw * 0.5 + _look + (trick.head_yaw * w if trick != null else 0.0), yaw - 1.1, yaw + 1.1)
-	var head_roll := clampf(-lean * head_level, roll - 0.5, roll + 0.5)
-	var head_pitch := clampf(bike_pitch * 0.7 + 0.08, chest_pitch - 1.0, chest_pitch + 0.35)
+	var head_roll := clampf(-lean * head_level + dyn.head_roll * dg, roll - 0.5, roll + 0.5)
+	var head_pitch := clampf(bike_pitch * 0.7 + 0.08 + (dyn.head_pitch + dyn.torso_pitch * 0.35) * dg,
+			chest_pitch - 1.0, chest_pitch + 0.35)
 	_D[B.NECK] = _rot((yaw + head_yaw) * 0.5, (chest_pitch + head_pitch) * 0.5, (roll + head_roll) * 0.5)
 	_D[B.HEAD] = _rot(head_yaw, head_pitch, head_roll)
 	_O[B.HEAD] = _O[B.NECK] + _D[B.NECK] * _rest_off[B.HEAD]
 	_pose_valid = true
 
 
-## Adds to `fix` the shift that brings `root` within `reach` of `target`.
-static func _reach_fix(root: Vector3, target: Vector3, reach: float, fix: Vector3) -> Vector3:
+## Adds to `fix` the shift that brings `root` between `nearest` and `reach`
+## from `target`.
+static func _reach_fix(root: Vector3, target: Vector3, nearest: float, reach: float, fix: Vector3, weight := 1.0) -> Vector3:
 	var to := target - (root + fix)
 	var dist := to.length()
 	if dist > reach:
-		fix += to * ((dist - reach) / dist)
+		fix += to * ((dist - reach) / dist * weight)
+	elif dist < nearest and dist > 1e-4:
+		fix -= to * ((nearest - dist) / dist * weight)
 	return fix
 
 
-func _solve_arm(upper: int, wrist: Vector3, pole: Vector3, hand_dir: Vector3, hand_hint: Vector3, free: float) -> void:
+## Elbows and knees swing about the limb's axis at a bounded rate: the bend
+## direction the IK wants is approached, never jumped to.
+func _limit_bend(limb: int) -> void:
+	var want := _ik.bend
+	var prev := _bend_prev[limb]
+	if _solve_dt > 0.0 and prev != Vector3.ZERO:
+		# Last tick's direction, made perpendicular to today's limb axis.
+		var p := prev - _ik.dir * prev.dot(_ik.dir)
+		var pl := p.length()
+		if pl > 1e-4:
+			p /= pl
+			var c := p.dot(want)
+			if c < _bend_cos:
+				var step := joint_swing_rate * _solve_dt
+				var axis := p.cross(want)
+				var al := axis.length()
+				axis = axis / al if al > 1e-5 else _ik.dir
+				_ik.rebend(p.rotated(axis, step))
+				want = _ik.bend
+	_bend_prev[limb] = want
+
+
+func _solve_arm(limb: int, upper: int, wrist: Vector3, pole: Vector3, hand_dir: Vector3, hand_hint: Vector3,
+		free: float, curl: float, side: float) -> void:
 	var lower := upper + 1
 	var hand := upper + 2
+	var fingers := B.FINGERS_L if side < 0.0 else B.FINGERS_R
 	var root := _O[upper]
-	_ik.solve(root, wrist, pole, _len_upper_arm, _len_lower_arm, max_limb_stretch)
+	_ik.solve(root, wrist, pole, _len_upper_arm, _len_lower_arm, max_limb_stretch, min_arm_fold)
+	_limit_bend(limb)
 	_O[lower] = _ik.mid
 	_O[hand] = _ik.end
 	var fore := _ik.end - _ik.mid
@@ -794,16 +1177,22 @@ func _solve_arm(upper: int, wrist: Vector3, pole: Vector3, hand_dir: Vector3, ha
 	# On the bar the hand wraps the grip; a free hand just continues the forearm.
 	if free >= 1.0:
 		_D[hand] = _D[lower]
+		curl = 0.45
 	else:
 		var dir := hand_dir if free <= 0.0 else hand_dir.lerp(fore.normalized(), free)
 		_D[hand] = _frame(dir, hand_hint) * _rest_frame_inv[hand]
+		curl = lerpf(curl, 0.45, free)
+	# Fingers curl toward the palm (the palm faces the body in the rest pose).
+	_D[fingers] = _D[hand] * Basis(Vector3.BACK, -side * curl)
+	_O[fingers] = _O[hand] + _D[hand] * _rest_off[fingers]
 
 
-func _solve_leg(upper: int, ankle: Vector3, pole: Vector3, free: float, up: Vector3) -> void:
+func _solve_leg(limb: int, upper: int, ankle: Vector3, pole: Vector3, free: float, up: Vector3) -> void:
 	var lower := upper + 1
 	var foot := upper + 2
 	var root := _O[upper]
-	_ik.solve(root, ankle, pole, _len_upper_leg, _len_lower_leg, max_limb_stretch)
+	_ik.solve(root, ankle, pole, _len_upper_leg, _len_lower_leg, max_limb_stretch, min_leg_fold)
+	_limit_bend(limb)
 	_O[lower] = _ik.mid
 	_O[foot] = _ik.end
 	var shin := _ik.end - _ik.mid
@@ -819,17 +1208,32 @@ func _solve_leg(upper: int, ankle: Vector3, pole: Vector3, free: float, up: Vect
 		_D[foot] = _frame(flat_dir.lerp(loose_dir, free), up.lerp(-shin_n, free)) * _rest_frame_inv[foot]
 
 
+## Re-seat blend: the solved pose, pulled back toward where the ragdoll lay.
+func _apply_blend() -> void:
+	var k := _smooth(1.0 - _blend_left / maxf(_blend_time, 1e-3))
+	for i in B.COUNT:
+		_D[i] = _blend_D[i].slerp(_D[i].orthonormalized(), k)
+	# Joint positions follow from the blended rotations (bones keep their
+	# length), so what is reported is what is drawn.
+	_O[B.PELVIS] = _blend_pelvis.lerp(_O[B.PELVIS], k)
+	for i in range(1, B.COUNT):
+		var parent := BONE_PARENT[i]
+		_O[i] = _O[parent] + _D[parent] * _rest_off[i]
+
+
 func _write_bones() -> void:
 	for i in B.COUNT:
 		var g := _D[i] * _rest_gb[i]
 		_G[i] = g
 		var parent := BONE_PARENT[i]
 		var idx := _bone_idx[i]
+		if idx < 0:
+			continue
 		if parent >= 0:
 			var parent_g := _G[parent] * _anc_to_parent[i]
 			_skel.set_bone_pose_rotation(idx, (parent_g.inverse() * g).get_rotation_quaternion())
 		else:
-			var local := _root_parent_inv * Transform3D(g, _O[i])
+			var local := _root_parent_inv * Transform3D(g, _O[i] - _skel_origin)
 			_skel.set_bone_pose_position(idx, local.origin)
 			_skel.set_bone_pose_rotation(idx, local.basis.get_rotation_quaternion())
 
@@ -874,6 +1278,14 @@ func _on_trick_bailed(reason: StringName) -> void:
 	bailed.emit(reason)
 	if bail_on_bad_landing:
 		_start_ragdoll()
+	if _ragdoll == null and _pose_valid:
+		# No ragdoll (switched off): the limbs come back over a moment instead
+		# of snapping onto the bike.
+		_blend_pelvis = _O[B.PELVIS]
+		for i in B.COUNT:
+			_blend_D[i] = _D[i].orthonormalized()
+		_blend_time = 0.30
+		_blend_left = _blend_time
 
 
 func _start_ragdoll() -> void:
@@ -894,8 +1306,8 @@ func _start_ragdoll() -> void:
 	var pop := basis * bail_pop_velocity
 	var inv_dt := 1.0 / maxf(_last_dt, 1e-4)
 
-	_rag_points.resize(RiderRagdoll.Point.COUNT)
-	_rag_velocities.resize(RiderRagdoll.Point.COUNT)
+	_rag_points.resize(RiderRagdoll.Point.COUNT_WITH_TOES)
+	_rag_velocities.resize(RiderRagdoll.Point.COUNT_WITH_TOES)
 	_rag_point(RiderRagdoll.Point.PELVIS, B.PELVIS, Vector3.ZERO, xf, basis, bike_v, bike_w, pop, inv_dt)
 	_rag_point(RiderRagdoll.Point.CHEST, B.CHEST, Vector3.ZERO, xf, basis, bike_v, bike_w, pop, inv_dt)
 	_rag_point(RiderRagdoll.Point.NECK, B.NECK, Vector3.ZERO, xf, basis, bike_v, bike_w, pop, inv_dt)
@@ -912,6 +1324,9 @@ func _start_ragdoll() -> void:
 	_rag_point(RiderRagdoll.Point.HIP_R, B.UPPER_LEG_R, Vector3.ZERO, xf, basis, bike_v, bike_w, pop, inv_dt)
 	_rag_point(RiderRagdoll.Point.KNEE_R, B.LOWER_LEG_R, Vector3.ZERO, xf, basis, bike_v, bike_w, pop, inv_dt)
 	_rag_point(RiderRagdoll.Point.FOOT_R, B.FOOT_R, Vector3.ZERO, xf, basis, bike_v, bike_w, pop, inv_dt)
+	var toe := Vector3(0.0, -0.035, -FOOT_LEN) * _scale
+	_rag_point(RiderRagdoll.Point.TOE_L, B.FOOT_L, _D[B.FOOT_L] * toe, xf, basis, bike_v, bike_w, pop, inv_dt)
+	_rag_point(RiderRagdoll.Point.TOE_R, B.FOOT_R, _D[B.FOOT_R] * toe, xf, basis, bike_v, bike_w, pop, inv_dt)
 
 	_ragdoll = RiderRagdoll.new()
 	_ragdoll.body_layer = ragdoll_layer
@@ -931,6 +1346,7 @@ func _start_ragdoll() -> void:
 	_rag_bike_crashed = false
 	_rag_age = 0.0
 	_rag_settled_for = -1.0
+	_blend_left = 0.0
 	_pose_from_ragdoll()
 	_skel.reset_physics_interpolation()
 	_write_bike(1.0, 1.0, 0.0)
@@ -976,6 +1392,10 @@ func _pose_from_ragdoll() -> void:
 	for i in B.COUNT:
 		_D[i] = bodies[BONE_SEG[i]].global_basis * _rag_rel[i]
 	_O[B.PELVIS] = bodies[RiderRagdoll.Seg.PELVIS].global_transform * _rag_pelvis_local
+	# The skeleton node rides along with the body: culling and the LOD ranges
+	# go by where the node is, not by where its bones are.
+	_skel_origin = _O[B.PELVIS]
+	_skel.global_transform = Transform3D(Basis.IDENTITY, _skel_origin)
 	_write_bones()
 
 
@@ -1007,19 +1427,39 @@ func _build_placeholder() -> void:
 	_skel.reset_bone_poses()
 	add_child(_skel)
 
-	var builder := RiderMeshBuilder.new()
-	_mesh = MeshInstance3D.new()
-	_mesh.name = "Body"
-	_mesh.mesh = builder.build(_scale, jersey_color, pants_color, boot_color, helmet_color)
-	_mesh.skin = _skel.create_skin_from_rest_transforms()
-	_mesh.extra_cull_margin = 1.0
-	var mat := StandardMaterial3D.new()
-	mat.vertex_color_use_as_albedo = true
-	mat.vertex_color_is_srgb = true
-	mat.roughness = 0.78
-	_mesh.material_override = mat
-	_skel.add_child(_mesh)
-	_mesh.skeleton = _mesh.get_path_to(_skel)
+	# One skinned surface, one material, two levels of detail by camera distance.
+	var skin := _skel.create_skin_from_rest_transforms()
+	_mesh = _make_body("Body", skin)
+	_mesh.visibility_range_end = lod_distance
+	_mesh.visibility_range_end_margin = 2.0
+	_mesh_far = _make_body("BodyFar", skin)
+	_mesh_far.visibility_range_begin = lod_distance
+	_mesh_far.visibility_range_begin_margin = 2.0
+	_apply_meshes()
+
+
+func _make_body(node_name: String, skin: Skin) -> MeshInstance3D:
+	var body := MeshInstance3D.new()
+	body.name = node_name
+	body.skin = skin
+	body.material_override = RiderMeshBuilder.make_material()
+	_skel.add_child(body)
+	body.skeleton = body.get_path_to(_skel)
+	return body
+
+
+func _kit() -> Dictionary:
+	if kit_preset < 0:
+		return RiderMeshBuilder.custom_kit(jersey_color, pants_color, boot_color, helmet_color)
+	return RiderMeshBuilder.kit(kit_preset)
+
+
+func _apply_meshes() -> void:
+	if _mesh == null:
+		return
+	var colours := _kit()
+	_mesh.mesh = RiderMeshBuilder.get_mesh(_scale, colours, 0)
+	_mesh_far.mesh = RiderMeshBuilder.get_mesh(_scale, colours, 1)
 
 
 func _cache_skeleton() -> void:
@@ -1033,10 +1473,22 @@ func _cache_skeleton() -> void:
 	_D.resize(B.COUNT)
 	_G.resize(B.COUNT)
 	_rag_rel.resize(B.COUNT)
+	_blend_D.resize(B.COUNT)
 	var rest_origin := PackedVector3Array()
 	rest_origin.resize(B.COUNT)
 	for i in B.COUNT:
 		var idx := _skel.find_bone(BONE_NAMES[i])
+		_D[i] = Basis.IDENTITY
+		_rag_rel[i] = Basis.IDENTITY
+		_blend_D[i] = Basis.IDENTITY
+		if idx < 0 and i >= FIRST_OPTIONAL_BONE:
+			# No finger bones on this character: solved, not written.
+			var hand := BONE_PARENT[i]
+			_bone_idx[i] = -1
+			_rest_gb[i] = _rest_gb[hand]
+			rest_origin[i] = rest_origin[hand]
+			_G[i] = _rest_gb[i]
+			continue
 		if idx < 0:
 			push_error("RiderRig: skeleton has no bone '%s'" % BONE_NAMES[i])
 			idx = 0
@@ -1044,16 +1496,16 @@ func _cache_skeleton() -> void:
 		var rest := _skel.get_bone_global_rest(idx)
 		_rest_gb[i] = rest.basis.orthonormalized()
 		rest_origin[i] = rest.origin
-		_D[i] = Basis.IDENTITY
 		_G[i] = _rest_gb[i]
-		_rag_rel[i] = Basis.IDENTITY
 	for i in B.COUNT:
 		var parent := BONE_PARENT[i]
 		_rest_off[i] = rest_origin[i] - rest_origin[parent] if parent >= 0 else rest_origin[i]
 		# Bones between this one and its logical parent (clavicles, extra
 		# spine joints) are treated as rigidly attached to the logical parent.
-		var real_parent := _skel.get_bone_parent(_bone_idx[i])
-		if parent >= 0:
+		var real_parent := _skel.get_bone_parent(_bone_idx[i]) if _bone_idx[i] >= 0 else -1
+		if _bone_idx[i] < 0:
+			_anc_to_parent[i] = Basis.IDENTITY
+		elif parent >= 0:
 			var real_basis := _skel.get_bone_global_rest(real_parent).basis.orthonormalized() if real_parent >= 0 else Basis.IDENTITY
 			_anc_to_parent[i] = _rest_gb[parent].inverse() * real_basis
 		else:
@@ -1069,4 +1521,4 @@ func _cache_skeleton() -> void:
 	_len_lower_leg = _rest_off[B.FOOT_L].length()
 	if _mesh == null:
 		# Adopted character: scale the poses to its leg length.
-		_scale = (_len_upper_leg + _len_lower_leg) / 0.815
+		_scale = (_len_upper_leg + _len_lower_leg) / REST_LEG_LENGTH

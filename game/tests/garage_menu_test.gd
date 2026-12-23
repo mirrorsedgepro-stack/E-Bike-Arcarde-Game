@@ -32,6 +32,7 @@ func _run() -> void:
 		if arg.begins_with("--shots="):
 			_shots_dir = arg.trim_prefix("--shots=")
 
+	Garage.default_level_gates = false   # cash / fit rules only; the level gates have their own test (progression_test.gd)
 	_garage = Garage.new()
 	root.add_child(_garage)
 	_menu = GarageMenu.new()

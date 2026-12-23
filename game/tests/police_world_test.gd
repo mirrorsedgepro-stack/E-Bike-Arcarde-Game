@@ -126,17 +126,30 @@ func _initialize() -> void:
 			break
 	var rehomed := s.director.stat_rehomed - before
 	t.check(crossed, "the rider crossed the chunk border")
-	t.check(rehomed >= 1, "units re-homed: %d" % rehomed)
+	# NpcWorld.add_roaming() (integration): units are not owned by their home
+	# chunk any more, so they keep their ids across the border. Without it the
+	# director re-homes them (new id + NF_TELEPORT).
+	var roaming_api := w.has_method(&"add_roaming")
+	if roaming_api:
+		t.eq(rehomed, 0, "roaming API: nobody is re-homed")
+	else:
+		t.check(rehomed >= 1, "units re-homed: %d" % rehomed)
 	t.check(teleports >= rehomed, "NF_TELEPORT flagged on the re-homed record (%d)" % teleports)
 	t.eq(err, "", "id / registration / group invariants throughout")
 	var new_chunk := NetProtocol.chunk_index_of(r.pos.x, r.pos.z)
 	var following := 0
+	var kept := 0
 	for u: PoliceUnit in s.director.units:
 		if u.group_id != 0 and u.kind != K.ROADBLOCK and u.dist_to(r.pos) < 150.0:
 			following += 1
-			t.eq(u.home_chunk, new_chunk, "home chunk of a unit beside the rider")
-			t.check(not old_ids.has(u.id), "new id %d" % u.id)
+			if roaming_api:
+				kept += 1 if old_ids.has(u.id) else 0
+			else:
+				t.eq(u.home_chunk, new_chunk, "home chunk of a unit beside the rider")
+				t.check(not old_ids.has(u.id), "new id %d" % u.id)
 	t.check(following >= 1, "the pursuit carried on across the border (%d units within 150 m)" % following)
+	if roaming_api:
+		t.check(kept >= 1, "units beside the rider kept their ids across the border (%d)" % kept)
 	var old_gone := 0
 	for id: int in old_ids:
 		if gone.has(id):

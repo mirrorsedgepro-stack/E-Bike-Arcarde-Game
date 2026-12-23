@@ -1,0 +1,19 @@
+[gd_resource type="Resource" script_class="StuntDefinition" format=3]
+
+[ext_resource type="Script" path="res://stunts/stunt_definition.gd" id="1_lks3h"]
+
+[resource]
+script = ExtResource("1_lks3h")
+id = &"whip"
+display_name = "Motocross Whip"
+order = 10
+tier = 3
+category = &"air"
+difficulty = 6
+base_xp = 280.0
+base_cash = 110.0
+requirement = "Yaw / roll thrown > 55 deg mid-air and snapped back < 15 deg before touchdown"
+params = {
+"return_max_deg": 15.0,
+"throw_min_deg": 55.0
+}

@@ -389,10 +389,24 @@ void BikeSim::Impl::substep(double dt, const BikeInput& in_raw, const IGroundQue
         // optional wheelie limiter: fade torque towards the balance point...
         const double lead = pitch + 0.25 * pitch_rate;
         const double wa = clampd(s.assist.wheelie_assist, 0, 1);
-        throttle *= 1.0 - wa * smoothstep(d.balance_pitch - 0.40, d.balance_pitch + 0.05, lead);
+        // With lift control on (arcade) the wheelie is asked for by leaning
+        // back, which moves the real balance point down: hold it lower.
+        const double bp = d.balance_pitch
+                - 0.34 * clampd(s.assist.wheelie_control, 0, 1) * clampd(-in.body_fore, 0.0, 1.0);
+        throttle *= 1.0 - wa * smoothstep(bp - 0.40, bp + 0.05, lead);
         // ...and cover the rear brake past it (v2): closed-throttle regen used
         // to bring the front down, but a full pack gives no regen.
-        assist_rear_brake = wa * smoothstep(d.balance_pitch - 0.03, d.balance_pitch + 0.20, lead);
+        assist_rear_brake = wa * smoothstep(bp - 0.03, bp + 0.20, lead);
+    }
+    if (s.assist.wheelie_control > 0 && w[1].grounded && !crashed) {
+        // arcade lift control: torque fades as the front tyre unloads (low-passed
+        // load, so slopes and crests do not trigger it), unless the rider leans
+        // back to ask for the wheelie.
+        const double wc = clampd(s.assist.wheelie_control, 0, 1);
+        const double ask = clampd(-in.body_fore, 0.0, 1.0);
+        const double front_load = clampd(w[0].load_f / std::max(d.fz0[0], 1.0), 0.0, 1.0);
+        const double lift = 1.0 - smoothstep(0.10, 0.45, front_load);
+        throttle *= 1.0 - wc * (1.0 - ask) * lift;
     }
     // No regen into a wheel that is off the ground: with a closed throttle it
     // would act as a rear brake in the air and pitch the nose down.
@@ -1011,6 +1025,23 @@ void BikeSim::Impl::substep(double dt, const BikeInput& in_raw, const IGroundQue
         const Vec3 pos_w = right * pos_b.x + up * pos_b.y - fwd * pos_b.z;
         F += Fr;
         T += cross(pos_w, Fr) * air_scale;
+    }
+    if (s.assist.air_stability > 0 && !crashed && !w[0].grounded && !w[1].grounded) {
+        // arcade flight levelling (assist layer, not physics): a PD towards the
+        // flight path, a touch nose-up so the rear wheel lands first, roll to
+        // zero. Applied as an angular acceleration (T = I * alpha).
+        const double hold = clampd(s.assist.air_stability, 0, 1)
+                * (1.0 - clampd(std::max(std::fabs(in.body_fore), std::fabs(in.body_lat)), 0.0, 1.0));
+        if (hold > 0) {
+            const double vh = std::sqrt(v.x * v.x + v.z * v.z);
+            const double path = clampd(std::atan2(v.y, std::max(vh, 1.0)), -30.0 * kDeg, 30.0 * kDeg);
+            const double want_pitch = path + 5.0 * kDeg;
+            const double k = 30.0, c = 9.0;                 // ~5.5 rad/s, slightly under-damped
+            const double a_pitch = clampd(k * (want_pitch - pitch) - c * pitch_rate, -40.0, 40.0);
+            const double a_roll = clampd(-k * lean - c * lean_rate, -40.0, 40.0);
+            const Vec3 alpha_b = qrot_inv(q, right * a_pitch + head * a_roll);
+            T += qrot(q, mul(d.I, alpha_b)) * hold;
+        }
     }
 
     // ---- integrate chassis --------------------------------------------------

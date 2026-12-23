@@ -1,0 +1,18 @@
+[gd_resource type="Resource" script_class="StuntDefinition" format=3]
+
+[ext_resource type="Script" path="res://stunts/stunt_definition.gd" id="1_jmwbl"]
+
+[resource]
+script = ExtResource("1_jmwbl")
+id = &"wheelie"
+display_name = "Standard Wheelie"
+difficulty = 2
+base_xp = 25.0
+base_cash = 10.0
+per_second = true
+requirement = "Rear wheel grounded, pitch 25-55 deg, speed > 10 km/h"
+params = {
+"min_speed_kmh": 10.0,
+"pitch_max_deg": 55.0,
+"pitch_min_deg": 25.0
+}

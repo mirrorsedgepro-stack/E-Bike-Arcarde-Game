@@ -26,8 +26,22 @@ extends Node
 ## with no rider rig in the scene the trick layer does nothing.
 ##
 ## Sticks: radial deadzone, then a power curve (finer control around centre).
-## Keyboard: digital keys are slewed toward their target so a tap is a small
-## input and a hold ramps to full.
+## Keyboard + mouse: every riding key goes through KBVirtualAnalog
+## (input/kb_virtual_analog.gd: speed-sensitive steering, throttle ramp per
+## handling mode, tap / hold rear brake, modulated front brake, key or
+## mouse-balance rider weight) before it reaches the bike.
+##
+## One device at a time: the last device that produced a real input event
+## feeds the bike (a key / mouse button -> keyboard, a pad button or a stick
+## past half travel -> pad). The other device's held inputs are ignored, never
+## added. Until an event arrives the controller path is used, so scripts that
+## drive actions with Input.action_press() behave as they always did; AI
+## riders, the demo reel and tests that call bike.set_input() bypass this node.
+##
+## Keyboard stunts: hold the modifier (F / left click) and press 1-4. In the
+## air they are the air tricks; in a wheelie (front wheel up, rear on the
+## ground) they are the wheelie stances, routed through request_stance() -
+## the single hook for stances the rider library does not implement yet.
 
 @export var bike_path: NodePath
 @export var enabled := true
@@ -45,11 +59,11 @@ extends Node
 @export var rear_brake_release_s := 0.08
 
 @export_group("Keyboard")
-## Units per second the digital inputs ramp at.
-@export var key_steer_rate := 3.5
-@export var key_steer_return_rate := 7.0
-@export var key_pedal_rate := 5.0
-@export var key_body_rate := 6.0
+## False: this node never asks for the mouse pointer (kiosk / scripted scenes).
+@export var capture_mouse := true
+## Bike pitch (rad) above which a grounded bike counts as "in a wheelie" for
+## the stance keys.
+@export var stance_min_pitch := 0.14
 
 @export_group("Tricks")
 @export var tricks_enabled := true
@@ -63,6 +77,12 @@ extends Node
 
 signal trick_requested(id: StringName, mirror: bool)
 signal trick_released
+## A wheelie stance key (modifier + 1-4 with the front wheel up). `handled`
+## is true when the rider rig accepted it.
+signal stance_requested(id: StringName, mirror: bool, handled: bool)
+signal stance_released(id: StringName)
+## Mouse wheel changed the keyboard throttle ceiling (0.30 .. 1.0).
+signal throttle_ceiling_changed(ceiling: float)
 
 const TRICK_ACTIONS: Array[StringName] = [
 	&"trick_one_footer", &"trick_no_footer", &"trick_can_can", &"trick_nac_nac",
@@ -73,6 +93,14 @@ const TRICK_IDS: Array[StringName] = [
 	&"superman", &"seat_grab", &"heel_clicker",
 ]
 const TRICK_HEEL_CLICKER := 6
+const STANCE_ACTIONS: Array[StringName] = [
+	&"stance_foot_drag", &"stance_knee_knock", &"stance_side_saddle", &"stance_seat_stander",
+]
+const STANCE_IDS: Array[StringName] = [&"foot_drag", &"knee_knock", &"side_saddle", &"seat_stander"]
+## A second tap of the knee-knock key inside this window asks for the hop.
+const KNEE_HOP_ID := &"knee_to_knee_hop"
+const KNEE_HOP_WINDOW_S := 0.6
+const GRIND_CONTROLLER_GROUP := &"grind_controller"
 const LEG_OUT_LEFT := &"leg_out_left"
 const LEG_OUT_RIGHT := &"leg_out_right"
 
@@ -88,8 +116,22 @@ var _leg_right_down := false
 var _active_trick := -1
 var _leg_out_sent := 0.0
 
+## The virtual analog filter the keyboard path runs through.
+var filter := KBVirtualAnalog.new()
+
 var _bike: EBikeBody3D
 var _keyboard := false
+var _raw := {}
+var _mode := HandlingMode.REALISTIC
+var _mode_poll := 0
+var _was_enabled := true
+var _crouch_was_down := false
+var _stance_ok := false
+var _stance_down: PackedByteArray = [0, 0, 0, 0]
+var _active_stance := -1
+var _knee_tap_t := -10.0
+var _clock := 0.0
+var _capture_id := 0
 var _steer := 0.0
 var _throttle := 0.0
 var _front_brake := 0.0
@@ -107,50 +149,89 @@ func _ready() -> void:
 		_trick_actions_ok = _trick_actions_ok and InputMap.has_action(action)
 	if not _trick_actions_ok:
 		push_warning("RiderInput: trick actions missing from the InputMap (run tools/gen_input_map.gd); tricks disabled")
+	_stance_ok = true
+	for action in STANCE_ACTIONS:
+		_stance_ok = _stance_ok and InputMap.has_action(action)
+	_sync_settings()
+	var bindings := InputHub.bindings()
+	if bindings != null:
+		bindings.changed.connect(_sync_settings)
+	_capture_id = MouseCapture.capture(self, _wants_mouse)
+
+
+func _exit_tree() -> void:
+	MouseCapture.drop(_capture_id)
+	_capture_id = 0
+
+
+func _wants_mouse() -> bool:
+	return capture_mouse and enabled and _bike != null and is_inside_tree() and can_process()
+
+
+## Copies the Controls-menu settings into the filter.
+func _sync_settings() -> void:
+	filter.tuning["steer_sensitivity"] = float(InputHub.setting("steer_sensitivity"))
+	filter.tuning["throttle_ramp_scale"] = float(InputHub.setting("throttle_ramp_scale"))
+	filter.tuning["mouse_balance_invert_y"] = bool(InputHub.setting("invert_y"))
+	filter.tuning["mouse_balance_sens"] = float(InputHub.setting("look_sensitivity"))
+	if str(InputHub.setting("wheel_mode")) != "ceiling" and filter.throttle_ceiling != 1.0:
+		filter.set_ceiling(1.0)
+		throttle_ceiling_changed.emit(1.0)
+
+
+## True while the keyboard + mouse path (the virtual analog filter) feeds the bike.
+func is_keyboard_active() -> bool:
+	return _keyboard
 
 
 func _input(event: InputEvent) -> void:
-	if event is InputEventKey:
-		_keyboard = true
+	if event is InputEventKey or event is InputEventMouseButton:
+		if event.is_pressed():
+			_keyboard = true
 	elif event is InputEventJoypadButton:
 		_keyboard = false
 	elif event is InputEventJoypadMotion and absf(event.axis_value) > 0.5:
 		_keyboard = false
 
 
+func _unhandled_input(event: InputEvent) -> void:
+	# Mouse wheel while riding on the keyboard: throttle ceiling or power map.
+	if not enabled or _bike == null or not _keyboard or not (event is InputEventMouseButton) or not event.is_pressed():
+		return
+	var button := (event as InputEventMouseButton).button_index
+	if button != MOUSE_BUTTON_WHEEL_UP and button != MOUSE_BUTTON_WHEEL_DOWN:
+		return
+	var step := 1 if button == MOUSE_BUTTON_WHEEL_UP else -1
+	match str(InputHub.setting("wheel_mode")):
+		"ceiling":
+			throttle_ceiling_changed.emit(filter.adjust_ceiling(step))
+		"power_map":
+			_bike.power_map = clampi(_bike.power_map + step, 0, EBikeBody3D.POWER_MAP_COUNT - 1) as EBikeBody3D.PowerMapMode
+
+
 func _physics_process(delta: float) -> void:
 	if not enabled or _bike == null:
 		_drop_tricks()
+		if _was_enabled and _bike != null:
+			# Hands off: do not leave the last throttle / steer on the bike.
+			_was_enabled = false
+			filter.reset()
+			_steer = 0.0
+			_throttle = 0.0
+			_front_brake = 0.0
+			_rear_brake = 0.0
+			_body = Vector2.ZERO
+			_crouch = 0.0
+			_bike.set_input(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
 		return
+	_was_enabled = true
+	_clock += delta
 
 	stunt_modifier = Input.is_action_pressed(&"stunt_modifier")
-	var steer_raw := _raw_axis(&"steer_left", &"steer_right")
-	var body_raw := Vector2(_raw_axis(&"body_left", &"body_right"), _raw_axis(&"body_back", &"body_fore"))
-	var throttle_raw := Input.get_action_raw_strength(&"throttle")
-	var front_raw := Input.get_action_raw_strength(&"front_brake")
-	var rear_raw := Input.get_action_raw_strength(&"rear_brake")
-	var crouch_raw := Input.get_action_raw_strength(&"crouch")
-	if stunt_modifier:
-		# The stunt layer owns the right stick and the face buttons.
-		body_raw = Vector2.ZERO
-		crouch_raw = 0.0
-
 	if _keyboard:
-		var steer_rate := key_steer_rate if absf(steer_raw) > 0.0 else key_steer_return_rate
-		_steer = move_toward(_steer, steer_raw, steer_rate * delta)
-		_throttle = move_toward(_throttle, throttle_raw, key_pedal_rate * delta)
-		_front_brake = move_toward(_front_brake, front_raw, key_pedal_rate * delta)
-		_rear_brake = move_toward(_rear_brake, rear_raw, key_pedal_rate * delta)
-		_body = _body.move_toward(body_raw, key_body_rate * delta)
-		_crouch = move_toward(_crouch, crouch_raw, key_body_rate * delta)
+		_sample_keyboard(delta)
 	else:
-		_steer = _shape(steer_raw, stick_deadzone, steer_curve)
-		_throttle = _shape(throttle_raw, trigger_deadzone, throttle_curve)
-		_front_brake = _shape(front_raw, trigger_deadzone, brake_curve)
-		var ramp := rear_brake_attack_s if rear_raw > _rear_brake else rear_brake_release_s
-		_rear_brake = move_toward(_rear_brake, rear_raw, delta / maxf(ramp, 0.001))
-		_body = _shape_radial(body_raw, stick_deadzone, body_curve)
-		_crouch = crouch_raw
+		_sample_pad(delta)
 
 	if _trick_actions_ok:
 		_update_tricks()
@@ -159,12 +240,129 @@ func _physics_process(delta: float) -> void:
 		_bike.power_map = mini(_bike.power_map + 1, EBikeBody3D.POWER_MAP_COUNT - 1) as EBikeBody3D.PowerMapMode
 	if Input.is_action_just_pressed(&"power_map_down"):
 		_bike.power_map = maxi(_bike.power_map - 1, 0) as EBikeBody3D.PowerMapMode
+	if InputMap.has_action(&"power_map_cycle") and Input.is_action_just_pressed(&"power_map_cycle"):
+		_bike.power_map = ((_bike.power_map + 1) % EBikeBody3D.POWER_MAP_COUNT) as EBikeBody3D.PowerMapMode
 	if Input.is_action_just_pressed(&"regen_up"):
 		_bike.regen_level = mini(_bike.regen_level + 1, 3)
 	if Input.is_action_just_pressed(&"regen_down"):
 		_bike.regen_level = maxi(_bike.regen_level - 1, 0)
 
+	# Jump key down: also ask the grind controller (if any) to pop off the rail.
+	var crouch_down := not stunt_modifier and Input.is_action_pressed(&"crouch")
+	if crouch_down and not _crouch_was_down:
+		for node in get_tree().get_nodes_in_group(GRIND_CONTROLLER_GROUP):
+			if node.has_method(&"request_pop_off"):
+				node.call(&"request_pop_off")
+	_crouch_was_down = crouch_down
+
 	_bike.set_input(_steer, _throttle, _front_brake, _rear_brake, _body.x, _body.y, _crouch)
+
+
+# Controller: exactly the shaping the pad always had. A key held on the
+# keyboard at the same time is taken out (the pad alone is read for that action).
+func _sample_pad(delta: float) -> void:
+	var steer_raw := _pad_raw(&"steer_right") - _pad_raw(&"steer_left")
+	var body_raw := Vector2(_pad_raw(&"body_right") - _pad_raw(&"body_left"), _pad_raw(&"body_fore") - _pad_raw(&"body_back"))
+	var throttle_raw := _pad_raw(&"throttle")
+	var front_raw := _pad_raw(&"front_brake")
+	var rear_raw := _pad_raw(&"rear_brake")
+	var crouch_raw := _pad_raw(&"crouch")
+	if stunt_modifier or _pad_look_held():
+		# The stunt layer (or, with R3 held, the camera) owns the right stick and the face buttons.
+		body_raw = Vector2.ZERO
+		if stunt_modifier:
+			crouch_raw = 0.0
+	_steer = _shape(steer_raw, stick_deadzone, steer_curve)
+	_throttle = _shape(throttle_raw, trigger_deadzone, throttle_curve)
+	_front_brake = _shape(front_raw, trigger_deadzone, brake_curve)
+	var ramp := rear_brake_attack_s if rear_raw > _rear_brake else rear_brake_release_s
+	_rear_brake = move_toward(_rear_brake, rear_raw, delta / maxf(ramp, 0.001))
+	_body = _shape_radial(body_raw, stick_deadzone, body_curve)
+	_crouch = crouch_raw
+
+
+# R3 held with the right stick deflected = camera free-look (ChaseCamera reads
+# the stick): the stick must not also shift the rider.
+func _pad_look_held() -> bool:
+	if not Input.is_action_pressed(&"look_back"):
+		return false
+	var bindings := InputHub.bindings()
+	return bindings == null or not bindings.kbm_down(&"look_back")
+
+
+func _pad_raw(action: StringName) -> float:
+	var bindings := InputHub.bindings()
+	if bindings == null or not bindings.kbm_down(action):
+		return Input.get_action_raw_strength(action)
+	# A bound key is down too: read the pad on its own.
+	var mgr := InputHub.manager()
+	var pad: int = mgr.pad_device if mgr != null else -1
+	var deadzone := InputMap.action_get_deadzone(action)
+	var best := 0.0
+	for ev: InputEvent in InputMap.action_get_events(action):
+		if pad < 0:
+			break
+		if ev is InputEventJoypadButton:
+			if Input.is_joy_button_pressed(pad, (ev as InputEventJoypadButton).button_index):
+				best = 1.0
+		elif ev is InputEventJoypadMotion:
+			var m := ev as InputEventJoypadMotion
+			var v := Input.get_joy_axis(pad, m.axis) * signf(m.axis_value)
+			if v > deadzone:
+				best = maxf(best, v)
+	return best
+
+
+# Keyboard + mouse: binary keys -> KBVirtualAnalog -> bike.
+func _sample_keyboard(delta: float) -> void:
+	_mode_poll -= 1
+	if _mode_poll <= 0:
+		_mode_poll = 30
+		_mode = _handling_mode()
+	var mgr := InputHub.manager()
+	var cut := stunt_modifier
+	_raw["steer_left"] = _key(&"steer_left")
+	_raw["steer_right"] = _key(&"steer_right")
+	_raw["throttle"] = _key(&"throttle")
+	_raw["front_brake"] = _key(&"front_brake")
+	_raw["rear_brake"] = _key(&"rear_brake")
+	_raw["lean_back"] = not cut and _key(&"body_back")
+	_raw["lean_fwd"] = not cut and _key(&"body_fore")
+	_raw["whip_left"] = not cut and _key(&"body_left")
+	_raw["whip_right"] = not cut and _key(&"body_right")
+	_raw["crouch"] = not cut and _key(&"crouch")
+	var balance := mgr != null and bool(mgr.setting("mouse_balance"))
+	_raw["mouse_balance"] = balance
+	if balance:
+		var d: Vector2 = mgr.take_balance_delta()
+		_raw["mouse_look"] = cut or bool(mgr.mouse_is_look())
+		_raw["mouse_dx"] = d.x
+		_raw["mouse_dy"] = d.y
+	var speed := absf(_bike.linear_velocity.dot(-_bike.global_transform.basis.z)) if _bike.is_inside_tree() else 0.0
+	var o := filter.step(delta, _raw, speed, _mode)
+	_steer = o.steer
+	_throttle = o.throttle
+	_front_brake = o.front_brake
+	_rear_brake = o.rear_brake
+	_body = Vector2(o.body_x, o.body_y)
+	_crouch = o.crouch
+
+
+# A riding key: the bound keys / mouse buttons polled directly (the action
+# would also report the controller). Without the autoload (script-run tests)
+# the action state stands in.
+func _key(action: StringName) -> bool:
+	var bindings := InputHub.bindings()
+	if bindings != null:
+		return bindings.kbm_down(action)
+	return Input.is_action_pressed(action)
+
+
+func _handling_mode() -> int:
+	var control := get_tree().get_first_node_in_group(&"handling_control")
+	if control != null and &"mode" in control and bool(control.get(&"managed")):
+		return int(control.get(&"mode"))
+	return HandlingMode.ARCADE if HandlingMode.bike_matches(_bike, HandlingMode.ARCADE) else HandlingMode.REALISTIC
 
 
 ## The trick currently requested by the player (&"" = none).
@@ -188,6 +386,11 @@ func _update_tricks() -> void:
 
 	var active := stunt_modifier and tricks_enabled
 	var airborne: bool = rider != null and rider.has_method(&"is_airborne") and rider.is_airborne()
+	if _stance_ok:
+		var in_wheelie := _in_wheelie(airborne)
+		_update_stances(rider, active, in_wheelie)
+		if in_wheelie and _keyboard:
+			pressed = -1                    # 1-4 are stances while the front wheel is up
 	# Stick sideways on the ground means leg-out, not a heel clicker.
 	if pressed == TRICK_HEEL_CLICKER and (_leg_left_down or _leg_right_down) and not airborne:
 		pressed = -1
@@ -208,6 +411,58 @@ func _update_tricks() -> void:
 		_leg_out_sent = leg
 		if rider != null and rider.has_method(&"set_manual_leg_out"):
 			rider.set_manual_leg_out(leg)
+
+
+## Front wheel up with the rear on the ground.
+func _in_wheelie(airborne: bool) -> bool:
+	if airborne or _bike == null or not _bike.is_inside_tree():
+		return false
+	var t: Dictionary = _bike.get_telemetry()
+	return not bool(t.get(&"airborne", false)) and float(t.get(&"pitch_angle", 0.0)) > stance_min_pitch
+
+
+func _update_stances(rider: Node, active: bool, in_wheelie: bool) -> void:
+	var pressed := -1
+	for i in STANCE_ACTIONS.size():
+		var was := _stance_down[i] != 0
+		var down := Input.get_action_raw_strength(STANCE_ACTIONS[i]) > 0.5
+		_stance_down[i] = 1 if down else 0
+		if down and not was:
+			pressed = i
+	if active and in_wheelie and pressed >= 0:
+		var id := STANCE_IDS[pressed]
+		if pressed == 1:
+			if _clock - _knee_tap_t <= KNEE_HOP_WINDOW_S:
+				id = KNEE_HOP_ID
+			_knee_tap_t = _clock
+		_active_stance = pressed
+		var mirror := _steer < -trick_mirror_steer
+		stance_requested.emit(id, mirror, request_stance(rider, id, mirror))
+	elif _active_stance >= 0 and (not active or not in_wheelie or _stance_down[_active_stance] == 0):
+		var id := STANCE_IDS[_active_stance]
+		_active_stance = -1
+		if rider != null and rider.has_method(&"release_stance"):
+			rider.call(&"release_stance")
+		stance_released.emit(id)
+
+
+## THE hook for wheelie stances (foot_drag, knee_knock, knee_to_knee_hop,
+## side_saddle, seat_stander). The rider rig has none of them today, so this
+## is duck-typed in the order a rider rebuild is most likely to offer them:
+##   rider.request_stance(id, mirror) -> bool
+##   rider.request_trick(id, mirror)  -> bool   (only if its library has `id`)
+## Returns true when the rider took it. Nothing happens otherwise (the
+## `stance_requested` signal still fires, with handled = false).
+func request_stance(rider: Node, id: StringName, mirror: bool) -> bool:
+	if rider == null:
+		return false
+	if rider.has_method(&"request_stance"):
+		return bool(rider.call(&"request_stance", id, mirror))
+	if rider.has_method(&"get_trick_library") and rider.has_method(&"request_trick"):
+		var lib: Variant = rider.call(&"get_trick_library")
+		if lib is Object and (lib as Object).has_method(&"has_trick") and bool((lib as Object).call(&"has_trick", id)):
+			return bool(rider.call(&"request_trick", id, mirror))
+	return false
 
 
 func _release_trick(rider: Node) -> void:

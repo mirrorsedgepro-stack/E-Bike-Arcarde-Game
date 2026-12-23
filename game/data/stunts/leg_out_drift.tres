@@ -1,0 +1,20 @@
+[gd_resource type="Resource" script_class="StuntDefinition" format=3]
+
+[ext_resource type="Script" path="res://stunts/stunt_definition.gd" id="1_4oxai"]
+
+[resource]
+script = ExtResource("1_4oxai")
+id = &"leg_out_drift"
+display_name = "Leg-Out Flat-Track Drift"
+order = 6
+tier = 2
+category = &"cornering"
+difficulty = 4
+base_xp = 75.0
+base_cash = 30.0
+per_second = true
+requirement = "Dirt / gravel slide > 18 deg slip angle with the inside leg extended forward"
+params = {
+"leg_out_min": 0.5,
+"slip_min_deg": 18.0
+}

@@ -21,6 +21,10 @@ func _ready() -> void:
 			id = StringName(arg.substr(6))
 		elif arg.begins_with("--env="):
 			env = arg.substr(6)
+	# A runtime switch (a LAN server runs another map) wins over the command line.
+	var switched := MapSwitch.take_map()
+	if switched != &"":
+		id = switched
 	var def := MapRegistry.get_map(id)
 	if def == null or not def.playable:
 		push_warning("map_launcher: unknown or unavailable map '%s' (have %s); loading the testbed" % [id, MapRegistry.playable_ids()])

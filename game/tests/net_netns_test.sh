@@ -64,7 +64,7 @@ run_case() { # run_case <tag>
     local tag="$1" sp lan pub ts
     mkdir -p "${OUT}/${tag}-state"
     "${G[@]}" res://server/server_main.tscn -- --port=42421 --discovery-port=42420 \
-        --state-dir="${OUT}/${tag}-state" --npc-per-chunk=2 --quit-after-s=60 > "${OUT}/${tag}-server.log" 2>&1 &
+        --state-dir="${OUT}/${tag}-state" --npc-per-chunk=2 --quit-after-s=60 --map-select=fixed > "${OUT}/${tag}-server.log" 2>&1 &
     sp=$!
     sleep 1.5
     ip netns exec peer "${G[@]}" res://tests/net_test_client.tscn -- --name=X --host=192.168.50.1 --port=42421 \

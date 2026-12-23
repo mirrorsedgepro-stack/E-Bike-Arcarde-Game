@@ -222,8 +222,9 @@ func _rebuild() -> void:
 			version += " (incompatible protocol %d)" % s.proto
 		elif s.game_version != P.game_version():
 			version += " (differs from yours)"
-		var text := "%s    %d/%d%s    %s %s    %s    %s    %s:%d" % [
-			s.name, s.players, s.max_players, " FULL" if s.full else "",
+		var text := "%s    %s    %d/%d%s    %s %s    %s    %s    %s:%d" % [
+			s.name, map_text(str(s.get("map", "")), bool(s.get("lobby", false))),
+			s.players, s.max_players, " FULL" if s.full else "",
 			_weather_text(s.weather), _clock(s.time_min), version, ping, s.ip, s.port]
 		_list.add_item(text)
 		if not s.compatible or s.full:
@@ -239,6 +240,17 @@ func _rebuild() -> void:
 		_set_status("%d server%s found" % [_rows.size(), "" if _rows.size() == 1 else "s"] if not _rows.is_empty()
 				else "Searching for servers on the local network...")
 	_refresh_buttons()
+
+
+## Browser column for the server's map: its title, "lobby" while the first
+## player still has to choose, "no map" for a demo-population server.
+static func map_text(map_id: String, lobby: bool) -> String:
+	if lobby:
+		return "lobby (pick a map)"
+	if map_id.is_empty():
+		return "no map"
+	var def := MapRegistry.get_map(StringName(map_id))
+	return def.title if def != null else map_id
 
 
 static func _weather_text(w: int) -> String:
@@ -324,6 +336,12 @@ func _on_rejected(_reason: int, text: String) -> void:
 
 func _on_disconnected(text: String) -> void:
 	_error.text = "Disconnected: %s" % text
+
+
+## Shown in the red line (e.g. why the join flow left the server).
+func show_error(text: String) -> void:
+	if _error != null:
+		_error.text = text
 
 
 func _set_status(text: String) -> void:

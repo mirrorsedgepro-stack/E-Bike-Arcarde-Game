@@ -1,0 +1,92 @@
+[gd_resource type="Resource" script_class="StuntTuning" format=3]
+
+[ext_resource type="Script" path="res://stunts/stunt_tuning.gd" id="1_4y20a"]
+[ext_resource type="Script" path="res://stunts/stunt_definition.gd" id="2_mxpid"]
+
+[sub_resource type="Resource" id="Resource_0am55"]
+script = ExtResource("2_mxpid")
+id = &"air"
+display_name = "Air"
+tier = 0
+category = &"air"
+difficulty = 0
+base_xp = 20.0
+base_cash = 8.0
+per_second = true
+counts_for_combo = false
+requirement = "Both wheels off the ground for 0.4 s or more"
+params = {
+"min_air_s": 0.4
+}
+
+[sub_resource type="Resource" id="Resource_0ayrn"]
+script = ExtResource("2_mxpid")
+id = &"spin"
+display_name = "180 Spin"
+order = 1
+tier = 0
+category = &"air"
+difficulty = 0
+base_xp = 120.0
+base_cash = 45.0
+counts_for_combo = false
+requirement = "Half a turn of yaw in the air (per 180 deg short of a landed 360)"
+
+[sub_resource type="Resource" id="Resource_7peqs"]
+script = ExtResource("2_mxpid")
+id = &"drift"
+display_name = "Power Slide"
+order = 2
+tier = 0
+category = &"cornering"
+difficulty = 0
+base_xp = 30.0
+base_cash = 12.0
+per_second = true
+counts_for_combo = false
+requirement = "Sustained slide > 12 deg slip angle, both wheels down"
+
+[sub_resource type="Resource" id="Resource_4nrfk"]
+script = ExtResource("2_mxpid")
+id = &"burnout"
+display_name = "Burnout"
+order = 3
+tier = 0
+difficulty = 0
+base_xp = 10.0
+base_cash = 4.0
+per_second = true
+counts_for_combo = false
+max_seconds = 6.0
+requirement = "Rear wheel spinning with the bike held"
+
+[resource]
+script = ExtResource("1_4y20a")
+freshness_steps = PackedFloat32Array(1, 0.65, 0.35, 0.15)
+titles = Array[Dictionary]([{
+"discipline": &"street_balance",
+"id": &"wheelie_king",
+"mastery": 10,
+"text": "[WHEELIE KING]"
+}, {
+"discipline": &"mx_air",
+"id": &"scrub_pro",
+"mastery": 10,
+"text": "[SCRUB PRO]"
+}, {
+"discipline": &"rail_spot",
+"id": &"rail_shredder",
+"mastery": 10,
+"text": "[RAIL SHREDDER]"
+}, {
+"flagship_xp": 25000,
+"id": &"thylacine_master",
+"text": "[THYLACINE MASTER]"
+}])
+gate_descriptions = {
+1: "Tier 1 DIY hub conversions, basic batteries and brakes",
+6: "Tier 2 light e-motos, left-hand rear brake and hydraulic upgrades",
+15: "Tier 3 72 V / 84 V high-power builds, controller torque maps, titanium scrape bar, waxed stunt pegs",
+25: "Tier 4 flagship, fly-by-wire tuning, pro MX suspension valving, exclusive liveries"
+}
+support = Array[ExtResource("2_mxpid")]([SubResource("Resource_0am55"), SubResource("Resource_0ayrn"), SubResource("Resource_7peqs"), SubResource("Resource_4nrfk")])

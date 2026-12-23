@@ -1,0 +1,19 @@
+[gd_resource type="Resource" script_class="StuntDefinition" format=3]
+
+[ext_resource type="Script" path="res://stunts/stunt_definition.gd" id="1_7karc"]
+
+[resource]
+script = ExtResource("1_7karc")
+id = &"nac_nac"
+display_name = "Nac-Nac / Heel-Clicker"
+order = 9
+tier = 3
+category = &"leg"
+difficulty = 6
+base_xp = 300.0
+base_cash = 120.0
+event_ids = Array[StringName]([&"nac_nac", &"heel_clicker"])
+requirement = "Extended limb detachment (> 0.8 s of air); high bail risk if late"
+params = {
+"min_air_s": 0.8
+}

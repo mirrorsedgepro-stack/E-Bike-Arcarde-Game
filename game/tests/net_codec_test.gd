@@ -300,6 +300,7 @@ func _initialize() -> void:
 	t.eq(NetCodec.time_diff(0xFFFFFFF0, 10), -26, "u32 wrap back")
 
 	_test_messages()
+	_test_map_mode_board()
 	_test_beacon()
 	_test_fuzz()
 	t.finish(self, "net_codec_test")
@@ -360,6 +361,13 @@ func _test_messages() -> void:
 	t.near(w.world.time_of_day, 51234.5, 0.01, "time of day")
 	t.near(w.world.rain, 0.8, 0.003, "rain")
 	t.eq(w.world.weather, 3, "weather")
+	t.eq(w.get("map_id"), "", "no map id = demo population")
+	var wm := NetMessages.decode_welcome(NetMessages.encode_welcome(3, 8, 60, 30, 1, 2, "Shed", "0.3.0", world, roster, "tokyo"))
+	t.eq(wm.get("map_id"), "tokyo", "map id")
+	t.eq((wm.get("roster", []) as Array).size(), 2, "roster intact before the map id")
+	var cut := NetMessages.encode_welcome(3, 8, 60, 30, 1, 2, "Shed", "0.3.0", world, roster, "tokyo")
+	cut.resize(cut.size() - 6)
+	t.check(NetMessages.decode_welcome(cut).is_empty(), "welcome without its map id is refused")
 	var ws := NetMessages.decode_world_state(NetMessages.encode_world_state(777, world))
 	t.eq(ws.get("server_ms"), 777, "world state stamp")
 	t.near(ws.get("wetness", 0.0), 0.4, 0.003, "wetness")
@@ -369,6 +377,34 @@ func _test_messages() -> void:
 	t.eq([he.get("id"), he.get("heat"), he.get("group"), he.get("group_heat"), he.get("group_state")], [4, 3, 9, 5, 1], "heat")
 	t.eq(he.get("members"), PackedInt32Array([4, 6]), "members")
 	t.eq(he.get("units"), PackedInt32Array([300, 301, 999]), "units")
+	t.eq([he.get("status"), he.get("peak_heat"), he.get("stake"), he.get("fine"), he.get("outcome"), he.get("cash")],
+			[0, 3, 0, 0, "", 0], "heat view defaults (peak = heat)")
+	# protocol 2: the per-player pursuit view (docs/POLICE.md "Network fields")
+	var hv := NetMessages.decode_heat(NetMessages.encode_heat(4, 3, 9, 5, 1, PackedInt32Array([4, 6]), PackedInt32Array([300]),
+			{"status": 2, "peak_heat": 5, "unseen_s": 12.34, "evade_total_s": 61.0, "last_seen": Vector3(-7123.45, -3.2, 6999.99),
+			"stake": 4000000000, "fine": 2500}))
+	t.eq([hv.get("id"), hv.get("heat"), hv.get("group"), hv.get("group_heat"), hv.get("group_state")], [4, 3, 9, 5, 1], "heat view: head")
+	t.eq([hv.get("status"), hv.get("peak_heat"), hv.get("stake"), hv.get("fine")], [2, 5, 4000000000, 2500], "heat view: status, peak, stake, fine")
+	t.near(float(hv.get("unseen_s", 0.0)), 12.3, 0.051, "heat view: unseen clock (0.1 s)")
+	t.near(float(hv.get("evade_total_s", 0.0)), 61.0, 0.051, "heat view: evade total")
+	t.check((hv.get("last_seen", Vector3.ZERO) as Vector3).distance_to(Vector3(-7123.45, -3.2, 6999.99)) < 0.02, "heat view: last seen (cm)")
+	t.eq(hv.get("members"), PackedInt32Array([4, 6]), "heat view: members after the view")
+	var ho := NetMessages.decode_heat(NetMessages.encode_heat(4, 0, 0, 0, 0, PackedInt32Array(), PackedInt32Array(),
+			{"outcome": P.HEAT_OUTCOME_ESCAPED, "cash": 10342, "mult": 3.0}))
+	t.eq([ho.get("outcome"), ho.get("cash")], ["escaped", 10342], "heat outcome: escaped + cash")
+	t.near(float(ho.get("mult", 0.0)), 3.0, 0.026, "heat outcome: multiplier (x 0.05)")
+	var hb := NetMessages.decode_heat(NetMessages.encode_heat(4, 0, 0, 0, 0, PackedInt32Array(), PackedInt32Array(),
+			{"outcome": P.HEAT_OUTCOME_BUSTED, "fine": 1200}))
+	t.eq([hb.get("outcome"), hb.get("fine")], ["busted", 1200], "heat outcome: busted + fine")
+	var bad := NetMessages.encode_heat(4, 3, 9, 5, 1, PackedInt32Array([4]), PackedInt32Array())
+	bad.encode_u8(P.HEADER_SIZE + 7, 9)
+	t.check(NetMessages.decode_heat(bad).is_empty(), "heat with an unknown status is refused")
+	bad = NetMessages.encode_heat(4, 3, 9, 5, 1, PackedInt32Array([4]), PackedInt32Array())
+	bad.encode_u8(P.HEADER_SIZE + 31, 200)
+	t.check(NetMessages.decode_heat(bad).is_empty(), "heat with an unknown outcome is refused")
+	bad = NetMessages.encode_heat(4, 3, 9, 5, 1, PackedInt32Array([4]), PackedInt32Array())
+	bad.resize(bad.size() - 3)
+	t.check(NetMessages.decode_heat(bad).is_empty(), "truncated heat is refused")
 	var gc := NetMessages.decode_gate_cross(NetMessages.encode_gate_cross(2, 5, 4000000000))
 	t.eq([gc.get("venue"), gc.get("gate"), gc.get("time_ms")], [2, 5, 4000000000], "gate cross")
 	var re := NetMessages.decode_race_event(NetMessages.encode_race_event(P.RACE_LAP, 7, 2, 0, 3, 61234, 60001, 0))
@@ -394,6 +430,126 @@ func _test_messages() -> void:
 	t.eq([rj.get("reason"), rj.get("server_proto")], [P.REJECT_PROTOCOL, P.PROTOCOL_VERSION], "reject")
 	var lo := NetMessages.decode_player_loadout(NetMessages.encode_player_loadout(9, "apex", "{\"bike_mass\":110}"))
 	t.eq([lo.get("id"), lo.get("bike_id")], [9, "apex"], "loadout")
+
+
+func _test_map_mode_board() -> void:
+	t.begin("HELLO carries the handling mode; unknown modes are refused")
+	var h := NetMessages.decode_hello(NetMessages.encode_hello(P.PROTOCOL_VERSION, "0.3.0", P.ROLE_PLAYER, "Kai", "bike", "{}", P.MODE_ARCADE))
+	t.eq(h.get("mode"), P.MODE_ARCADE, "mode")
+	t.eq(NetMessages.decode_hello(NetMessages.encode_hello(P.PROTOCOL_VERSION, "0.3.0", P.ROLE_PLAYER, "Kai", "bike", "{}")).get("mode"), P.MODE_REALISTIC, "default mode")
+	var bad_hello := NetMessages.encode_hello(P.PROTOCOL_VERSION, "0.3.0", P.ROLE_PLAYER, "Kai", "bike", "{}", 1)
+	bad_hello[bad_hello.size() - 1] = 7
+	t.check(NetMessages.decode_hello(bad_hello).is_empty(), "mode 7 is refused")
+	bad_hello.resize(bad_hello.size() - 1)
+	t.check(NetMessages.decode_hello(bad_hello).is_empty(), "HELLO without the mode byte is refused")
+
+	t.begin("WELCOME: map state, picker, default and map list; roster modes")
+	var world := {"time_of_day": 3600.0, "day_rate": 24.0, "weather": 1, "rain": 0.5, "wetness": 0.25}
+	var roster := [{"id": 1, "role": 0, "heat": 0, "spec_hash": 1, "name": "Ana", "bike_id": "apex", "mode": P.MODE_ARCADE},
+		{"id": 2, "role": 0, "heat": 0, "spec_hash": 2, "name": "Bo", "bike_id": "hub"}]
+	var info := {"state": P.MAP_LOBBY, "picker": 2, "default": "tokyo", "maps": ["tokyo", "oran_park", "grid"]}
+	var wp := NetMessages.encode_welcome(2, 8, 60, 30, 1, 2, "Shed", "0.3.0", world, roster, "", info)
+	var w := NetMessages.decode_welcome(wp)
+	t.eq([w.get("map_id"), w.get("map_state"), w.get("picker"), w.get("default_map")], ["", P.MAP_LOBBY, 2, "tokyo"], "lobby block")
+	t.eq(Array(w.get("maps", PackedStringArray())), ["tokyo", "oran_park", "grid"], "map list")
+	t.eq([w.roster[0].mode, w.roster[1].mode], [P.MODE_ARCADE, P.MODE_REALISTIC], "roster modes")
+	var wl := NetMessages.decode_welcome(NetMessages.encode_welcome(2, 8, 60, 30, 1, 2, "Shed", "0.3.0", world, roster, "tokyo",
+			{"state": P.MAP_LOADED, "maps": ["tokyo"]}))
+	t.eq([wl.get("map_id"), wl.get("map_state"), wl.get("picker")], ["tokyo", P.MAP_LOADED, 0], "loaded block")
+	for cut: int in [1, 3, 8, 14]:
+		var short := wp.slice(0, wp.size() - cut)
+		t.check(NetMessages.decode_welcome(short).is_empty(), "WELCOME truncated by %d is refused" % cut)
+	var long := wp.duplicate()
+	long.append(0)
+	t.check(NetMessages.decode_welcome(long).is_empty(), "WELCOME with a trailing byte is refused")
+	var many: Array = []
+	for i: int in 40:
+		many.append("map%d" % i)
+	var wm := NetMessages.decode_welcome(NetMessages.encode_welcome(2, 8, 60, 30, 1, 2, "Shed", "0.3.0", world, [], "", {"state": 0, "maps": many}))
+	t.eq((wm.get("maps", PackedStringArray()) as PackedStringArray).size(), P.MAX_MAPS, "map list capped by the encoder")
+	# A lying map count above the cap, and a bad state byte.
+	var lie := NetMessages.encode_welcome(2, 8, 60, 30, 1, 2, "Shed", "0.3.0", world, [], "", {"state": 0, "maps": []})
+	lie[lie.size() - 1] = 200
+	t.check(NetMessages.decode_welcome(lie).is_empty(), "map count 200 is refused")
+	var bad_state := NetMessages.encode_welcome(2, 8, 60, 30, 1, 2, "Shed", "0.3.0", world, [], "", {"state": 0, "maps": []})
+	bad_state[bad_state.size() - 5] = 9
+	t.check(NetMessages.decode_welcome(bad_state).is_empty(), "map state 9 is refused")
+	var bad_roster := NetMessages.encode_player_join(roster[0])
+	bad_roster[bad_roster.size() - 1] = 5
+	t.check(NetMessages.decode_player_join(bad_roster).is_empty(), "PLAYER_JOIN with mode 5 is refused")
+	t.eq(NetMessages.decode_player_join(NetMessages.encode_player_join(roster[0])).get("mode"), P.MODE_ARCADE, "PLAYER_JOIN mode")
+
+	t.begin("MAP_SELECT / MAP_CHANGED round trip + validation")
+	t.eq(NetMessages.decode_map_select(NetMessages.encode_map_select("tokyo")).get("map_id"), "tokyo", "select")
+	t.check(NetMessages.decode_map_select(NetMessages.encode_map_select("")).is_empty(), "empty id is refused")
+	t.eq((NetMessages.decode_map_select(NetMessages.encode_map_select("x".repeat(80))).get("map_id", "") as String).length(), P.MAX_MAP_ID_BYTES, "id capped by the encoder")
+	var over := NetMessages.encode_map_select("tokyo")
+	over[2] = 60                                       # length byte beyond the packet and the cap
+	t.check(NetMessages.decode_map_select(over).is_empty(), "lying length is refused")
+	var ms := NetMessages.encode_map_select("tokyo")
+	ms.append(1)
+	t.check(NetMessages.decode_map_select(ms).is_empty(), "trailing byte is refused")
+	t.eq(NetMessages.decode_map_select(NetMessages.encode_map_select("to\nkyo\u0007")).get("map_id"), "tokyo", "control characters stripped")
+	var mc := NetMessages.decode_map_changed(NetMessages.encode_map_changed(P.MAP_LOADED, "tokyo", 3))
+	t.eq([mc.get("state"), mc.get("map_id"), mc.get("picker")], [P.MAP_LOADED, "tokyo", 3], "changed")
+	var ml := NetMessages.decode_map_changed(NetMessages.encode_map_changed(P.MAP_LOBBY, "", 7))
+	t.eq([ml.get("state"), ml.get("map_id"), ml.get("picker")], [P.MAP_LOBBY, "", 7], "lobby + new picker")
+	var mb := NetMessages.encode_map_changed(P.MAP_LOADED, "tokyo", 3)
+	mb[2] = 4
+	t.check(NetMessages.decode_map_changed(mb).is_empty(), "state 4 is refused")
+	mb = NetMessages.encode_map_changed(P.MAP_LOADED, "tokyo", 3)
+	mb.resize(mb.size() - 1)
+	t.check(NetMessages.decode_map_changed(mb).is_empty(), "truncated is refused")
+
+	t.begin("PLAYER_MODE / SCOREBOARD / COMBO_BANKED round trip + validation")
+	t.eq(NetMessages.decode_player_mode_c2s(NetMessages.encode_player_mode(P.MODE_ARCADE)).get("mode"), P.MODE_ARCADE, "mode c2s")
+	var pm := NetMessages.encode_player_mode(1)
+	pm[2] = 2
+	t.check(NetMessages.decode_player_mode_c2s(pm).is_empty(), "mode 2 is refused")
+	var pr := NetMessages.decode_player_mode_s2c(NetMessages.encode_player_mode_relay(9, P.MODE_ARCADE))
+	t.eq([pr.get("id"), pr.get("mode")], [9, P.MODE_ARCADE], "mode relay")
+	t.check(NetMessages.decode_player_mode_s2c(NetMessages.encode_player_mode(1)).is_empty(), "c2s layout is not a valid relay")
+	var rows := [{"id": 2, "mode": 1, "best": 48000}, {"id": 1, "mode": 0, "best": 12500}, {"id": 3, "mode": 0, "best": 0}]
+	var sb := NetMessages.decode_scoreboard(NetMessages.encode_scoreboard(rows))
+	t.eq((sb.get("rows", []) as Array).size(), 3, "rows")
+	t.eq([sb.rows[0].id, sb.rows[0].mode, sb.rows[0].best, sb.rows[2].best], [2, 1, 48000, 0], "row fields, order kept")
+	t.eq((NetMessages.decode_scoreboard(NetMessages.encode_scoreboard([])).get("rows", [0]) as Array).size(), 0, "empty board")
+	var sbb := NetMessages.encode_scoreboard(rows)
+	sbb[2] = 4                                         # count lies
+	t.check(NetMessages.decode_scoreboard(sbb).is_empty(), "lying count is refused")
+	sbb = NetMessages.encode_scoreboard(rows)
+	sbb[5] = 3                                         # mode of row 0
+	t.check(NetMessages.decode_scoreboard(sbb).is_empty(), "bad mode in a row is refused")
+	var big: Array = []
+	for i: int in 60:
+		big.append({"id": i + 1, "mode": 0, "best": i})
+	t.eq((NetMessages.decode_scoreboard(NetMessages.encode_scoreboard(big)).rows as Array).size(), P.MAX_PLAYERS_HARD, "capped at the player limit")
+	var cb := NetMessages.decode_combo_banked(NetMessages.encode_combo_banked(123456, 789, 4.25, 6, 12.34, P.MODE_ARCADE))
+	t.eq([cb.get("score"), cb.get("stunts"), cb.get("mode")], [123456, 6, P.MODE_ARCADE], "combo: score, stunts, mode")
+	t.near(cb.get("duration_s", 0.0), 12.3, 0.051, "combo duration in 0.1 s")
+	t.near(NetMessages.decode_combo_banked(NetMessages.encode_combo_banked(1, 1, 1.0, 1, 99999.0)).get("duration_s", 0.0), 6553.5, 0.01, "duration saturates")
+	var cbb := NetMessages.encode_combo_banked(1, 1, 1.0, 1, 2.0, 1)
+	cbb[cbb.size() - 1] = 9
+	t.check(NetMessages.decode_combo_banked(cbb).is_empty(), "combo with mode 9 is refused")
+	cbb.resize(cbb.size() - 3)
+	t.check(NetMessages.decode_combo_banked(cbb).is_empty(), "old 13-byte combo layout is refused")
+
+	t.begin("beacon carries the map id and the lobby flag inside the size limit")
+	var b1 := LanDiscovery.decode(LanDiscovery.encode(LanDiscovery.KIND_BEACON, 42421, 1, 8, 0, 0.0, 1, "0.3.0-dev", "Shed", "tokyo", false))
+	t.eq([b1.get("map"), (int(b1.get("flags", 0)) & LanDiscovery.FLAG_LOBBY) != 0], ["tokyo", false], "loaded map")
+	var b2 := LanDiscovery.decode(LanDiscovery.encode(LanDiscovery.KIND_BEACON, 42421, 0, 8, 0, 0.0, 1, "0.3.0-dev", "Shed", "", true))
+	t.eq([b2.get("map"), (int(b2.get("flags", 0)) & LanDiscovery.FLAG_LOBBY) != 0], ["", true], "lobby")
+	var biggest := LanDiscovery.encode(LanDiscovery.KIND_BEACON, 42421, 8, 8, 0, 0.0, 1, "v".repeat(40), "n".repeat(80), "m".repeat(80), true)
+	t.check(biggest.size() <= LanDiscovery.MAX_SIZE and not LanDiscovery.decode(biggest).is_empty(), "longest beacon is %d bytes" % biggest.size())
+	t.note("longest beacon %d of %d bytes" % [biggest.size(), LanDiscovery.MAX_SIZE])
+	var lst := LanDiscovery.Listener.new()
+	lst.handle_datagram(LanDiscovery.encode(LanDiscovery.KIND_BEACON, 42421, 0, 8, 0, 0.0, 1, P.game_version(), "Shed", "", true), "192.168.1.20", 5000, 100)
+	var row: Dictionary = lst.sorted_servers()[0]
+	t.eq([row.get("map"), row.get("lobby")], ["", true], "listener row: lobby")
+	t.check(lst.handle_datagram(LanDiscovery.encode(LanDiscovery.KIND_BEACON, 42421, 1, 8, 0, 0.0, 1, P.game_version(), "Shed", "tokyo", false), "192.168.1.20", 5000, 200), "a map change updates the list")
+	t.eq(LanBrowser.map_text("", true), "lobby (pick a map)", "browser text: lobby")
+	t.eq(LanBrowser.map_text("tokyo", false), "Tokyo", "browser text: map title")
+	t.eq(LanBrowser.map_text("", false), "no map", "browser text: none")
 
 
 func _test_beacon() -> void:
@@ -460,6 +616,13 @@ func _test_fuzz() -> void:
 		NetMessages.decode_id_list(pkt)
 		NetMessages.decode_agent_chunks(pkt)
 		NetMessages.decode_player_loadout(pkt)
+		NetMessages.decode_map_select(pkt)
+		NetMessages.decode_map_changed(pkt)
+		NetMessages.decode_player_mode_c2s(pkt)
+		NetMessages.decode_player_mode_s2c(pkt)
+		NetMessages.decode_scoreboard(pkt)
+		NetMessages.decode_combo_banked(pkt)
+		NetMessages.decode_player_join(pkt)
 		LanDiscovery.decode(pkt)
 		NetCodec.batch_count(pkt, P.MSG_NPC_BATCH)
 	t.note("%d random packets happened to be valid bike states" % accepted)

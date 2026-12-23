@@ -37,6 +37,10 @@ const DEFAULTS := {
 	"npc_hibernate_keep_s": 30.0,
 	"agent_allow_lan": false,        # agent clients from non-loopback LAN addresses
 	"spawn_agent": false,            # npc_mode=agent: start the agent worker process ourselves
+	"map": "",                       # living world: "" = demo cars only, "grid" = procedural test city, or a map id with a sim bundle (tokyo)
+	"map_select": "first_player",    # first_player = boot without a map (lobby), the first player to join chooses from the maps this server can run (`map` is the highlighted default); fixed = always run `map`
+	"lobby_grace_s": 60.0,           # map_select=first_player: seconds an empty server keeps its map before it returns to the lobby
+	"sim_bundle": "",                # path to <map>.simmap.json; empty = res://assets/sim/<map>.simmap.json, then user://sim/
 	"world_seed": 20240229,
 	"time_of_day": 43200.0,
 	"day_rate": 24.0,
@@ -171,6 +175,12 @@ func _clamp() -> void:
 	values["npc_far_divisor"] = clampi(values["npc_far_divisor"], 1, 6)
 	values["discovery_interval_s"] = clampf(values["discovery_interval_s"], 1.0, 2.0)
 	values["name"] = NetReader.sanitize(str(values["name"]), NetProtocol.MAX_SERVER_NAME_BYTES)
+	values["map"] = NetReader.sanitize(str(values["map"]).strip_edges().to_lower(), NetProtocol.MAX_MAP_ID_BYTES)
+	values["lobby_grace_s"] = clampf(values["lobby_grace_s"], 0.0, 86400.0)
+	values["map_select"] = str(values["map_select"]).strip_edges().to_lower().replace("-", "_")
+	if not (values["map_select"] in ["first_player", "fixed"]):
+		errors.append("map_select must be first_player or fixed")
+		values["map_select"] = "first_player"
 	if not (values["npc_mode"] in ["inprocess", "agent", "off"]):
 		errors.append("npc_mode must be inprocess, agent or off")
 		values["npc_mode"] = "inprocess"

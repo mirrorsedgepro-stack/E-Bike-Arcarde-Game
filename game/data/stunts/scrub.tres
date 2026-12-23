@@ -1,0 +1,23 @@
+[gd_resource type="Resource" script_class="StuntDefinition" format=3]
+
+[ext_resource type="Script" path="res://stunts/stunt_definition.gd" id="1_8pd1f"]
+
+[resource]
+script = ExtResource("1_8pd1f")
+id = &"scrub"
+display_name = "Pro MX Scrub"
+order = 12
+tier = 4
+category = &"air"
+difficulty = 8
+base_xp = 500.0
+base_cash = 200.0
+requirement = "Bike laid > 55 deg flat off the jump lip; low apex and a high exit speed"
+params = {
+"apex_ratio_max": 0.8,
+"exit_speed_ratio_min": 0.85,
+"min_speed_kmh": 21.6,
+"return_max_deg": 15.0,
+"roll_min_deg": 55.0,
+"window_s": 0.25
+}

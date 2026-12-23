@@ -38,6 +38,7 @@ func _run() -> void:
 	_case("part deltas land on the intended fields", _test_part_deltas)
 	_case("mass bookkeeping", _test_mass_bookkeeping)
 
+	Garage.default_level_gates = false   # cash / fit rules only; the level gates have their own test (progression_test.gd)
 	_garage = Garage.new()
 	_garage.name = "Garage"
 	root.add_child(_garage)

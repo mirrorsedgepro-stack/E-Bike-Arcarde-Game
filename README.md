@@ -95,7 +95,16 @@ development fallback (digital keys are ramped, so tap for small inputs).
 | Next bike preset | △ | Y | Tab |
 | Look back | R3 | R3 | C |
 | Pause | Options | Menu | Esc |
-| Debug overlay | | | F3 |
+| Debug overlay | hold R3 + Create | hold R3 + View | F3 |
+| LAN browser | hold R3 + Options | hold R3 + Menu | F2 |
+| Handling: Realistic / Arcade | hold R3 + △ | hold R3 + Y | H |
+
+Handling is a per-player choice (also offered when joining a server, and in
+the garage menu with △ / Y / H): Realistic is the unassisted simulation,
+Arcade keeps the bike upright, holds wheelies and levels it in the air. It
+is saved with the game and shown after the bike name in the HUD. The join
+screens (map picker, handling) use D-pad / stick / arrows, ✕ / A / Enter to
+choose and ○ / B / Esc to go back.
 
 All of these are ordinary Godot `InputMap` actions (`steer_left`, `throttle`,
 `rear_brake`, …), so they can be rebound in *Project Settings → Input Map* or

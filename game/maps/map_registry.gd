@@ -13,7 +13,7 @@ extends RefCounted
 ##                grid built from its own roads and buildings (instanced)
 ## `tokyo_centre` only the original 175 x 135 m scene, merged for fewest draw calls
 ## `testbed`      Phase-1 physics testbed (always available)
-## `sydney`       Phase-3 placeholder
+## `oran_park`    Oran Park, NSW at 1:1 (16 x 16 km, streamed; docs/WORLD_STREAMING.md)
 ##
 ## The Tokyo assets are user-supplied and not in git: install them with
 ## scripts/models/install_user_models.sh. Without them the Tokyo scenes still
@@ -21,6 +21,7 @@ extends RefCounted
 
 const DEFAULT_MAP := &"tokyo"
 const TOKYO_DIR := "res://assets/models/maps/tokyo"
+const ORAN_PARK_DIR := "res://assets/map_data"
 
 static var _maps: Dictionary = {}
 
@@ -81,6 +82,8 @@ static func _ensure() -> void:
 	tokyo.fallback_note = "Tokyo assets are not installed: run scripts/models/process_user_models.sh tokyo && scripts/models/install_user_models.sh"
 	tokyo.world_scale = 2.0
 	tokyo.road_hints_path = TOKYO_DIR + "/tokyo_road_hints.json"
+	tokyo.sim = SimConfig.busy_city().to_dict()      # 14 + 3 + 1 traffic, 10 pedestrians, 4 police of 32 ids per chunk
+	tokyo.sim_builder = "res://maps/tokyo/tokyo_sim_data.gd"
 	_maps[tokyo.id] = tokyo
 
 	var centre := MapDef.new()
@@ -96,10 +99,20 @@ static func _ensure() -> void:
 	centre.world_scale = 2.0
 	_maps[centre.id] = centre
 
-	var sydney := MapDef.new()
-	sydney.id = &"sydney"
-	sydney.title = "Sydney"
-	sydney.description = "Phase 3 open world (not built yet)."
-	sydney.playable = false
-	_maps[sydney.id] = sydney
+	var oran := MapDef.new()
+	oran.id = &"oran_park"
+	oran.title = "Oran Park, NSW (1:1)"
+	oran.description = "16 km x 16 km open world at true scale, streamed in 1 km chunks; pump track, race circuit and MX track embedded."
+	oran.scene_path = "res://maps/oran_park/oran_park_map.tscn"
+	oran.required_files = [
+		ORAN_PARK_DIR + "/heightmaps/tiles.json", ORAN_PARK_DIR + "/road_graph.bin",
+		ORAN_PARK_DIR + "/heightmaps/chunk_08_08.exr", ORAN_PARK_DIR + "/surface/s_08_08.png",
+		ORAN_PARK_DIR + "/chunks/visual/chunk_08_08.glb", ORAN_PARK_DIR + "/chunks/roads/chunk_08_08_roads.glb",
+		ORAN_PARK_DIR + "/chunks/collision/chunk_08_08_col.glb",
+		"res://assets/textures/oran_park/materials/mat_road_asphalt.tres",
+	]
+	oran.fallback_note = "Oran Park map data is not installed: build it (docs/ORAN_PARK.md section 2), then tools/install_oran_park.sh --link && godot --headless --path game --import"
+	oran.world_scale = 1.0
+	oran.left_hand_traffic = true
+	_maps[oran.id] = oran
 	Venues.register_maps()      # pump_track, race_circuit, mx_track

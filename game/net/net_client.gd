@@ -33,6 +33,12 @@ signal world_state_changed(world: Dictionary)
 signal chat_received(id: int, name: String, text: String)
 signal notice(kind: int, text: String)
 signal agent_chunks(data: Dictionary)
+## The server's map state changed: P.MAP_LOBBY (picker = who has to choose) or
+## P.MAP_LOADED (map_id = the map everyone rides, picker = who chose it).
+signal map_changed(state: int, map_id: String, picker_id: int)
+signal player_mode_changed(id: int, mode: int)
+## Session scoreboard, best first: [{ id, name, mode, best }].
+signal scoreboard_updated(rows: Array)
 
 enum State { OFFLINE, CONNECTING, HANDSHAKE, ONLINE }
 
@@ -64,6 +70,17 @@ var server_name := ""
 var server_address := ""
 var server_port := 0
 var welcome: Dictionary = {}
+## Map the server simulates ("" = none: demo NPCs), from WELCOME.
+var server_map_id := ""
+## P.MAP_LOBBY while the server waits for the picker to choose a map.
+var server_map_state := P.MAP_LOADED
+## Maps the server can run, the one it suggests, and who picks (lobby only).
+var server_maps := PackedStringArray()
+var server_default_map := ""
+var picker_id := 0
+## This player's handling mode (P.MODE_*), sent in HELLO; change it with send_mode().
+var handling_mode := P.MODE_REALISTIC
+var scoreboard: Array = []
 var roster: Dictionary = {}            ## id -> { id, role, name, bike_id, heat, spec_hash, spec }
 var world: Dictionary = {}
 var filter := LanFilter.new()
@@ -106,6 +123,8 @@ var _wired := false
 var _garage: Node
 var _reject_text := ""
 var _transport_event := 0
+var _combo_start_ms := 0
+var _combo_stunts := 0
 
 
 func _ready() -> void:
@@ -189,8 +208,8 @@ func send_chat(text: String) -> void:
 	_send_reliable(NetMessages.encode_chat(text), P.CH_BULK)
 
 
-func send_combo_banked(score: int, cash: int, multiplier: float, stunts: int = 1) -> void:
-	_send_reliable(NetMessages.encode_combo_banked(score, cash, multiplier, stunts), P.CH_EVENT)
+func send_combo_banked(score: int, cash: int, multiplier: float, stunts: int = 1, duration_s: float = 0.0) -> void:
+	_send_reliable(NetMessages.encode_combo_banked(score, cash, multiplier, stunts, duration_s, handling_mode), P.CH_EVENT)
 
 
 ## `time_ms`: the crossing instant on the server clock (server_time_ms() at
@@ -204,6 +223,23 @@ func send_loadout(p_bike_id: String, p_spec: Dictionary) -> void:
 	bike_id = p_bike_id
 	spec = p_spec
 	_send_reliable(NetMessages.encode_loadout(bike_id, NetMessages.spec_to_json(spec)), P.CH_BULK)
+
+
+## Lobby only, and only for the designated picker (am_picker()): choose the map.
+func send_map_select(map_id: String) -> void:
+	_send_reliable(NetMessages.encode_map_select(map_id), P.CH_EVENT)
+
+
+func am_picker() -> bool:
+	return state == State.ONLINE and server_map_state == P.MAP_LOBBY and picker_id == my_id and my_id != 0
+
+
+## Tells the server (and through it everyone) this player's handling mode.
+func send_mode(mode: int) -> void:
+	handling_mode = clampi(mode, 0, P.MODE_COUNT - 1)
+	if roster.has(my_id):
+		roster[my_id]["mode"] = handling_mode
+	_send_reliable(NetMessages.encode_player_mode(handling_mode), P.CH_EVENT)
 
 
 ## Raw packet (agent workers use this for NPC batches).
@@ -320,7 +356,7 @@ func _on_transport_connected() -> void:
 		_wire_game()
 	var proto := protocol_override if protocol_override >= 0 else P.PROTOCOL_VERSION
 	var version := game_version_override if not game_version_override.is_empty() else P.game_version()
-	var hello := NetMessages.encode_hello(proto, version, role, player_name, bike_id, NetMessages.spec_to_json(spec))
+	var hello := NetMessages.encode_hello(proto, version, role, player_name, bike_id, NetMessages.spec_to_json(spec), handling_mode)
 	hello.encode_u8(0, proto)
 	_count_out(hello.size())
 	_mp.send_bytes(hello, 1, P.MODE_RELIABLE, P.CH_EVENT)
@@ -490,6 +526,33 @@ func _on_packet(peer: int, data: PackedByteArray) -> void:
 				if nt.kind != P.NOTICE_INFO:
 					_reject_text = nt.text
 				notice.emit(nt.kind, nt.text)
+		P.MSG_MAP_CHANGED:
+			var mc := NetMessages.decode_map_changed(data)
+			if mc.is_empty():
+				malformed_in += 1
+			else:
+				server_map_state = mc.state
+				server_map_id = mc.map_id
+				picker_id = mc.picker if server_map_state == P.MAP_LOBBY else 0
+				map_changed.emit(mc.state, mc.map_id, mc.picker)
+		P.MSG_PLAYER_MODE:
+			var pm := NetMessages.decode_player_mode_s2c(data)
+			if pm.is_empty():
+				malformed_in += 1
+			else:
+				if roster.has(pm.id):
+					roster[pm.id]["mode"] = pm.mode
+				player_mode_changed.emit(pm.id, pm.mode)
+		P.MSG_SCOREBOARD:
+			var sb := NetMessages.decode_scoreboard(data)
+			if sb.is_empty():
+				malformed_in += 1
+			else:
+				scoreboard = sb.rows
+				for row: Dictionary in scoreboard:
+					var who: Dictionary = roster.get(row.id, {})
+					row["name"] = str(who.get("name", "Rider %d" % row.id))
+				scoreboard_updated.emit(scoreboard)
 		P.MSG_AGENT_CHUNKS:
 			var ac := NetMessages.decode_agent_chunks(data)
 			if not ac.is_empty():
@@ -506,12 +569,18 @@ func _on_welcome(data: PackedByteArray) -> void:
 	welcome = w
 	my_id = w.player_id
 	server_name = w.server_name
+	server_map_id = str(w.get("map_id", ""))
+	server_map_state = int(w.get("map_state", P.MAP_LOADED))
+	server_maps = w.get("maps", PackedStringArray())
+	server_default_map = str(w.get("default_map", ""))
+	picker_id = int(w.get("picker", 0))
+	scoreboard = []
 	clock.seed(w.server_ms, Time.get_ticks_msec())
 	roster.clear()
 	for e: Dictionary in w.roster:
 		roster[e.id] = e
 	roster[my_id] = {"id": my_id, "role": role, "name": player_name, "bike_id": bike_id, "heat": 0,
-		"spec_hash": 0, "spec": spec}
+		"spec_hash": 0, "spec": spec, "mode": handling_mode}
 	_apply_world(w.world, w.server_ms)
 	_ping_timer = 0.0
 	_send_accum = 0.0
@@ -606,6 +675,14 @@ func _wire_game() -> void:
 	var scorer := tree.get_first_node_in_group(&"stunt_scorer")
 	if scorer != null and scorer.has_signal(&"combo_banked"):
 		scorer.connect(&"combo_banked", _on_local_combo_banked)
+		# Length and stunt count of the running combo, for the report.
+		if scorer.has_signal(&"combo_started"):
+			scorer.connect(&"combo_started", func() -> void:
+				_combo_start_ms = Time.get_ticks_msec()
+				_combo_stunts = 0)
+		if scorer.has_signal(&"stunt_scored"):
+			scorer.connect(&"stunt_scored", func(_id: Variant = null, _points: Variant = null, _detail: Variant = null) -> void:
+				_combo_stunts += 1)
 	if _garage != null:
 		if _garage.has_signal(&"loadout_changed"):
 			_garage.connect(&"loadout_changed", _on_local_loadout_changed)
@@ -614,7 +691,10 @@ func _wire_game() -> void:
 
 
 func _on_local_combo_banked(cash: int, score: int, multiplier: float) -> void:
-	send_combo_banked(score, cash, multiplier, 1)
+	var duration := (Time.get_ticks_msec() - _combo_start_ms) * 0.001 if _combo_start_ms > 0 else 0.0
+	send_combo_banked(score, cash, multiplier, maxi(_combo_stunts, 1), duration)
+	_combo_start_ms = 0
+	_combo_stunts = 0
 
 
 func _on_local_loadout_changed(_id: Variant = null) -> void:

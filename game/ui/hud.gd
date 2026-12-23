@@ -20,6 +20,8 @@ var vfx: Node
 
 ## Shown next to the speed; refresh_bike_name() re-reads it from the spec.
 var bike_name := ""
+## Handling mode shown after the bike name ("REALISTIC" / "ARCADE"; HandlingControl sets it).
+var handling_tag := ""
 
 var _bike: EBikeBody3D
 var _t: Dictionary
@@ -121,7 +123,7 @@ func _refresh_text() -> void:
 	var t := _t
 	_speed_label.text = "%d" % roundi(float(t.speed) * 3.6)
 	_info_label.text = "\n".join(PackedStringArray([
-		"km/h   %s" % bike_name,
+		"km/h   %s" % (bike_name if handling_tag.is_empty() else "%s   [%s]" % [bike_name, handling_tag]),
 		"POWER  %5.1f kW   %4.0f Nm" % [t.power_kw, t.wheel_torque],
 		"BATT   %4.1f V  %+5.0f A  %3.0f%%" % [t.battery_voltage, t.battery_current, float(t.soc) * 100.0],
 		"MOTOR  %3.0f°C  ctrl %3.0f°C  derate %3.0f%%" % [t.motor_temp, t.ctrl_temp, float(t.thermal_derate) * 100.0],

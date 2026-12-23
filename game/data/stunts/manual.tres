@@ -1,0 +1,18 @@
+[gd_resource type="Resource" script_class="StuntDefinition" format=3]
+
+[ext_resource type="Script" path="res://stunts/stunt_definition.gd" id="1_1eeky"]
+
+[resource]
+script = ExtResource("1_1eeky")
+id = &"manual"
+display_name = "Manual (Coaster)"
+order = 1
+difficulty = 3
+base_xp = 40.0
+base_cash = 15.0
+per_second = true
+requirement = "Wheelie held with 0% throttle (pure body-weight balance)"
+params = {
+"coast_fraction": 0.8,
+"throttle_max": 0.02
+}

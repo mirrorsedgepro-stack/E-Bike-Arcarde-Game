@@ -39,10 +39,20 @@ if [[ "$MODE" == link ]]; then
         [[ -d "${SRC}/${d}" ]] || continue
         mkdir -p "$(dirname "${DEST}/${d}")"
         if [[ -e "${DEST}/${d}" && ! -L "${DEST}/${d}" ]]; then
-            if [[ -n "$(find "${DEST}/${d}" -mindepth 1 ! -name README.md -print -quit)" ]]; then
-                echo "refusing to replace the non-empty directory ${DEST}/${d} with a link" >&2; exit 1
+            # A real directory. Replacing it is refused; when it holds nothing but placeholders (README.md,
+            # .gitkeep, as the tracked game/assets/map_data does) or links from an earlier --link run, every
+            # entry of the source is linked INSIDE it instead.
+            if [[ -n "$(find "${DEST}/${d}" -mindepth 1 -maxdepth 1 ! -name README.md ! -name .gitkeep ! -type l -print -quit)" ]]; then
+                echo "refusing to link into ${DEST}/${d}: it contains real files (remove them or install by copy)" >&2; exit 1
             fi
-            echo "note: ${DEST}/${d} exists (README only); linking its contents is not possible, copy instead" >&2; exit 1
+            for e in "${SRC}/${d}"/*; do
+                [[ -e "$e" ]] || continue
+                [[ "$(basename "$e")" == README.md ]] && continue
+                [[ ${#DRY[@]} -gt 0 ]] && { echo "would link ${DEST}/${d}/$(basename "$e") -> $e"; continue; }
+                ln -sfn "$e" "${DEST}/${d}/$(basename "$e")"
+            done
+            [[ ${#DRY[@]} -gt 0 ]] || echo "linked the entries of ${SRC}/${d} into ${DEST}/${d}"
+            continue
         fi
         [[ ${#DRY[@]} -gt 0 ]] && { echo "would link ${DEST}/${d} -> ${SRC}/${d}"; continue; }
         ln -sfn "${SRC}/${d}" "${DEST}/${d}"

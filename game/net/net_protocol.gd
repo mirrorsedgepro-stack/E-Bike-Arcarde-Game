@@ -5,7 +5,7 @@ extends RefCounted
 ## file and net_codec.gd are its implementation. Bump PROTOCOL_VERSION on any
 ## layout change: peers with a different version are rejected at the handshake.
 
-const PROTOCOL_VERSION := 1
+const PROTOCOL_VERSION := 3            ## 3: named-spot rail records (SPOT_RESULT, SPOT_RECORDS). 2: map id + lobby / map selection, handling modes, session scoreboard, HEAT pursuit view
 const HELLO_MAGIC := 0x314B4245          ## "EBK1" little-endian
 const DEFAULT_PORT := 42421              ## game, UDP (ENet)
 const DISCOVERY_PORT := 42420            ## beacon, UDP broadcast
@@ -39,6 +39,12 @@ const MSG_WORLD_STATE := 0x0F    # S>C  CH_EVENT
 const MSG_CHAT := 0x10           # C>S and S>C  CH_BULK
 const MSG_NOTICE := 0x11         # S>C  CH_EVENT (shutdown, kick, info)
 const MSG_ENT_LEAVE := 0x12      # S>C  CH_EVENT (entities left your interest set)
+const MSG_MAP_SELECT := 0x13     # C>S  CH_EVENT (the designated picker chooses the map while the server is in lobby)
+const MSG_MAP_CHANGED := 0x14    # S>C  CH_EVENT (lobby / loaded, map id, who picks or picked)
+const MSG_PLAYER_MODE := 0x15    # C>S and S>C  CH_EVENT (handling mode: realistic / arcade)
+const MSG_SCOREBOARD := 0x16     # S>C  CH_EVENT (best banked combo of every player this map session)
+const MSG_SPOT_RESULT := 0x17    # C>S  CH_EVENT (one finished grind on a named rail spot)
+const MSG_SPOT_RECORDS := 0x18   # S>C  CH_BULK (rail spot records: one on change, the whole table in pages on join / map load)
 const MSG_BIKE_STATE := 0x20     # C>S  CH_STATE
 const MSG_BIKE_BATCH := 0x21     # S>C  CH_STATE
 const MSG_NPC_BATCH := 0x22      # S>C  CH_NPC, and agent C>S  CH_NPC
@@ -61,6 +67,23 @@ const REJECT_AGENT_NOT_LOCAL := 6
 const REJECT_TIMEOUT := 7
 const REJECT_KICKED := 8
 const REJECT_SHUTDOWN := 9
+
+# --- HEAT outcome (sent once, with the message that takes heat to 0) ----------
+const HEAT_OUTCOME_NONE := 0
+const HEAT_OUTCOME_ESCAPED := 1
+const HEAT_OUTCOME_BUSTED := 2
+const HEAT_OUTCOME_CLEARED := 3          ## heat removed without a verdict (debug command, stand-down)
+const HEAT_OUTCOME_NAMES: PackedStringArray = ["", "escaped", "busted", "cleared"]
+
+# --- map state (WELCOME, MAP_CHANGED) -----------------------------------------
+const MAP_LOBBY := 0             ## no map loaded: the picker chooses one
+const MAP_LOADED := 1
+
+# --- handling modes (HELLO, roster, PLAYER_MODE, SCOREBOARD) -------------------
+const MODE_REALISTIC := 0
+const MODE_ARCADE := 1
+const MODE_COUNT := 2
+const MODE_NAMES: PackedStringArray = ["realistic", "arcade"]
 
 const NOTICE_INFO := 0
 const NOTICE_SHUTDOWN := 1
@@ -95,9 +118,16 @@ const MAX_SERVER_NAME_BYTES := 32
 const MAX_CHAT_BYTES := 200
 const MAX_SPEC_BYTES := 8192
 const MAX_REASON_BYTES := 96
+const MAX_MAP_ID_BYTES := 32
+const MAX_MAPS := 16                     ## map list in WELCOME
 const MAX_RELIABLE_PACKET := 12288       ## hard cap on any received packet
 const MAX_PLAYERS_HARD := 32
 const MAX_LEADERBOARD_ENTRIES := 10
+const MAX_SPOT_ID_BYTES := 40            ## rail spot id: 1..40 of [a-z0-9_]
+const MAX_SPOT_RECORDS_PER_PACKET := 11  ## 4 + 11 x 100 = 1104 bytes worst case: one page never fragments
+const MAX_SPOT_DISTANCE_CM := 1_000_000  ## 10 km: far above any rail, keeps values exact in a float
+const SPOT_FULL_BEGIN := 1 << 0          ## SPOT_RECORDS flags: first page of a whole table (forget what you had)
+const SPOT_FULL_END := 1 << 1            ## last page of a whole table
 
 # --- entity ids (u16) --------------------------------------------------------
 const ID_NONE := 0

@@ -127,6 +127,8 @@ func _ready() -> void:
 	ServerLog.info("server_listening", {"port": cfg.i("port"), "bind": cfg.s("bind_ip"), "accept": ",".join(core.filter_cidrs()),
 			"name": cfg.s("name"), "max_players": cfg.i("max_players"), "tick_hz": hz,
 			"npc_hz": cfg.i("npc_hz"), "npc_mode": cfg.s("npc_mode"), "discovery": cfg.b("discovery"),
+			"map_select": "first_player" if core.first_player_mode else "fixed",
+			"map": core.map_id if not core.in_lobby() else "lobby", "maps": ",".join(core.map_list),
 			"state_dir": _state_dir})
 	if cfg.s("npc_mode") == "agent" and cfg.b("spawn_agent"):
 		_spawn_agent()
@@ -160,6 +162,8 @@ func _physics_process(delta: float) -> void:
 		beacon.players = core.player_count()
 		beacon.weather = int(core.world.weather)
 		beacon.time_of_day_s = core.world.time_of_day
+		beacon.map_id = core.map_id
+		beacon.lobby = core.in_lobby()
 		beacon.poll(delta)
 		if beacon.sent >= 1 and not _beacon_logged:
 			_beacon_logged = true
@@ -226,6 +230,8 @@ func _log_stats(interval: float) -> void:
 	var n := maxi(_tick_n, 1)
 	ServerLog.info("stats", {
 		"players": core.player_count(), "peers": core.sessions.size(),
+		"map": core.map_id if not core.in_lobby() else "lobby", "maps_loaded": core.stat_maps_loaded,
+		"top_score": _top_score(),
 		"npcs_awake": core.npc_world.awake_count(), "npcs_hibernated": core.npc_world.hibernated_count(),
 		"entities": core.interest.entity_count(), "active_chunks": core.interest.active_chunks().size(),
 		"pursuits": core.pursuit.group_count(),
@@ -241,6 +247,11 @@ func _log_stats(interval: float) -> void:
 	_tick_usec_sum = 0
 	_tick_usec_max = 0
 	_tick_n = 0
+
+
+func _top_score() -> int:
+	var rows := core.scoreboard()
+	return int(rows[0].best) if not rows.is_empty() else 0
 
 
 # Whole-process CPU use over the interval from /proc/self/stat (utime + stime),

@@ -59,12 +59,12 @@ static func _done(r: NetReader, d: Dictionary) -> Dictionary:
 
 # ---------------------------------------------------------------- HELLO -----
 # magic u32 | proto u8 | role u8 | game_version str8 | name str8 | bike_id str8
-# | spec_hash u32 | spec_json str16
+# | spec_hash u32 | spec_json str16 | mode u8 (P.MODE_*)
 # (proto is repeated in the body so a version-mismatched peer can still be
 # told why it is rejected: byte 0 of *this* message is not checked first.)
 
 static func encode_hello(proto: int, game_version: String, role: int, name: String,
-		bike_id: String, spec_json: String) -> PackedByteArray:
+		bike_id: String, spec_json: String, mode: int = 0) -> PackedByteArray:
 	var w := _begin(P.MSG_HELLO)
 	w.put_u32(P.HELLO_MAGIC)
 	w.put_u8(proto)
@@ -74,6 +74,7 @@ static func encode_hello(proto: int, game_version: String, role: int, name: Stri
 	_put_str8(w, bike_id, P.MAX_BIKE_ID_BYTES)
 	w.put_u32(spec_hash(spec_json))
 	_put_str16(w, spec_json, P.MAX_SPEC_BYTES)
+	w.put_u8(mode)
 	return w.data_array
 
 
@@ -86,8 +87,10 @@ static func decode_hello(buf: PackedByteArray) -> Dictionary:
 		"game_version": r.str8(P.MAX_VERSION_BYTES),
 		"name": NetReader.sanitize(r.str8(P.MAX_NAME_BYTES), P.MAX_NAME_BYTES),
 		"bike_id": NetReader.sanitize(r.str8(P.MAX_BIKE_ID_BYTES), P.MAX_BIKE_ID_BYTES),
-		"spec_hash": r.u32(), "spec_json": r.str16(P.MAX_SPEC_BYTES),
+		"spec_hash": r.u32(), "spec_json": r.str16(P.MAX_SPEC_BYTES), "mode": r.u8(),
 	}
+	if int(d.mode) >= P.MODE_COUNT:
+		return {}
 	return _done(r, d)
 
 
@@ -134,11 +137,14 @@ static func _spec_ok(v: Variant, depth: int) -> bool:
 # -------------------------------------------------------------- WELCOME -----
 # player_id u16 | max_players u8 | tick_hz u8 | npc_hz u8 | world_seed u32 |
 # server_ms u32 | server_name str8 | game_version str8 | world(11) |
-# roster_count u8 | roster entries
+# roster_count u8 | roster entries | map_id str8 ("" = no map: demo population
+# or lobby) | map_state u8 (P.MAP_*) | picker_id u16 (lobby: who chooses, 0 =
+# nobody yet; loaded: 0) | default_map str8 | map_count u8 (<= MAX_MAPS) | map ids str8...
+# `map` keys (all optional): state, picker, default, maps (Array of String).
 
 static func encode_welcome(player_id: int, max_players: int, tick_hz: int, npc_hz: int,
 		world_seed: int, server_ms: int, server_name: String, game_version: String,
-		world: Dictionary, roster: Array) -> PackedByteArray:
+		world: Dictionary, roster: Array, map_id: String = "", map: Dictionary = {}) -> PackedByteArray:
 	var w := _begin(P.MSG_WELCOME)
 	w.put_u16(player_id)
 	w.put_u8(max_players)
@@ -152,6 +158,15 @@ static func encode_welcome(player_id: int, max_players: int, tick_hz: int, npc_h
 	w.put_u8(mini(roster.size(), 255))
 	for i: int in mini(roster.size(), 255):
 		_put_roster_entry(w, roster[i])
+	_put_str8(w, map_id, P.MAX_MAP_ID_BYTES)
+	w.put_u8(clampi(int(map.get("state", P.MAP_LOADED)), 0, 1))
+	w.put_u16(int(map.get("picker", 0)))
+	_put_str8(w, str(map.get("default", "")), P.MAX_MAP_ID_BYTES)
+	var maps: Array = map.get("maps", [])
+	var nm := mini(maps.size(), P.MAX_MAPS)
+	w.put_u8(nm)
+	for i: int in nm:
+		_put_str8(w, str(maps[i]), P.MAX_MAP_ID_BYTES)
 	return w.data_array
 
 
@@ -171,10 +186,23 @@ static func decode_welcome(buf: PackedByteArray) -> Dictionary:
 			break
 		roster.append(_get_roster_entry(r))
 	d["roster"] = roster
+	d["map_id"] = NetReader.sanitize(r.str8(P.MAX_MAP_ID_BYTES), P.MAX_MAP_ID_BYTES)
+	d["map_state"] = r.u8()
+	d["picker"] = r.u16()
+	d["default_map"] = NetReader.sanitize(r.str8(P.MAX_MAP_ID_BYTES), P.MAX_MAP_ID_BYTES)
+	var nm := r.u8()
+	if int(d["map_state"]) > P.MAP_LOADED or nm > P.MAX_MAPS:
+		return {}
+	var maps := PackedStringArray()
+	for i: int in nm:
+		if not r.ok:
+			break
+		maps.append(NetReader.sanitize(r.str8(P.MAX_MAP_ID_BYTES), P.MAX_MAP_ID_BYTES))
+	d["maps"] = maps
 	return _done(r, d)
 
 
-# roster entry: id u16 | role u8 | heat u8 | spec_hash u32 | name str8 | bike_id str8
+# roster entry: id u16 | role u8 | heat u8 | spec_hash u32 | name str8 | bike_id str8 | mode u8
 static func _put_roster_entry(w: StreamPeerBuffer, e: Dictionary) -> void:
 	w.put_u16(e.get("id", 0))
 	w.put_u8(e.get("role", 0))
@@ -182,14 +210,19 @@ static func _put_roster_entry(w: StreamPeerBuffer, e: Dictionary) -> void:
 	w.put_u32(e.get("spec_hash", 0))
 	_put_str8(w, e.get("name", ""), P.MAX_NAME_BYTES)
 	_put_str8(w, e.get("bike_id", ""), P.MAX_BIKE_ID_BYTES)
+	w.put_u8(clampi(int(e.get("mode", 0)), 0, P.MODE_COUNT - 1))
 
 
 static func _get_roster_entry(r: NetReader) -> Dictionary:
-	return {
+	var e := {
 		"id": r.u16(), "role": r.u8(), "heat": r.u8(), "spec_hash": r.u32(),
 		"name": NetReader.sanitize(r.str8(P.MAX_NAME_BYTES), P.MAX_NAME_BYTES),
 		"bike_id": NetReader.sanitize(r.str8(P.MAX_BIKE_ID_BYTES), P.MAX_BIKE_ID_BYTES),
+		"mode": r.u8(),
 	}
+	if int(e.mode) >= P.MODE_COUNT:
+		r.ok = false               # unknown handling mode: the whole message is malformed
+	return e
 
 
 # world block (11 bytes): time_of_day f32 (s since midnight) | day_rate f32
@@ -314,20 +347,28 @@ static func decode_player_loadout(buf: PackedByteArray) -> Dictionary:
 
 
 # ------------------------------------------------- COMBO / LEADERBOARD ------
-# COMBO_BANKED C>S: score u32 | cash u32 | multiplier u16 (x100) | stunts u8
+# COMBO_BANKED C>S: score u32 | cash u32 | multiplier u16 (x100) | stunts u8 |
+# duration u16 (0.1 s, first stunt to banking) | mode u8 (P.MODE_*)
 
-static func encode_combo_banked(score: int, cash: int, multiplier: float, stunts: int) -> PackedByteArray:
+static func encode_combo_banked(score: int, cash: int, multiplier: float, stunts: int,
+		duration_s: float = 0.0, mode: int = 0) -> PackedByteArray:
 	var w := _begin(P.MSG_COMBO_BANKED)
 	w.put_u32(clampi(score, 0, 0xFFFFFFFF))
 	w.put_u32(clampi(cash, 0, 0xFFFFFFFF))
 	w.put_u16(clampi(roundi(multiplier * 100.0), 0, 65535))
 	w.put_u8(clampi(stunts, 0, 255))
+	w.put_u16(clampi(roundi(duration_s * 10.0), 0, 65535))
+	w.put_u8(clampi(mode, 0, P.MODE_COUNT - 1))
 	return w.data_array
 
 
 static func decode_combo_banked(buf: PackedByteArray) -> Dictionary:
 	var r := _reader(buf)
-	return _done(r, {"score": r.u32(), "cash": r.u32(), "multiplier": r.u16() / 100.0, "stunts": r.u8()})
+	var d := {"score": r.u32(), "cash": r.u32(), "multiplier": r.u16() / 100.0, "stunts": r.u8(),
+		"duration_s": r.u16() * 0.1, "mode": r.u8()}
+	if int(d.mode) >= P.MODE_COUNT:
+		return {}
+	return _done(r, d)
 
 
 # LEADERBOARD S>C: board str8 | count u8 | (rank order) name str8, value u32, player_id u16
@@ -359,16 +400,35 @@ static func decode_leaderboard(buf: PackedByteArray) -> Dictionary:
 
 # ----------------------------------------------------------------- HEAT -----
 # player_id u16 | heat u8 | group_id u16 | group_heat u8 | group_state u8 |
+# status u8 (HeatSystem.Status of THIS player) | peak_heat u8 |
+# unseen u16 (0.1 s) | evade_total u16 (0.1 s) | last_seen 3 x i32 (world cm) |
+# stake u32 | fine u16 | outcome u8 (P.HEAT_OUTCOME_*) | cash u32 | mult u8 (x 0.05) |
 # member_count u8 | member ids u16... | unit_count u8 | unit (npc) ids u16...
+#
+# `view` keys (all optional, see docs/POLICE.md): status, peak_heat, unseen_s,
+# evade_total_s, last_seen (Vector3), stake, fine, outcome (int), cash, mult.
 
 static func encode_heat(player_id: int, heat: int, group_id: int, group_heat: int,
-		group_state: int, members: PackedInt32Array, units: PackedInt32Array) -> PackedByteArray:
+		group_state: int, members: PackedInt32Array, units: PackedInt32Array, view: Dictionary = {}) -> PackedByteArray:
 	var w := _begin(P.MSG_HEAT)
 	w.put_u16(player_id)
 	w.put_u8(heat)
 	w.put_u16(group_id)
 	w.put_u8(group_heat)
 	w.put_u8(group_state)
+	w.put_u8(clampi(int(view.get("status", 0)), 0, 255))
+	w.put_u8(clampi(int(view.get("peak_heat", heat)), 0, 255))
+	w.put_u16(clampi(roundi(float(view.get("unseen_s", 0.0)) * 10.0), 0, 65535))
+	w.put_u16(clampi(roundi(float(view.get("evade_total_s", 0.0)) * 10.0), 0, 65535))
+	var ls: Vector3 = view.get("last_seen", Vector3.ZERO)
+	w.put_32(clampi(roundi(ls.x * 100.0), -2147483647, 2147483647))
+	w.put_32(clampi(roundi(ls.y * 100.0), -2147483647, 2147483647))
+	w.put_32(clampi(roundi(ls.z * 100.0), -2147483647, 2147483647))
+	w.put_u32(clampi(int(view.get("stake", 0)), 0, 0xFFFFFFFF))
+	w.put_u16(clampi(int(view.get("fine", 0)), 0, 65535))
+	w.put_u8(clampi(int(view.get("outcome", 0)), 0, P.HEAT_OUTCOME_NAMES.size() - 1))
+	w.put_u32(clampi(int(view.get("cash", 0)), 0, 0xFFFFFFFF))
+	w.put_u8(clampi(roundi(float(view.get("mult", 0.0)) * 20.0), 0, 255))
 	var nm := mini(members.size(), P.MAX_PLAYERS_HARD)
 	w.put_u8(nm)
 	for i: int in nm:
@@ -380,9 +440,28 @@ static func encode_heat(player_id: int, heat: int, group_id: int, group_heat: in
 	return w.data_array
 
 
+## Keys: id, heat, group, group_heat, group_state, status, peak_heat,
+## unseen_s, evade_total_s, last_seen (Vector3, world), stake, fine, outcome
+## ("" | "escaped" | "busted" | "cleared"), cash, mult, members, units.
 static func decode_heat(buf: PackedByteArray) -> Dictionary:
 	var r := _reader(buf)
 	var d := {"id": r.u16(), "heat": r.u8(), "group": r.u16(), "group_heat": r.u8(), "group_state": r.u8()}
+	d["status"] = r.u8()
+	d["peak_heat"] = r.u8()
+	d["unseen_s"] = r.u16() * 0.1
+	d["evade_total_s"] = r.u16() * 0.1
+	var lx := r.s32()
+	var ly := r.s32()
+	var lz := r.s32()
+	d["last_seen"] = Vector3(lx * 0.01, ly * 0.01, lz * 0.01)
+	d["stake"] = r.u32()
+	d["fine"] = r.u16()
+	var outcome := r.u8()
+	if int(d["heat"]) > 5 or int(d["status"]) > 3 or outcome >= P.HEAT_OUTCOME_NAMES.size():
+		return {}
+	d["outcome"] = P.HEAT_OUTCOME_NAMES[outcome]
+	d["cash"] = r.u32()
+	d["mult"] = r.u8() * 0.05
 	var nm := r.u8()
 	if nm > P.MAX_PLAYERS_HARD:
 		return {}
@@ -436,6 +515,191 @@ static func decode_race_event(buf: PackedByteArray) -> Dictionary:
 	var r := _reader(buf)
 	return _done(r, {"kind": r.u8(), "id": r.u16(), "venue": r.u8(), "gate": r.u8(), "lap": r.u8(),
 		"time_ms": r.u32(), "best_ms": r.u32(), "detail": r.u8()})
+
+
+# ------------------------------------------- map selection / modes / board ---
+# MAP_SELECT C>S: map_id str8 (non-empty)
+
+static func encode_map_select(map_id: String) -> PackedByteArray:
+	var w := _begin(P.MSG_MAP_SELECT)
+	_put_str8(w, map_id, P.MAX_MAP_ID_BYTES)
+	return w.data_array
+
+
+static func decode_map_select(buf: PackedByteArray) -> Dictionary:
+	var r := _reader(buf)
+	var id := NetReader.sanitize(r.str8(P.MAX_MAP_ID_BYTES), P.MAX_MAP_ID_BYTES)
+	if id.is_empty():
+		return {}
+	return _done(r, {"map_id": id})
+
+
+# MAP_CHANGED S>C: state u8 (P.MAP_*) | map_id str8 | picker_id u16
+# lobby: map_id "" and picker = who has to choose (0 = nobody connected);
+# loaded: the map everyone must be on and who chose it (0 = server config).
+static func encode_map_changed(state: int, map_id: String, picker_id: int) -> PackedByteArray:
+	var w := _begin(P.MSG_MAP_CHANGED)
+	w.put_u8(state)
+	_put_str8(w, map_id, P.MAX_MAP_ID_BYTES)
+	w.put_u16(picker_id)
+	return w.data_array
+
+
+static func decode_map_changed(buf: PackedByteArray) -> Dictionary:
+	var r := _reader(buf)
+	var d := {"state": r.u8(), "map_id": NetReader.sanitize(r.str8(P.MAX_MAP_ID_BYTES), P.MAX_MAP_ID_BYTES),
+		"picker": r.u16()}
+	if int(d.state) > P.MAP_LOADED:
+		return {}
+	return _done(r, d)
+
+
+# PLAYER_MODE C>S: mode u8        S>C: player_id u16 | mode u8
+static func encode_player_mode(mode: int) -> PackedByteArray:
+	var w := _begin(P.MSG_PLAYER_MODE)
+	w.put_u8(mode)
+	return w.data_array
+
+
+static func decode_player_mode_c2s(buf: PackedByteArray) -> Dictionary:
+	var r := _reader(buf)
+	var mode := r.u8()
+	if mode >= P.MODE_COUNT:
+		return {}
+	return _done(r, {"mode": mode})
+
+
+static func encode_player_mode_relay(player_id: int, mode: int) -> PackedByteArray:
+	var w := _begin(P.MSG_PLAYER_MODE)
+	w.put_u16(player_id)
+	w.put_u8(mode)
+	return w.data_array
+
+
+static func decode_player_mode_s2c(buf: PackedByteArray) -> Dictionary:
+	var r := _reader(buf)
+	var d := {"id": r.u16(), "mode": r.u8()}
+	if int(d.mode) >= P.MODE_COUNT:
+		return {}
+	return _done(r, d)
+
+
+# SCOREBOARD S>C: count u8 (<= MAX_PLAYERS_HARD) | (player_id u16, mode u8, best u32)...
+# Best single banked combo score of every player since the map was loaded.
+static func encode_scoreboard(rows: Array) -> PackedByteArray:
+	var w := _begin(P.MSG_SCOREBOARD)
+	var n := mini(rows.size(), P.MAX_PLAYERS_HARD)
+	w.put_u8(n)
+	for i: int in n:
+		var e: Dictionary = rows[i]
+		w.put_u16(int(e.get("id", 0)))
+		w.put_u8(clampi(int(e.get("mode", 0)), 0, P.MODE_COUNT - 1))
+		w.put_u32(clampi(int(e.get("best", 0)), 0, 0xFFFFFFFF))
+	return w.data_array
+
+
+## { "rows": [{ id, mode, best }] }, {} when malformed.
+static func decode_scoreboard(buf: PackedByteArray) -> Dictionary:
+	var r := _reader(buf)
+	var n := r.u8()
+	if n > P.MAX_PLAYERS_HARD or r.remaining() != n * 7:
+		return {}
+	var rows: Array = []
+	for i: int in n:
+		var e := {"id": r.u16(), "mode": r.u8(), "best": r.u32()}
+		if int(e.mode) >= P.MODE_COUNT:
+			return {}
+		rows.append(e)
+	return _done(r, {"rows": rows})
+
+
+# -------------------------------------------------------- rail spot records --
+# SPOT_RESULT C>S: spot str8 (1..40 bytes of [a-z0-9_]) | distance u32 (cm) |
+# xp u32 (XP of the combo that contained the grind; 0 = not known yet) |
+# duration u32 (ms) | entry_speed u16 (cm/s) | peak_speed u16 (cm/s) | mode u8
+
+## True for a well-formed rail spot id: 1..MAX_SPOT_ID_BYTES of [a-z0-9_].
+static func spot_id_ok(id: String) -> bool:
+	var n := id.length()
+	if n < 1 or n > P.MAX_SPOT_ID_BYTES:
+		return false
+	for i: int in n:
+		var c := id.unicode_at(i)
+		if not ((c >= 0x61 and c <= 0x7A) or (c >= 0x30 and c <= 0x39) or c == 0x5F):
+			return false
+	return true
+
+
+static func encode_spot_result(spot_id: String, distance_m: float, xp: int, duration_s: float,
+		entry_speed: float, peak_speed: float, mode: int) -> PackedByteArray:
+	var w := _begin(P.MSG_SPOT_RESULT)
+	_put_str8(w, spot_id, P.MAX_SPOT_ID_BYTES)
+	w.put_u32(clampi(roundi(distance_m * 100.0), 0, P.MAX_SPOT_DISTANCE_CM))
+	w.put_u32(clampi(xp, 0, 0xFFFFFFFF))
+	w.put_u32(clampi(roundi(duration_s * 1000.0), 0, 0xFFFFFFFF))
+	w.put_u16(clampi(roundi(entry_speed * 100.0), 0, 65535))
+	w.put_u16(clampi(roundi(peak_speed * 100.0), 0, 65535))
+	w.put_u8(clampi(mode, 0, P.MODE_COUNT - 1))
+	return w.data_array
+
+
+## { spot, distance_cm, distance_m, xp, duration_ms, entry_speed, peak_speed, mode }
+static func decode_spot_result(buf: PackedByteArray) -> Dictionary:
+	var r := _reader(buf)
+	var spot := r.str8(P.MAX_SPOT_ID_BYTES)
+	if not r.ok or r.remaining() != 17 or not spot_id_ok(spot):
+		return {}
+	var cm := r.u32()
+	var d := {"spot": spot, "distance_cm": cm, "distance_m": cm * 0.01, "xp": r.u32(), "duration_ms": r.u32(),
+		"entry_speed": r.u16() * 0.01, "peak_speed": r.u16() * 0.01, "mode": r.u8()}
+	if cm > P.MAX_SPOT_DISTANCE_CM or int(d.mode) >= P.MODE_COUNT:
+		return {}
+	return _done(r, d)
+
+
+# SPOT_RECORDS S>C: flags u8 (P.SPOT_FULL_*) | count u8 (<= MAX_SPOT_RECORDS_PER_PACKET) |
+# count x ( spot str8 | mode u8 | distance u32 (cm) | distance_holder str8 |
+#           xp u32 | xp_holder str8 )
+# A value of 0 means "no record on that board" and its holder is "".
+# `records`: [{ spot, mode, distance_cm, distance_holder, xp, xp_holder }]; at
+# most MAX_SPOT_RECORDS_PER_PACKET from `start` are written.
+static func encode_spot_records(flags: int, records: Array, start: int = 0, count: int = -1) -> PackedByteArray:
+	var w := _begin(P.MSG_SPOT_RECORDS)
+	var n := clampi(records.size() - start if count < 0 else count, 0, P.MAX_SPOT_RECORDS_PER_PACKET)
+	w.put_u8(flags & (P.SPOT_FULL_BEGIN | P.SPOT_FULL_END))
+	w.put_u8(n)
+	for i: int in n:
+		var e: Dictionary = records[start + i]
+		_put_str8(w, str(e.get("spot", "")), P.MAX_SPOT_ID_BYTES)
+		w.put_u8(clampi(int(e.get("mode", 0)), 0, P.MODE_COUNT - 1))
+		w.put_u32(clampi(int(e.get("distance_cm", 0)), 0, P.MAX_SPOT_DISTANCE_CM))
+		_put_str8(w, str(e.get("distance_holder", "")), P.MAX_NAME_BYTES)
+		w.put_u32(clampi(int(e.get("xp", 0)), 0, 0xFFFFFFFF))
+		_put_str8(w, str(e.get("xp_holder", "")), P.MAX_NAME_BYTES)
+	return w.data_array
+
+
+## { flags, records: [{ spot, mode, distance_cm, distance_m, distance_holder,
+## xp, xp_holder }] }, {} when malformed.
+static func decode_spot_records(buf: PackedByteArray) -> Dictionary:
+	var r := _reader(buf)
+	var flags := r.u8()
+	var n := r.u8()
+	if not r.ok or n > P.MAX_SPOT_RECORDS_PER_PACKET or (flags & ~(P.SPOT_FULL_BEGIN | P.SPOT_FULL_END)) != 0:
+		return {}
+	var records: Array = []
+	for i: int in n:
+		var spot := r.str8(P.MAX_SPOT_ID_BYTES)
+		var mode := r.u8()
+		var cm := r.u32()
+		var dh := NetReader.sanitize(r.str8(P.MAX_NAME_BYTES), P.MAX_NAME_BYTES)
+		var xp := r.u32()
+		var xh := NetReader.sanitize(r.str8(P.MAX_NAME_BYTES), P.MAX_NAME_BYTES)
+		if not r.ok or not spot_id_ok(spot) or mode >= P.MODE_COUNT or cm > P.MAX_SPOT_DISTANCE_CM:
+			return {}
+		records.append({"spot": spot, "mode": mode, "distance_cm": cm, "distance_m": cm * 0.01,
+			"distance_holder": dh if cm > 0 else "", "xp": xp, "xp_holder": xh if xp > 0 else ""})
+	return _done(r, {"flags": flags, "records": records})
 
 
 # ----------------------------------------------------------------- CHAT -----

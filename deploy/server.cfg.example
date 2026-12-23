@@ -42,6 +42,28 @@ spawn_agent=false
 npc_per_chunk=13
 npc_global_cap=240
 
+; Living world (traffic, pedestrians, police + heat). "" = demo cars only.
+; "grid" = built-in procedural test city. A map id (e.g. "tokyo") needs its
+; sim bundle <map>.simmap.json + <map>.rgc: written on the dev machine by
+;   godot --headless --path game -s res://sim/export_sim_bundle.gd -- --map=tokyo
+; into game/assets/sim/ (git-ignored; deploy.sh packs it when it is there),
+; or copied next to the state dir and named with sim_bundle. With a map
+; loaded, npc_per_chunk is ignored (the bundle carries the slot split).
+;
+; map_select="first_player" (default): the server starts in a lobby with no
+;   map loaded. The first player to join picks one of the maps this server
+;   can run (every bundle found, plus "grid"); `map` is only the entry
+;   highlighted in their picker. Later players get that map; a client that
+;   does not have it installed is told so and disconnects. When the last
+;   player has been gone for lobby_grace_s seconds the map is unloaded and
+;   the next player picks again.
+; map_select="fixed": `map` is loaded at start-up and never changes
+;   ("" = demo cars only). npc_mode="agent" always behaves like "fixed".
+map_select="first_player"
+lobby_grace_s=60
+map=""
+sim_bundle=""
+
 ; World
 time_of_day=43200.0
 day_rate=24.0

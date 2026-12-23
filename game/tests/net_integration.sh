@@ -60,7 +60,7 @@ start_server() { # start_server <tag> [server args...]; sets SERVER_PID, SERVER_
     rm -rf "${STATE}"; mkdir -p "${STATE}"
     "${GODOT}" --headless --display-driver headless --audio-driver Dummy --path "${GAME_DIR}" \
         res://server/server_main.tscn -- --port="${PORT}" --discovery-port="${DPORT}" \
-        --beacon-targets=127.0.0.1 --state-dir="${STATE}" --stats-interval-s=1 --quit-after-s=120 "$@" \
+        --beacon-targets=127.0.0.1 --state-dir="${STATE}" --stats-interval-s=1 --quit-after-s=120 --map-select=fixed "$@" \
         > "${SERVER_LOG}" 2>&1 &
     SERVER_PID=$!
     PIDS+=("${SERVER_PID}")

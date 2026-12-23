@@ -1,0 +1,19 @@
+[gd_resource type="Resource" script_class="StuntDefinition" format=3]
+
+[ext_resource type="Script" path="res://stunts/stunt_definition.gd" id="1_h3vsh"]
+
+[resource]
+script = ExtResource("1_h3vsh")
+id = &"backflip"
+display_name = "Backflip"
+order = 15
+tier = 5
+category = &"air"
+difficulty = 9
+base_xp = 950.0
+base_cash = 400.0
+requirement = "Full 360 deg backward pitch rotation; landing matched to the slope"
+params = {
+"landing_slope_tolerance_deg": 30.0,
+"rotation_min_deg": 330.0
+}

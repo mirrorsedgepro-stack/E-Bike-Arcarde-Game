@@ -1,7 +1,9 @@
 class_name MapGameplay
 extends Node
 ## Attaches the Phase 2 systems (garage, rider, stunts, dirt shader) to any
-## MapSession, the same way the testbed does. Add as a child of the session.
+## MapSession, the same way the testbed does, and - on maps with a road graph -
+## the Phase 3 living world (LivingWorld: traffic, pedestrians, police, heat
+## HUD, LAN play). Add as a child of the session.
 
 var session: MapSession
 var garage: Garage
@@ -9,6 +11,12 @@ var garage_menu: GarageMenu
 var scorer: StuntScorer
 var stunt_hud: StuntHud
 var rider: RiderRig
+## Traffic, pedestrians, police + heat (null on maps without a road graph).
+var living: LivingWorld
+## The player's handling mode (Realistic / Arcade): applies it to the bike.
+var handling: HandlingControl
+## Top-right session scoreboard (best banked combo per player).
+var scoreboard: ScoreboardHud
 
 var _garage_dirty := false
 
@@ -52,6 +60,18 @@ func _ready() -> void:
 	layer.add_child(stunt_hud)
 	stunt_hud.set_scorer(scorer)
 
+	handling = HandlingControl.new()
+	handling.name = "HandlingControl"
+	add_child(handling)
+	handling.setup(bike, scorer, session.hud)
+	garage_menu.handling = handling
+
+	scoreboard = ScoreboardHud.new()
+	scoreboard.name = "ScoreboardHud"
+	layer.add_child(scoreboard)
+	scoreboard.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	scoreboard.bind_offline(scorer, handling, String(session.map_def.id) if session.map_def != null else "")
+
 	session.bike_reset.connect(func(_xf: Transform3D) -> void:
 		if rider != null:
 			rider.recover())
@@ -59,11 +79,29 @@ func _ready() -> void:
 	# The garage's bike differs from the one the session spawned with.
 	session.spawn_transform = session._spawn_on_ground(session._pick_spawn())
 	session.reset_bike(session.spawn_transform)
+	_start_living_world()
+
+
+# The living city (docs/INTEGRATION.md). Maps without sim data stay as they were.
+func _start_living_world() -> void:
+	if session.map_def == null or not SimMapData.has_source(session.map_def) or OS.get_cmdline_user_args().has("--no-sim"):
+		return
+	living = LivingWorld.new()
+	living.name = "LivingWorld"
+	add_child(living)
+	living.handling = handling
+	living.scoreboard = scoreboard
+	if not living.start(session, scorer, rider, garage):
+		push_warning("MapGameplay: no living world on '%s': %s" % [session.map_def.id, living.note])
+		living.queue_free()
+		living = null
 
 
 func _input(event: InputEvent) -> void:
 	if garage == null:
 		return
+	if event is InputEventJoypadButton and Input.is_joy_button_pressed(event.device, JOY_BUTTON_RIGHT_STICK):
+		return                                  # R3 combos (handling, LAN menu, overlay) are not "next bike"
 	if event.is_action_pressed(&"next_bike"):
 		get_viewport().set_input_as_handled()   # the session would cycle raw presets
 		var owned := garage.get_owned_bikes()
@@ -86,6 +124,7 @@ func _on_garage_closed() -> void:
 func _refit_bike() -> void:
 	_garage_dirty = false
 	garage.apply_to_bike(session.bike)
+	handling.reapply()
 	_refresh_hud()
 	rider.rebuild_mounts()
 	_apply_dirt_materials()

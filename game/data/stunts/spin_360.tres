@@ -1,0 +1,19 @@
+[gd_resource type="Resource" script_class="StuntDefinition" format=3]
+
+[ext_resource type="Script" path="res://stunts/stunt_definition.gd" id="1_3iomj"]
+
+[resource]
+script = ExtResource("1_3iomj")
+id = &"spin_360"
+display_name = "360 Spin"
+order = 14
+tier = 4
+category = &"air"
+difficulty = 8
+base_xp = 600.0
+base_cash = 240.0
+requirement = "Full 360 deg yaw, landed within 20 deg of the travel vector"
+params = {
+"landing_tolerance_deg": 20.0,
+"yaw_min_deg": 340.0
+}

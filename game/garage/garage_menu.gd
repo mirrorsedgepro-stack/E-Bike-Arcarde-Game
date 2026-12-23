@@ -38,6 +38,9 @@ const TAB_BIKES := 0
 
 ## Leave null to use the node in group "garage".
 var garage: Garage
+## Optional: the scene's HandlingControl. With it the menu shows the handling
+## mode (Realistic / Arcade) and H / pad Y switches it; applied at once.
+var handling: HandlingControl
 
 var _is_open := false
 var _tab := TAB_BIKES
@@ -147,6 +150,11 @@ func _input(event: InputEvent) -> void:
 		_switch_tab(1)
 	elif _is_sell_event(event):
 		_sell_focused()
+	elif _is_handling_event(event) and handling != null:
+		handling.set_mode((handling.mode + 1) % HandlingMode.COUNT, false)
+		_refresh_header()
+		_set_message("Handling: %s - %s" % [HandlingMode.title(handling.mode),
+				HandlingMode.DESCRIPTIONS[handling.mode]], COL_TEXT)
 	else:
 		handled = false
 	if handled:
@@ -171,6 +179,21 @@ static func _is_sell_event(event: InputEvent) -> bool:
 	if event is InputEventKey:
 		return event.physical_keycode == KEY_DELETE or event.physical_keycode == KEY_X
 	return false
+
+
+static func _is_handling_event(event: InputEvent) -> bool:
+	if event is InputEventJoypadButton:
+		return event.button_index == JOY_BUTTON_Y
+	if event is InputEventKey:
+		return event.physical_keycode == KEY_H
+	return false
+
+
+func _refresh_header() -> void:
+	var text := "IN THE STAND:  %s" % garage.catalog.bike(garage.get_active_bike_id()).get("name", "-")
+	if handling != null:
+		text += "        HANDLING:  %s  (H / Y)" % HandlingMode.title(handling.mode).to_upper()
+	_bike_label.text = text
 
 
 func _switch_tab(direction: int) -> void:
@@ -198,7 +221,7 @@ func _do_queued_refresh() -> void:
 
 func _refresh() -> void:
 	var active := garage.get_active_bike_id()
-	_bike_label.text = "IN THE STAND:  %s" % garage.catalog.bike(active).get("name", "-")
+	_refresh_header()
 	for i in _tab_buttons.size():
 		_style_tab(_tab_buttons[i], i == _tab)
 	for child in _list.get_children():
@@ -211,6 +234,8 @@ func _refresh() -> void:
 		_fill_parts(PartData.CATEGORIES[_tab - 1], active)
 	_hints.text = ("A  Buy / Ride      X  Sell      LB RB  Tab      B  Close" if _tab == TAB_BIKES
 			else "A  Buy / Fit / Remove      X  Sell      LB RB  Tab      B  Close")
+	if handling != null:
+		_hints.text += "      Y / H  Handling"
 	if _rows.is_empty():
 		_show_empty_detail()
 		return
@@ -245,8 +270,13 @@ func _fill_bikes() -> void:
 		elif garage.owns_bike(id):
 			tag = "OWNED"
 			colour = COL_BAR
-		elif not garage.can_buy_bike(id).ok:
-			colour = COL_BAD
+		else:
+			var check := garage.can_buy_bike(id)
+			if check.code == &"level":
+				tag = "LV %d  %s" % [garage.required_level_for_bike(id), tag]
+				colour = COL_LOCK
+			elif not check.ok:
+				colour = COL_BAD
 		_add_row({"kind": &"bike", "id": id}, def.name, tag, colour)
 
 
@@ -272,7 +302,10 @@ func _fill_parts(category: Dictionary, bike_id: StringName) -> void:
 					tag = "OWNED"
 					colour = COL_BAR
 				&"locked":
-					tag = "LOCKED  " + tag
+					if garage.can_buy_part(bike_id, pid).code == &"level":
+						tag = "LV %d  %s" % [garage.required_level_for_part(pid), tag]
+					else:
+						tag = "LOCKED  " + tag
 					colour = COL_LOCK
 				_:
 					if not garage.can_buy_part(bike_id, pid).ok:
@@ -358,9 +391,12 @@ func _show_detail(index: int) -> void:
 					_detail_price.text += "      sells for $%s" % money(garage.bike_sell_value(row.id))
 			else:
 				_detail_price.text = "$%s  -  A to buy" % money(int(def.price))
+				var need := garage.required_level_for_bike(row.id)
+				if need > 1:
+					_detail_price.text += "      rider level %d" % need
 				var check := garage.can_buy_bike(row.id)
 				if not check.ok:
-					_set_reason(check.reason, COL_BAD)
+					_set_reason(check.reason, COL_LOCK if check.code == &"level" else COL_BAD)
 			# Compare against the bike in the stand.
 			if row.id == active:
 				_stats.set_rows(_stat_rows(stats, stats))
@@ -409,6 +445,9 @@ func _show_detail(index: int) -> void:
 						_set_reason(preview.reason, COL_LOCK)
 				_:
 					_detail_price.text = "$%s  -  A to buy and fit" % money(int(p.price))
+					var need := garage.required_level_for_part(row.id)
+					if need > 1:
+						_detail_price.text += "      rider level %d" % need
 					_stats.set_rows(_stat_rows(preview.before, preview.after))
 					var check := garage.can_buy_part(active, row.id)
 					if not check.ok:

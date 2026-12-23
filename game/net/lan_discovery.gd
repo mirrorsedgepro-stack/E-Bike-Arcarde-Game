@@ -13,7 +13,9 @@ extends RefCounted
 ##   6  u16 game port         8  u8 players              9  u8 max players
 ##   10 u8 flags (bit0 full)  11 u8 weather              12 u16 time of day (minutes)
 ##   14 u32 nonce (probe echo / server instance id)
+##   10 u8 flags: bit1 = lobby (no map loaded, the first player chooses)
 ##   18 str8 game version (<= 16 bytes)   then str8 server name (<= 32 bytes)
+##   then str8 map id (<= 32 bytes; "" = lobby or no map). At most 102 bytes.
 ## Nothing in a beacon is trusted: it only fills a list the user picks from.
 
 const MAGIC := 0x444B4245          ## "EBKD"
@@ -23,13 +25,15 @@ const KIND_PROBE_REPLY := 2
 const MIN_SIZE := 20
 const MAX_SIZE := 128
 const FLAG_FULL := 1
+const FLAG_LOBBY := 2
 
 const SKIP_IFACE_PREFIXES: Array[String] = ["lo", "docker", "veth", "br-", "virbr", "tailscale", "wg", "tun", "tap", "zt",
 		"pterodactyl", "cni", "flannel", "podman", "lxc", "lxd", "vnet", "cali", "kube"]
 
 
 static func encode(kind: int, game_port: int, players: int, max_players: int, weather: int,
-		time_of_day_s: float, nonce: int, game_version: String, name: String) -> PackedByteArray:
+		time_of_day_s: float, nonce: int, game_version: String, name: String, map_id: String = "",
+		lobby: bool = false) -> PackedByteArray:
 	var w := StreamPeerBuffer.new()
 	w.big_endian = false
 	w.put_u32(MAGIC)
@@ -38,7 +42,7 @@ static func encode(kind: int, game_port: int, players: int, max_players: int, we
 	w.put_u16(game_port)
 	w.put_u8(clampi(players, 0, 255))
 	w.put_u8(clampi(max_players, 0, 255))
-	w.put_u8(FLAG_FULL if players >= max_players else 0)
+	w.put_u8((FLAG_FULL if players >= max_players else 0) | (FLAG_LOBBY if lobby else 0))
 	w.put_u8(weather & 0xFF)
 	w.put_u16(clampi(int(time_of_day_s / 60.0), 0, 1439))
 	w.put_u32(nonce & 0xFFFFFFFF)
@@ -48,6 +52,9 @@ static func encode(kind: int, game_port: int, players: int, max_players: int, we
 	var n := NetMessages.clamp_utf8(name, NetProtocol.MAX_SERVER_NAME_BYTES)
 	w.put_u8(n.size())
 	w.put_data(n)
+	var m := NetMessages.clamp_utf8(map_id, NetProtocol.MAX_MAP_ID_BYTES)
+	w.put_u8(m.size())
+	w.put_data(m)
 	return w.data_array
 
 
@@ -63,6 +70,7 @@ static func decode(buf: PackedByteArray) -> Dictionary:
 		"flags": r.u8(), "weather": r.u8(), "time_min": r.u16(), "nonce": r.u32(),
 		"game_version": NetReader.sanitize(r.str8(NetProtocol.MAX_VERSION_BYTES), NetProtocol.MAX_VERSION_BYTES),
 		"name": NetReader.sanitize(r.str8(NetProtocol.MAX_SERVER_NAME_BYTES), NetProtocol.MAX_SERVER_NAME_BYTES),
+		"map": NetReader.sanitize(r.str8(NetProtocol.MAX_MAP_ID_BYTES), NetProtocol.MAX_MAP_ID_BYTES),
 	}
 	if not r.ok or not r.at_end() or d.kind > KIND_PROBE_REPLY or d.time_min > 1439 or d.port == 0 and d.kind != KIND_PROBE:
 		return {}
@@ -203,6 +211,8 @@ class Broadcaster:
 	var max_players := 8
 	var weather := 0
 	var time_of_day_s := 43200.0
+	var map_id := ""                       ## map the server runs ("" with `lobby` = waiting for a choice)
+	var lobby := false
 	var targets := PackedStringArray()     ## explicit destinations; empty = auto
 	var filter := LanFilter.new()
 	var sent := 0
@@ -240,7 +250,7 @@ class Broadcaster:
 		if _timer <= 0.0:
 			_timer = interval_s
 			var pkt := LanDiscovery.encode(LanDiscovery.KIND_BEACON, game_port, players, max_players,
-					weather, time_of_day_s, _instance, game_version, server_name)
+					weather, time_of_day_s, _instance, game_version, server_name, map_id, lobby)
 			for t: String in _resolved:
 				_udp.set_dest_address(t, port)
 				last_error = _udp.put_packet(pkt)
@@ -257,7 +267,7 @@ class Broadcaster:
 				continue
 			_udp.set_dest_address(ip, src_port)
 			_udp.put_packet(LanDiscovery.encode(LanDiscovery.KIND_PROBE_REPLY, game_port, players,
-					max_players, weather, time_of_day_s, d.nonce, game_version, server_name))
+					max_players, weather, time_of_day_s, d.nonce, game_version, server_name, map_id, lobby))
 			probes_answered += 1
 
 	func _resolve() -> void:
@@ -352,7 +362,7 @@ class Listener:
 		var is_new := not servers.has(key)
 		var s: Dictionary = servers.get(key, {"ping_ms": -1})
 		var changed: bool = is_new or s.get("players") != d.players or s.get("name") != d.name \
-				or s.get("weather") != d.weather
+				or s.get("weather") != d.weather or s.get("map") != d.map
 		s["name"] = d.name
 		s["ip"] = clean_ip
 		s["port"] = d.port
@@ -364,6 +374,8 @@ class Listener:
 		s["proto"] = d.proto
 		s["compatible"] = d.proto == NetProtocol.PROTOCOL_VERSION
 		s["full"] = (d.flags & LanDiscovery.FLAG_FULL) != 0
+		s["map"] = d.map
+		s["lobby"] = (d.flags & LanDiscovery.FLAG_LOBBY) != 0
 		s["last_seen_ms"] = now
 		if d.kind == LanDiscovery.KIND_PROBE_REPLY:
 			var rtt: int = (now - int(d.nonce)) & 0xFFFFFFFF

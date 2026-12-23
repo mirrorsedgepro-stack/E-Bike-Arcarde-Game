@@ -1,0 +1,19 @@
+[gd_resource type="Resource" script_class="StuntDefinition" format=3]
+
+[ext_resource type="Script" path="res://stunts/stunt_definition.gd" id="1_vyohs"]
+
+[resource]
+script = ExtResource("1_vyohs")
+id = &"combo_finisher"
+display_name = "Combo Finisher"
+order = 17
+tier = 5
+category = &"hybrid"
+difficulty = 10
+base_xp = 1200.0
+base_cash = 500.0
+requirement = "3+ distinct categories chained inside the 2.5 s combo window, zero bails"
+params = {
+"extra_per_category": 0.25,
+"min_categories": 3
+}

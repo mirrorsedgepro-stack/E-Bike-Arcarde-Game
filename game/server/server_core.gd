@@ -35,6 +35,9 @@ class Session:
 	var name := ""
 	var bike_id := ""
 	var spec_json := ""
+	var mode := 0                      ## handling mode (P.MODE_REALISTIC / P.MODE_ARCADE)
+	var best_score := 0                ## best banked combo since the current map was loaded
+	var join_seq := 0                  ## join order (the next map picker is the longest-connected player)
 	# last validated bike state (global coordinates)
 	var has_state := false
 	var gx := 0.0
@@ -51,6 +54,7 @@ class Session:
 	var record := PackedByteArray()    ## relay record [id][age][body]
 	var record_tick := -1
 	var last_teleport_ms := -100000
+	var sim_state: Dictionary = {}     ## WorldSim player state (speed, wheelie, airborne, crashed ...)
 	# interest
 	var observer: InterestManager.Observer
 	var rel_players: Array[Session] = []
@@ -88,6 +92,20 @@ var pursuit := PursuitState.new()
 var world := WorldState.new()
 var gates := TimingGates.new()
 var boards := Leaderboards.new()
+## Living world (traffic, pedestrians, police + heat) when a map with a road
+## graph is configured (`map`, `sim_bundle`); null = demo cars only.
+var sim: WorldSim
+var map_id := ""
+## Map selection (docs/NETWORK.md 12a). `map_select=first_player`: the server
+## boots in MAP_LOBBY with nothing loaded; the first player to join (the
+## picker) chooses one of `map_list`; an empty server returns to the lobby
+## after `lobby_grace_s`. `fixed`: MAP_LOADED from the start, as configured.
+var map_state := P.MAP_LOADED
+var map_list := PackedStringArray()    ## map ids this server can run right now
+var default_map := ""                  ## highlighted in the picker (cfg `map` when it is in the list)
+var picker_id := 0                     ## lobby: player id allowed to send MAP_SELECT (0 = nobody connected)
+var first_player_mode := false
+var stat_maps_loaded := 0
 
 var now_ms := 0
 var tick_count := 0
@@ -115,6 +133,10 @@ var _interest_timer := 0.0
 var _npc_accum := 0.0
 var _radar_timer := 0.0
 var _heat_dirty: Dictionary = {}
+var _heat_last: Dictionary = {}        ## player id -> heat in the last MSG_HEAT
+var _heat_outcome: Dictionary = {}     ## player id -> { outcome, cash, mult, fine } until sent
+var _heat_view: Dictionary = {}
+var _heat_refresh := 0.0
 var _active_sent := PackedInt32Array()
 var _npc_players: Array = []
 var _positions: Dictionary = {}
@@ -124,6 +146,9 @@ var _inprocess := false
 ## connecting from it is on this machine (loopback is not served then).
 var local_address := ""
 var _far_div := 2
+var _empty_s := 0.0                    ## how long a loaded first_player server has had no players
+var _join_counter := 0
+var _score_rows: Array = []
 
 
 func _init(p_cfg: ServerConfig, p_transport: Object) -> void:
@@ -134,6 +159,29 @@ func _init(p_cfg: ServerConfig, p_transport: Object) -> void:
 	world.time_of_day = cfg.f("time_of_day")
 	world.day_rate = cfg.f("day_rate")
 	world.set_weather(cfg.i("weather"))
+	_inprocess = cfg.s("npc_mode") == "inprocess"
+	_far_div = cfg.i("npc_far_divisor")
+	_configure_world()
+	# The lobby needs the sim in this process: an agent worker (npc_mode=agent)
+	# or npc_mode=off keeps the configured map.
+	first_player_mode = _inprocess and cfg.s("map_select") == "first_player"
+	if first_player_mode:
+		map_list = SimMapData.server_map_ids(cfg.s("map"), cfg.s("sim_bundle"))
+		default_map = cfg.s("map") if map_list.has(cfg.s("map")) else (map_list[0] if not map_list.is_empty() else "")
+		map_state = P.MAP_LOBBY
+		ServerLog.info("lobby_ready", {"maps": ",".join(map_list), "default": default_map,
+				"grace_s": cfg.f("lobby_grace_s")})
+	elif _inprocess:
+		_setup_population()
+		if not map_id.is_empty():
+			map_list.append(map_id)
+			default_map = map_id
+	gates.max_speed = cfg.f("max_speed")
+
+
+# Settings of the current (empty) NpcWorld / PursuitState pair. Called once at
+# start and again whenever the map is unloaded and both are replaced.
+func _configure_world() -> void:
 	npc_world.world_seed = cfg.i("world_seed")
 	npc_world.per_chunk_cap = cfg.i("npc_per_chunk")
 	npc_world.global_cap = cfg.i("npc_global_cap")
@@ -143,14 +191,87 @@ func _init(p_cfg: ServerConfig, p_transport: Object) -> void:
 	npc_world.interest = interest
 	npc_world.pursuit = pursuit
 	npc_world.world_state = world
-	_inprocess = cfg.s("npc_mode") == "inprocess"
-	_far_div = cfg.i("npc_far_divisor")
-	if _inprocess:
-		# Demo population. Phase 3 registers traffic / pedestrian / police types here.
-		npc_world.register_type(P.NPC_CAR, func() -> NpcAgent: return NpcDemoCar.new(), cfg.i("npc_per_chunk"))
-	gates.max_speed = cfg.f("max_speed")
 	pursuit.heat_changed.connect(func(pid: int) -> void: _heat_dirty[pid] = true)
 	pursuit.group_changed.connect(_on_group_changed)
+
+
+# Living world when the configured map has a road graph on this machine,
+# otherwise the demo cars (docs/INTEGRATION.md). map_select=fixed only.
+func _setup_population() -> void:
+	var want := cfg.s("map")
+	if not want.is_empty():
+		if _start_sim(want):
+			return
+		ServerLog.warn("sim_unavailable", {"map": want, "bundle": cfg.s("sim_bundle"),
+				"hint": "export it with sim/export_sim_bundle.gd; running the demo population"})
+	npc_world.register_type(P.NPC_CAR, func() -> NpcAgent: return NpcDemoCar.new(), cfg.i("npc_per_chunk"))
+
+
+# Builds the WorldSim of `want` into the current (empty) NpcWorld. False when
+# this machine has no usable sim data for it; nothing is changed then.
+func _start_sim(want: String) -> bool:
+	var data := SimMapData.for_server(want, cfg.s("sim_bundle") if want == cfg.s("map") else "")
+	if data == null:
+		return false
+	data.config.detect_contacts = true
+	var w := WorldSim.new()
+	if not w.setup(data, cfg.i("world_seed"), npc_world, pursuit):
+		return false
+	sim = w
+	map_id = want
+	stat_maps_loaded += 1
+	sim.heat.escaped.connect(_on_sim_escaped)
+	sim.heat.busted.connect(_on_sim_busted)
+	ServerLog.info("sim_ready", {"map": want, "source": data.source, "lanes": data.graph.edge_count(),
+			"traffic": sim.config.cars + sim.config.vans + sim.config.buses,
+			"pedestrians": sim.config.pedestrians, "police": sim.config.police,
+			"safehouses": data.safehouses.size()})
+	return true
+
+
+# Back to the lobby: the sim and everything it populated are dropped, the next
+# player to join picks again. Only called while no player is connected.
+func _unload_map(reason: String) -> void:
+	var old := map_id
+	if sim != null:
+		sim.heat.escaped.disconnect(_on_sim_escaped)
+		sim.heat.busted.disconnect(_on_sim_busted)
+	npc_world.ctx = null
+	sim = null
+	map_id = ""
+	map_state = P.MAP_LOBBY
+	picker_id = 0
+	_empty_s = 0.0
+	interest = InterestManager.new()
+	npc_world = NpcWorld.new()
+	pursuit = PursuitState.new()
+	_configure_world()
+	_active_sent = PackedInt32Array()
+	_npc_players.clear()
+	_positions.clear()
+	_heat_dirty.clear()
+	_heat_last.clear()
+	_heat_outcome.clear()
+	ServerLog.info("map_unloaded", {"map": old, "reason": reason})
+
+
+## True while the server waits for a player to choose the map.
+func in_lobby() -> bool:
+	return map_state == P.MAP_LOBBY
+
+
+func _map_info() -> Dictionary:
+	return {"state": map_state, "picker": picker_id if map_state == P.MAP_LOBBY else 0,
+		"default": default_map, "maps": map_list}
+
+
+# Lobby: the longest-connected player chooses. 0 when nobody is there.
+func _next_picker() -> int:
+	var best: Session = null
+	for o: Session in players.values():
+		if o.role == P.ROLE_PLAYER and (best == null or o.join_seq < best.join_seq):
+			best = o
+	return best.player_id if best != null else 0
 
 
 func player_count() -> int:
@@ -207,11 +328,23 @@ func _drop_player(s: Session, reason: int) -> void:
 	pursuit.remove_player(s.player_id)
 	gates.remove_player(s.player_id)
 	_heat_dirty.erase(s.player_id)
+	_heat_last.erase(s.player_id)
+	_heat_outcome.erase(s.player_id)
+	if sim != null:
+		sim.remove_player(s.player_id)
 	if s.role == P.ROLE_AGENT:
 		npc_world.remove_owner(s.player_id)
 	for o: Session in players.values():
 		o.rel_players.erase(s)
 	_broadcast(NetMessages.encode_player_leave(s.player_id, reason), P.CH_EVENT)
+	if s.role == P.ROLE_PLAYER:
+		# The picker left before choosing: the next player gets the picker.
+		if map_state == P.MAP_LOBBY and s.player_id == picker_id:
+			picker_id = _next_picker()
+			if picker_id != 0:
+				_broadcast(NetMessages.encode_map_changed(P.MAP_LOBBY, "", picker_id), P.CH_EVENT)
+			ServerLog.info("map_picker", {"id": picker_id, "reason": "previous picker left"})
+		_broadcast_scoreboard()
 	ServerLog.info("player_left", {"id": s.player_id, "name": s.name, "role": s.role,
 			"players": player_count()})
 
@@ -301,6 +434,10 @@ func packet(peer_id: int, data: PackedByteArray) -> void:
 			_on_gate(s, data)
 		P.MSG_CHAT:
 			_on_chat(s, data)
+		P.MSG_MAP_SELECT:
+			_on_map_select(s, data)
+		P.MSG_PLAYER_MODE:
+			_on_player_mode(s, data)
 		_:
 			_malformed(s, "type_%d" % type)
 
@@ -364,15 +501,21 @@ func _on_hello(s: Session, data: PackedByteArray) -> void:
 	s.name = _unique_name(h.name if not (h.name as String).is_empty() else "Rider %d" % pid)
 	s.bike_id = h.bike_id
 	s.spec_json = h.spec_json if not NetMessages.spec_from_json(h.spec_json).is_empty() else ""
+	s.mode = h.mode
+	_join_counter += 1
+	s.join_seq = _join_counter
 	s.state = ST_READY
 	s.record.resize(P.BIKE_RECORD_PREFIX)
+	if map_state == P.MAP_LOBBY and s.role == P.ROLE_PLAYER and picker_id == 0:
+		picker_id = pid
+		ServerLog.info("map_picker", {"id": pid, "name": s.name, "reason": "first player in the lobby"})
 
 	var roster: Array = []
 	for o: Session in players.values():
 		roster.append(_roster_entry(o))
 	players[pid] = s
 	_send(s, NetMessages.encode_welcome(pid, cfg.i("max_players"), cfg.i("tick_hz"), cfg.i("npc_hz"),
-			cfg.i("world_seed"), now_ms, cfg.s("name"), P.game_version(), world.to_dict(), roster),
+			cfg.i("world_seed"), now_ms, cfg.s("name"), P.game_version(), world.to_dict(), roster, map_id, _map_info()),
 			P.CH_EVENT, true)
 	# Everyone else's loadout to the newcomer, the newcomer's to everyone else.
 	for o: Session in players.values():
@@ -392,7 +535,11 @@ func _on_hello(s: Session, data: PackedByteArray) -> void:
 	if s.role == P.ROLE_AGENT:
 		s.observer = interest.add_observer(pid, 0.0, 0.0, true, false)
 		_send_agent_chunks(s)
+	else:
+		_empty_s = 0.0
+		_broadcast_scoreboard()
 	ServerLog.info("player_joined", {"id": pid, "name": s.name, "role": s.role, "addr": s.address,
+			"mode": P.MODE_NAMES[s.mode], "map": map_id, "lobby": map_state == P.MAP_LOBBY,
 			"bike": s.bike_id, "spec_bytes": s.spec_json.length(), "players": player_count()})
 
 
@@ -420,7 +567,7 @@ func _unique_name(want: String) -> String:
 
 func _roster_entry(s: Session) -> Dictionary:
 	return {"id": s.player_id, "role": s.role, "heat": pursuit.get_heat(s.player_id),
-		"spec_hash": NetMessages.spec_hash(s.spec_json), "name": s.name, "bike_id": s.bike_id}
+		"spec_hash": NetMessages.spec_hash(s.spec_json), "name": s.name, "bike_id": s.bike_id, "mode": s.mode}
 
 
 # ----------------------------------------------------------- BIKE_STATE -----
@@ -487,6 +634,8 @@ func _on_bike_state(s: Session, data: PackedByteArray) -> void:
 	s.consecutive_violations = 0
 	if teleport:
 		s.last_teleport_ms = now_ms
+	if sim != null:
+		_feed_sim_state(s, snap.flags, speed, Vector3(gx, gy, gz))
 	s.gx = gx
 	s.gy = gy
 	s.gz = gz
@@ -509,6 +658,21 @@ func _on_bike_state(s: Session, data: PackedByteArray) -> void:
 		_interest_timer = 0.0          # recompute relevance on the next tick
 		ServerLog.info("player_spawned", {"id": s.player_id, "chunk": s.chunk,
 				"cx": s.chunk & 15, "cz": s.chunk >> 4})
+
+
+# What the police and pedestrians may know about a rider, from the snapshot
+# flags (the server has no bike telemetry): wheelie = rear wheel down, front
+# up, moving. A crash is forwarded once, on the rising edge.
+func _feed_sim_state(s: Session, flags: int, speed: float, pos: Vector3) -> void:
+	var st := s.sim_state
+	var airborne := (flags & P.BF_AIRBORNE) != 0
+	var crashed := (flags & (P.BF_CRASHED | P.BF_RAGDOLL)) != 0
+	st[&"speed"] = speed
+	st[&"airborne"] = airborne
+	st[&"wheelie"] = not airborne and speed > 3.0 and (flags & P.BF_REAR_GROUNDED) != 0 and (flags & P.BF_FRONT_GROUNDED) == 0
+	if crashed and not bool(st.get(&"crashed", false)) and s.has_state:
+		sim.report_event(&"crash", s.player_id, pos, {"intensity": clampf(s.speed / 15.0, 0.3, 1.0)})
+	st[&"crashed"] = crashed
 
 
 # ------------------------------------------------------- reliable events ----
@@ -546,11 +710,19 @@ func _on_combo(s: Session, data: PackedByteArray) -> void:
 		stat_violations += 1
 		ServerLog.warn("combo_rejected", {"id": s.player_id, "score": d.score, "mult": d.multiplier})
 		return
+	if sim != null and s.has_state:
+		sim.report_event(&"stunt", s.player_id, Vector3(s.gx, s.gy, s.gz), {"points": score})
 	boards.add("total_score", s.name, score)
 	_broadcast(NetMessages.encode_leaderboard("total_score", boards.top("total_score", P.MAX_LEADERBOARD_ENTRIES)), P.CH_EVENT)
 	if boards.submit("best_combo", s.name, score):
 		_broadcast(NetMessages.encode_leaderboard("best_combo", boards.top("best_combo", P.MAX_LEADERBOARD_ENTRIES)), P.CH_EVENT)
-	ServerLog.info("combo_banked", {"id": s.player_id, "name": s.name, "score": score})
+	# Session scoreboard: best single banked combo since this map was loaded.
+	var improved := score > s.best_score
+	if improved:
+		s.best_score = score
+		_broadcast_scoreboard()
+	ServerLog.info("combo_banked", {"id": s.player_id, "name": s.name, "score": score,
+			"stunts": d.stunts, "duration_s": d.duration_s, "mode": P.MODE_NAMES[int(d.mode)], "session_best": s.best_score, "improved": improved})
 
 
 func _on_gate(s: Session, data: PackedByteArray) -> void:
@@ -573,7 +745,7 @@ func _on_gate(s: Session, data: PackedByteArray) -> void:
 		return
 	var best := 0
 	if res == TimingGates.Result.LAP:
-		var board := "lap:%d" % d.venue
+		var board := lap_board(d.venue, s.mode)
 		if boards.submit(board, s.name, gates.out_time_ms):
 			_broadcast(NetMessages.encode_leaderboard(board, boards.top(board, P.MAX_LEADERBOARD_ENTRIES)), P.CH_EVENT)
 		best = boards.get_value(board, s.name)
@@ -581,6 +753,93 @@ func _on_gate(s: Session, data: PackedByteArray) -> void:
 			gates.out_time_ms, best, gates.out_reason), P.CH_EVENT)
 	ServerLog.info("race_event", {"id": s.player_id, "kind": kind, "venue": d.venue, "gate": d.gate,
 			"lap": gates.out_lap, "ms": gates.out_time_ms, "reason": gates.out_reason})
+
+
+## Lap board of a venue for one handling mode. Realistic keeps the name the
+## boards always had ("lap:<venue>": existing rows are realistic laps), arcade
+## laps go to "lap:<venue>:arcade" and never displace them.
+static func lap_board(venue: int, mode: int) -> String:
+	return "lap:%d" % venue if mode == P.MODE_REALISTIC else "lap:%d:%s" % [venue, P.MODE_NAMES[mode]]
+
+
+# ------------------------------------------------- map selection / modes ----
+
+func _on_map_select(s: Session, data: PackedByteArray) -> void:
+	if not s.lim_event.allow(now_ms):
+		_limited(s)
+		return
+	var d := NetMessages.decode_map_select(data)
+	if d.is_empty():
+		_malformed(s, "map_select")
+		return
+	var want: String = d.map_id
+	var why := ""
+	if s.role != P.ROLE_PLAYER:
+		why = "not a player"
+	elif not first_player_mode or map_state != P.MAP_LOBBY:
+		why = "the map is already chosen"
+	elif s.player_id != picker_id:
+		why = "another player is choosing the map"
+	elif not map_list.has(want):
+		why = "this server does not offer that map"
+	if why.is_empty():
+		var t0 := Time.get_ticks_msec()
+		if _start_sim(want):
+			map_state = P.MAP_LOADED
+			_empty_s = 0.0
+			_active_sent = PackedInt32Array()      # activate the chunks around the riders on the next interest pass
+			_interest_timer = 0.0
+			_reset_scores()
+			_broadcast(NetMessages.encode_map_changed(P.MAP_LOADED, map_id, s.player_id), P.CH_EVENT)
+			_broadcast_scoreboard()
+			ServerLog.info("map_selected", {"map": map_id, "by": s.player_id, "name": s.name,
+					"load_ms": Time.get_ticks_msec() - t0, "players": player_count()})
+			return
+		why = "the map data could not be loaded"
+		map_list.remove_at(map_list.find(want))
+	stat_violations += 1
+	ServerLog.warn("map_select_rejected", {"id": s.player_id, "name": s.name, "map": want, "reason": why})
+	_send(s, NetMessages.encode_notice(P.NOTICE_INFO, "Map selection refused: " + why), P.CH_EVENT, true)
+
+
+func _on_player_mode(s: Session, data: PackedByteArray) -> void:
+	if not s.lim_event.allow(now_ms):
+		_limited(s)
+		return
+	var d := NetMessages.decode_player_mode_c2s(data)
+	if d.is_empty() or s.role != P.ROLE_PLAYER:
+		_malformed(s, "player_mode")
+		return
+	if s.mode == int(d.mode):
+		return
+	s.mode = d.mode
+	_broadcast(NetMessages.encode_player_mode_relay(s.player_id, s.mode), P.CH_EVENT)
+	_broadcast_scoreboard()
+	ServerLog.info("player_mode", {"id": s.player_id, "name": s.name, "mode": P.MODE_NAMES[s.mode]})
+
+
+# -------------------------------------------------------- session scores ----
+
+## [{ id, name, mode, best }] of every connected player, best first (ties: id).
+func scoreboard() -> Array:
+	var rows: Array = []
+	for o: Session in players.values():
+		if o.role == P.ROLE_PLAYER:
+			rows.append({"id": o.player_id, "name": o.name, "mode": o.mode, "best": o.best_score})
+	rows.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:
+		return a.best > b.best if a.best != b.best else a.id < b.id)
+	return rows
+
+
+func _broadcast_scoreboard() -> void:
+	if players.is_empty():
+		return
+	_broadcast(NetMessages.encode_scoreboard(scoreboard()), P.CH_EVENT)
+
+
+func _reset_scores() -> void:
+	for o: Session in players.values():
+		o.best_score = 0
 
 
 func _on_chat(s: Session, data: PackedByteArray) -> void:
@@ -658,6 +917,15 @@ func tick(dt: float, p_now_ms: int) -> void:
 		if s.state == ST_PENDING and now_ms - s.connected_ms > hello_ms:
 			_reject(s, P.REJECT_TIMEOUT)
 
+	# An empty server gives its map back after the grace period.
+	if first_player_mode and map_state == P.MAP_LOADED:
+		if player_count() > 0:
+			_empty_s = 0.0
+		else:
+			_empty_s += dt
+			if _empty_s >= cfg.f("lobby_grace_s"):
+				_unload_map("empty for %.0f s" % _empty_s)
+
 	world.tick(dt)
 	if world.dirty:
 		world.mark_sent()
@@ -676,6 +944,13 @@ func tick(dt: float, p_now_ms: int) -> void:
 		_npc_accum = minf(_npc_accum - npc_dt, npc_dt)
 		npc_tick = true
 		npc_world.players = _npc_players
+		if sim != null:
+			sim.time_of_day = world.time_of_day / 3600.0
+			sim.wetness = world.wetness
+			for s: Session in players.values():
+				if s.role == P.ROLE_PLAYER and s.has_state:
+					sim.set_player(s.player_id, Vector3(s.gx, s.gy, s.gz), s.vel, s.sim_state)
+			sim.pre_tick(npc_dt, now_ms)
 		npc_world.tick(npc_dt, now_ms)
 
 	_radar_timer -= dt
@@ -696,6 +971,15 @@ func tick(dt: float, p_now_ms: int) -> void:
 			ServerLog.info("heat_changed", {"id": pid, "heat": pursuit.get_heat(pid),
 					"group": pursuit.get_group_id(pid)})
 	_heat_dirty.clear()
+	# While a pursuit runs its owner gets the timers at 2 Hz (the client runs
+	# the clocks in between); everyone else only hears about changes.
+	_heat_refresh -= dt
+	if _heat_refresh <= 0.0:
+		_heat_refresh = 0.5
+		if sim != null:
+			for s: Session in players.values():
+				if s.role == P.ROLE_PLAYER and pursuit.get_heat(s.player_id) > 0:
+					_send(s, _heat_message(s.player_id), P.CH_EVENT, true)
 
 
 func _update_interest(dt: float) -> void:
@@ -798,6 +1082,10 @@ func _send_npcs(s: Session) -> void:
 	for a: NpcAgent in s.rel_npcs:
 		if not a.awake:
 			continue
+		# Idle slots (dormant traffic, ABSENT pedestrians) are never drawn: the
+		# change to idle goes out once, no keyframes after that.
+		if a.changed_tick < t - div and NpcWorld.is_idle_slot(a.record[2] & P.NPC_TYPE_MASK, a.record[18]):
+			continue
 		if a.record[4] == anchor or div <= 1:
 			if a.changed_tick < t and ((t + a.id) % key) != 0 and not (any_force and force.has(a.id)):
 				continue
@@ -852,9 +1140,42 @@ func _send_radar(s: Session) -> void:
 func _heat_message(pid: int) -> PackedByteArray:
 	var gid := pursuit.get_group_id(pid)
 	var g := pursuit.get_group(gid)
+	var heat := pursuit.get_heat(pid)
+	# Per-player view: exact from the HeatSystem when the living world runs,
+	# otherwise derived from the group state (debug /heat on the demo world).
+	var v := _heat_view
+	v.clear()
+	if sim != null:
+		var hv := sim.heat.get_view(pid)
+		for key: StringName in [&"status", &"peak_heat", &"unseen_s", &"evade_total_s", &"last_seen", &"stake", &"fine"]:
+			if hv.has(key):
+				v[String(key)] = hv[key]
+	elif heat > 0 and g != null:
+		v["status"] = [HeatSystem.Status.SEEN, HeatSystem.Status.SEARCHING, HeatSystem.Status.COOLDOWN][clampi(g.state, 0, 2)]
+	if heat == 0:
+		var out: Dictionary = _heat_outcome.get(pid, {})
+		if not out.is_empty():
+			v.merge(out, true)
+			_heat_outcome.erase(pid)
+		elif int(_heat_last.get(pid, 0)) > 0:
+			v["outcome"] = P.HEAT_OUTCOME_CLEARED
+		v["status"] = HeatSystem.Status.NONE
+	_heat_last[pid] = heat
 	if g == null:
-		return NetMessages.encode_heat(pid, pursuit.get_heat(pid), 0, 0, 0, PackedInt32Array(), PackedInt32Array())
-	return NetMessages.encode_heat(pid, pursuit.get_heat(pid), gid, g.heat(pursuit), g.state, g.members, g.units)
+		return NetMessages.encode_heat(pid, heat, 0, 0, 0, PackedInt32Array(), PackedInt32Array(), v)
+	return NetMessages.encode_heat(pid, heat, gid, g.heat(pursuit), g.state, g.members, g.units, v)
+
+
+func _on_sim_escaped(pid: int, cash: int, multiplier: float) -> void:
+	_heat_outcome[pid] = {"outcome": P.HEAT_OUTCOME_ESCAPED, "cash": cash, "mult": multiplier}
+	_heat_dirty[pid] = true
+	ServerLog.info("pursuit_escaped", {"id": pid, "cash": cash, "mult": multiplier})
+
+
+func _on_sim_busted(pid: int, fine: int) -> void:
+	_heat_outcome[pid] = {"outcome": P.HEAT_OUTCOME_BUSTED, "fine": fine}
+	_heat_dirty[pid] = true
+	ServerLog.info("pursuit_busted", {"id": pid, "fine": fine})
 
 
 func _on_group_changed(gid: int) -> void:

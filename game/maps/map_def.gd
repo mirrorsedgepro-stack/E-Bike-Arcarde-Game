@@ -21,6 +21,15 @@ var left_hand_traffic := true
 var world_scale := 1.0
 ## Optional road centre-line hints for the traffic AI (world metres JSON).
 var road_hints_path := ""
+## Living-world tuning: SimConfig keys (cars, vans, buses, pedestrians, police,
+## traffic_density, traffic_midday_density, ped_density, police_difficulty ...).
+## Empty = the defaults of SimConfig (9 + 2 + 1 traffic, 14 pedestrians, 6 police).
+var sim := {}
+## Optional script with `static func build_sim_data(def: MapDef) -> SimMapData`
+## that adds building occluders and safehouses from the map's own files.
+var sim_builder := ""
+## Extra safehouses, Vector4(x, y, z, radius) in world metres.
+var safehouses: Array = []
 ## Lighting preset name understood by the map scene ("day", "dusk", "night").
 var environment := "day"
 ## False = listed but not buildable yet (placeholder entry).

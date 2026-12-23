@@ -1,6 +1,6 @@
 # LAN multiplayer: network architecture and wire protocol
 
-Protocol version **1**. Implementation: `game/net/` (shared + client),
+Protocol version **2** (2: `WELCOME` carries the map id, `HEAT` the per-player pursuit view; see `INTEGRATION.md` §6). Implementation: `game/net/` (shared + client),
 `game/server/` (dedicated server), tests in `game/tests/net_*`.
 Deployment: `deploy/README.md`.
 
@@ -125,7 +125,7 @@ All integers little-endian. Every packet starts with:
 
 | Offset | Type | Field |
 |---|---|---|
-| 0 | u8 | `PROTOCOL_VERSION` (1) |
+| 0 | u8 | `PROTOCOL_VERSION` (2) |
 | 1 | u8 | message type |
 
 Packets with a wrong version byte, unknown type, wrong direction, wrong
@@ -138,24 +138,28 @@ fragmentation at MTU 1500); any packet above 12288 bytes is refused unread.
 
 | Id | Name | Dir | Ch | Payload size (bytes) |
 |---|---|---|---|---|
-| 0x01 | `HELLO` | C→S | 3 | 18 + strings + spec JSON (≤ 8192) |
-| 0x02 | `WELCOME` | S→C | 3 | 28 + strings + roster (≈ 20 per player) |
+| 0x01 | `HELLO` | C→S | 3 | 19 + strings + spec JSON (≤ 8192) |
+| 0x02 | `WELCOME` | S→C | 3 | 33 + strings + roster (≈ 21 per player) + map list (≤ 16 ids) |
 | 0x03 | `REJECT` | S→C | 3 | 5 + text; server disconnects afterwards |
 | 0x04 | `PING` | C→S | 1 | 6 |
 | 0x05 | `PONG` | S→C | 1 | 10 |
-| 0x06 | `PLAYER_JOIN` | S→C | 3 | 12 + name + bike id |
+| 0x06 | `PLAYER_JOIN` | S→C | 3 | 13 + name + bike id |
 | 0x07 | `PLAYER_LEAVE` | S→C | 3 | 5 |
 | 0x08 | `LOADOUT` | C→S | 4 | 9 + bike id + spec JSON |
 | 0x09 | `PLAYER_LOADOUT` | S→C | 4 | 11 + bike id + spec JSON |
-| 0x0A | `COMBO_BANKED` | C→S | 3 | 13 |
+| 0x0A | `COMBO_BANKED` | C→S | 3 | 16 |
 | 0x0B | `LEADERBOARD` | S→C | 3 | 4 + board + ≤ 10 × (7 + name) |
-| 0x0C | `HEAT` | S→C | 3 | 10 + 2 × members |
+| 0x0C | `HEAT` | S→C | 3 | 37 + 2 × members + 2 × units |
 | 0x0D | `GATE_CROSS` | C→S | 3 | 8 |
 | 0x0E | `RACE_EVENT` | S→C | 3 | 16 |
 | 0x0F | `WORLD_STATE` | S→C | 3 | 17 |
 | 0x10 | `CHAT` | both | 4 | C→S: 3 + text (≤ 200); S→C: 5 + name + text |
 | 0x11 | `NOTICE` | S→C | 3 | 4 + text (info / shutdown / kick) |
 | 0x12 | `ENT_LEAVE` | S→C | 3 | 3 + 2 × ids |
+| 0x13 | `MAP_SELECT` | C→S | 3 | 3 + map id (≤ 32) |
+| 0x14 | `MAP_CHANGED` | S→C | 3 | 6 + map id |
+| 0x15 | `PLAYER_MODE` | both | 3 | C→S: 3; S→C: 5 |
+| 0x16 | `SCOREBOARD` | S→C | 3 | 3 + 7 × players (≤ 32) |
 | 0x20 | `BIKE_STATE` | C→S | 1 | **61** (97 with raw IK block) |
 | 0x21 | `BIKE_BATCH` | S→C | 1 | 9 + **57** × bikes (≤ 20 per packet) |
 | 0x22 | `NPC_BATCH` | S→C, agent→S | 2 | 9 + **19** × NPCs (≤ 62 per packet) |
@@ -266,20 +270,45 @@ every player **outside** the receiver's interest set, for the minimap.
 
 * `HELLO`: u32 magic `"EBK1"`, u8 protocol, u8 role (0 player, 1 agent),
   str8 game version (≤ 16), str8 name (≤ 24), str8 bike id (≤ 32),
-  u32 spec hash, str16 bike spec JSON (≤ 8192).
+  u32 spec hash, str16 bike spec JSON (≤ 8192), u8 handling mode
+  (0 realistic, 1 arcade; anything else = malformed).
 * `WELCOME`: u16 your id, u8 max players, u8 tick Hz, u8 NPC Hz, u32 world
   seed, u32 server time ms, str8 server name, str8 game version, world block
   (f32 time of day s, f32 day rate, u8 weather, u8 rain, u8 wetness),
   u8 roster count, roster entries (u16 id, u8 role, u8 heat, u32 spec hash,
-  str8 name, str8 bike id). Loadout specs of the roster follow as
-  `PLAYER_LOADOUT` messages on the bulk channel.
+  str8 name, str8 bike id, u8 handling mode), str8 map id (≤ 32; "" = no
+  map: lobby, or demo NPCs), then the map block: u8 map state (0 lobby,
+  1 loaded), u16 picker id (the player who may send `MAP_SELECT`; 0 = none),
+  str8 default map (highlighted in the picker), u8 n (≤ 16), n × str8 map
+  ids the server can run. The decoder requires the packet to end exactly
+  there. `PLAYER_JOIN` carries one roster entry.
+  Loadout specs of the roster follow as `PLAYER_LOADOUT` messages on the
+  bulk channel.
 * `REJECT`: u8 reason (1 protocol, 2 game version, 3 full, 4 bad hello,
   5 not LAN, 6 agent not local, 7 timeout, 8 kicked, 9 shutdown), u8 server
   protocol version, str8 text.
 * `PING`: u32 client clock ms. `PONG`: u32 echoed client ms, u32 server ms.
-* `COMBO_BANKED`: u32 score, u32 cash, u16 multiplier × 100, u8 stunt count.
+* `COMBO_BANKED`: u32 score, u32 cash, u16 multiplier × 100, u8 stunt count,
+  u16 combo duration (0.1 s, saturating), u8 handling mode the combo was
+  ridden in. The server range-checks score / multiplier / stunt count and
+  logs the rest; it does not re-derive the score.
+* `MAP_SELECT`: str8 map id (1–32 bytes). Only acted on in the lobby, only
+  from the picker, only for an id in the server's own list (§12a).
+* `MAP_CHANGED`: u8 state (0 lobby, 1 loaded), u16 picker id, str8 map id.
+  Sent to everyone when a map is loaded, and in the lobby when the picker
+  changes (the previous one left).
+* `PLAYER_MODE`: C→S u8 mode; S→C u16 player, u8 mode (relayed to everyone
+  on change).
+* `SCOREBOARD`: u8 n (≤ 32), n × (u16 player, u8 mode, u32 best banked
+  combo of this map session), best first. Exact length required.
 * `HEAT`: u16 player, u8 heat 0–5, u16 pursuit group id (0 = none),
-  u8 group heat, u8 group state, u8 n, n × u16 member ids.
+  u8 group heat, u8 group state, then that player's own view: u8 status
+  (`HeatSystem.Status`), u8 peak heat, u16 unseen time (0.1 s), u16 evade
+  time total (0.1 s), 3 × i32 last seen position (world cm), u32 stake,
+  u16 fine, u8 outcome (0 none, 1 escaped, 2 busted, 3 cleared; sent once,
+  with the message that takes heat to 0), u32 cash paid, u8 multiplier
+  (× 0.05); then u8 n, n × u16 member ids, u8 m, m × u16 unit (NPC) ids.
+  Broadcast on change; the wanted player also gets it at 2 Hz.
 * `GATE_CROSS`: u8 venue, u8 gate, u32 crossing time (server clock, ms).
 * `RACE_EVENT`: u8 kind (start, sector, lap, invalid), u16 player, u8 venue,
   u8 gate, u8 lap, u32 time ms, u32 best ms.
@@ -298,14 +327,16 @@ every player **outside** the receiver's interest set, for the minimap.
 | 6 | u16 | game port |
 | 8 | u8 | players |
 | 9 | u8 | max players |
-| 10 | u8 | flags (bit 0 full) |
+| 10 | u8 | flags (bit 0 full, bit 1 lobby: no map chosen yet) |
 | 11 | u8 | weather id |
 | 12 | u16 | time of day, minutes |
 | 14 | u32 | nonce (echoed in probe replies: ping measurement) |
 | 18 | str8 | game version |
 | … | str8 | server name |
+| … | str8 | map id (≤ 32; "" in the lobby or without a map) |
 
-About 40 bytes. The server's address is taken from the datagram's source
+About 45 bytes, at most 102 (limit 128). The LAN browser row shows the map
+title, or "lobby (pick a map)". The server's address is taken from the datagram's source
 address, never from the payload.
 
 ## 7. Client side: clock, jitter buffer, interpolation
@@ -549,7 +580,9 @@ client                                   server
   │                                          │ magic, protocol, game version, role, sizes, JSON
   │ ◄── REJECT(reason) + disconnect ──────── │ on any mismatch
   │ ◄── WELCOME (id, rates, seed, clock,     │
-  │       world, roster) ─────────────────── │
+  │       world, roster, map block) ──────── │ + SCOREBOARD
+  │ ── MAP_SELECT ─────────────────────────► │ lobby only, picker only (§12a)
+  │ ◄── MAP_CHANGED (to everyone) ────────── │ map loaded, scores reset
   │ ◄── PLAYER_LOADOUT × roster ──────────── │ others get PLAYER_JOIN + PLAYER_LOADOUT
   │ ── PING ×8 (4 Hz) ─────────────────────► │
   │ ◄── PONG ─────────────────────────────── │ clock locked
@@ -562,6 +595,57 @@ client                                   server
 Before `WELCOME`, the server accepts nothing but `HELLO` from a peer.
 Duplicate names get a suffix (`Ana (2)`). Player ids are the lowest free
 number from 1.
+
+## 12a. Map selection, handling modes, scoreboard
+
+**Map selection** (`map_select`, default `first_player`; in-process NPC mode
+only, agent mode always behaves as `fixed`):
+
+* The server boots without a map (*lobby*): no `WorldSim`, no NPCs. It
+  advertises the maps it can run: every usable sim bundle in
+  `res://assets/sim` / `user://sim`, the configured `sim_bundle`, and the
+  procedural `grid` (`SimMapData.server_map_ids`). `map` is only the default
+  highlighted in the picker.
+* The first player to join is the **picker** (`WELCOME.picker` = their id).
+  Players joining meanwhile are told who picks and wait. If the picker
+  leaves, the longest-connected remaining player becomes the picker
+  (`MAP_CHANGED` state 0 with the new id).
+* `MAP_SELECT` is accepted only when all of these hold, otherwise it is
+  counted as a violation, logged (`map_select_rejected`) and answered with a
+  `NOTICE`: the server is in the lobby; the sender is a player and is the
+  picker; the id is byte-for-byte one of the advertised ids (the id is never
+  used to build a path); the map loads. It shares the event rate limiter
+  (10/s, burst 20).
+* On success the server loads the map's `WorldSim`, resets the session
+  scores, broadcasts `MAP_CHANGED` (state 1) and logs `map_selected`. Later
+  joiners get the map in `WELCOME` and no picker.
+* When the last player leaves, the map stays for `lobby_grace_s` (60 s);
+  then the sim, NPC world and pursuits are dropped and replaced by fresh
+  ones (`map_unloaded`) and the next player picks again.
+* `map_select = fixed`: the configured `map` is loaded at boot and never
+  changes; `MAP_SELECT` is always refused.
+
+Client (`JoinFlow`, `LivingWorld`): picker → map picker listing the server's
+maps, the ones not installed locally greyed out; other map than the loaded
+one → `MapSwitch` reloads the launcher on that map and re-joins; map not
+installed → message + disconnect; then the Realistic / Arcade choice.
+Headless clients and `--no-join-ui` answer the screens themselves.
+
+**Handling mode** is a per-player, client-side choice (`HandlingMode` assist
+presets applied to the local bike). The server only stores and relays it:
+`HELLO`, roster, `PLAYER_MODE`, `SCOREBOARD` rows, the `player_joined` /
+`player_mode` / `combo_banked` log lines. Venue lap boards are split:
+Realistic laps keep `lap:<venue>` (all rows recorded before modes existed
+are Realistic), Arcade laps go to `lap:<venue>:arcade`.
+
+**Scoreboard**: the server keeps each player's best single `COMBO_BANKED`
+score since the map was chosen (best-only: a lower combo changes nothing),
+after the same checks as the all-time boards (`Leaderboards.validate_combo`;
+the one upper bound is `Leaderboards.max_combo_score`), and broadcasts
+`SCOREBOARD` on change, on join, on leave (the leaver's row is gone) and on
+a mode change. Scores reset when a map is selected or unloaded. The value is
+whatever `StuntScorer.combo_banked` reported; there is no second scoring
+system and no server-side replay of the combo. `stats` carries `top_score`.
 
 ## 13. Failure modes
 
@@ -795,17 +879,26 @@ comments: `game/server/server_config.gd`; example: `deploy/server.cfg.example`.
 Logs are one logfmt line per event on stdout (`t=… lvl=… evt=… k=v`), e.g.
 `server_listening`, `peer_rejected`, `handshake_rejected`, `player_joined`,
 `player_left`, `sanity_violation`, `sanity_resync`, `heat_changed`,
-`race_event`, `stats` (players, NPCs awake/hibernated, active chunks, wire
-bytes/s, tick ms, CPU %, violations, malformed, rate-limited, rejected).
+`race_event`, `lobby_ready`, `map_picker`, `map_selected`,
+`map_select_rejected`, `map_unloaded`, `player_mode`, `combo_banked`,
+`stats` (players, NPCs awake/hibernated, active chunks, wire
+bytes/s, tick ms, CPU %, violations, malformed, rate-limited, rejected,
+map, maps_loaded, top_score).
+
+Map keys: `map_select` (`first_player` | `fixed`), `map` (default
+highlighted map, or the fixed one), `lobby_grace_s` (0–86400, default 60).
 
 ## 17. Tests
 
 | Test | What it proves | Result on the dev machine |
 |---|---|---|
-| `tests/net_codec_test.gd` | round trips, quantisation bounds, truncation/garbage rejection, 20 000-packet fuzz | 21 cases pass |
+| `tests/net_codec_test.gd` | round trips, quantisation bounds, truncation/garbage rejection, 20 000-packet fuzz; `HELLO` mode, `WELCOME` map block, `MAP_SELECT`, `MAP_CHANGED`, `PLAYER_MODE`, `SCOREBOARD`, 16-byte `COMBO_BANKED`, beacon map id / lobby flag | 26 cases pass |
 | `tests/net_lan_filter_test.gd` | IPv4/IPv6 parsing and classification, boundaries of every range, Tailscale/CGNAT refusal, multi-homed interface selection (/22 broadcast, docker/tailscale/veth skipped) | 131 cases pass |
 | `tests/net_interest_test.gd` | grid convention, hysteresis, 3×3 relevance, NPC life cycle/pooling/budgets, pursuit rules | 17 cases pass |
 | `tests/net_server_logic_test.gd` | `ServerCore` with a mock transport and **injected peer addresses**: LAN gate, handshake, relay, sanity checks, abuse, events, both NPC modes, gates, leaderboards, config, container-host narrowing (`lan_cidrs`, `lan_interface`) | 31 cases pass |
+| `tests/net_lobby_test.gd` | `ServerCore`, mock transport, `map_select=first_player`: lobby → picker → select → late joiner → empty server back to the lobby after the grace period; unknown ids, non-pickers, malformed, repeated and flooded `MAP_SELECT`; picker hand-over; `fixed`; mode relay; per-mode lap boards; scoreboard best-only, bounds, rate limit, leavers, resets | 12 cases pass |
+| `tests/net_lobby_loopback.sh` | real server + 4 real `NetClient`s over loopback ENet on map `tokyo`: the whole join flow above incl. the scoreboard and the return to the lobby | 19 checks pass |
+| `tests/join_ui_test.tscn` | client side, no server: `JoinFlow` steps, picker rows, map picker / mode picker driven with keyboard and pad events, `ScoreboardModel` sorting / highlight / 8-row truncation, `ScoreboardHud` personal best, handling-mode save, per-mode venue records | 11 cases pass |
 | `tests/net_client_smoke_test.gd` | no server: `LanBrowser` UI lists an injected beacon and ignores a non-LAN one, `NetWorldView` spawns/removes proxies, `RiderRig` attaches to a remote bike and adopts a replicated trick, `VfxDirector` pool targets the nearest remote bike (forced on in headless) | 7 cases pass |
 | `tests/net_integration.sh` | real server + 4–5 real clients over loopback: handshake, version reject, interest/radar, interpolation error, NPC bubble/hibernation, in-process and agent modes, beacon, graceful shutdown, bandwidth; plus a real non-LAN source address if the machine has one, and `bind_ip=auto` on this multi-homed machine (LAN address answers; loopback and the Tailscale address do not) | 39 checks pass |
 | `tests/net_netns_test.sh` | two network namespaces over veth plus a Tailscale-like link (`tailscale0`, 100.x addresses): directed-broadcast discovery, LAN filter against real public and CGNAT source addresses, `lan-detect.sh`, generated and static nftables rules, own-table and uninstall, unrelated UDP traffic unaffected | 36 checks pass |

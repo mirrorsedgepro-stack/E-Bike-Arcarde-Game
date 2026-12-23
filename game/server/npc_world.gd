@@ -36,6 +36,8 @@ var interest: InterestManager
 var players: Array = []            ## of objects/dicts with id, gx, gy, gz, speed
 var pursuit: PursuitState
 var world_state: WorldState
+## Shared WorldContext of the AI directors (set by WorldSim; null with the demo population).
+var ctx: RefCounted
 var now_ms := 0
 
 var tick_count := 0
@@ -180,7 +182,7 @@ func _set_awake(a: NpcAgent, on: bool) -> void:
 func _hibernate_chunk(chunk: int) -> void:
 	for slot: int in NetProtocol.NPC_SLOTS_PER_CHUNK:
 		var a: NpcAgent = agents.get(npc_id(chunk, slot))
-		if a != null and a.awake and a.owner == 0:
+		if a != null and a.awake and a.owner == 0 and not a.roaming:
 			a._hibernate()
 			_set_awake(a, false)
 			stats_hibernated += 1
@@ -190,8 +192,40 @@ func _despawn_chunk(chunk: int) -> void:
 	for slot: int in NetProtocol.NPC_SLOTS_PER_CHUNK:
 		var id := npc_id(chunk, slot)
 		var a: NpcAgent = agents.get(id)
-		if a != null and a.owner == 0:
+		if a != null and a.owner == 0 and not a.roaming:
 			_despawn(a)
+
+
+# ------------------------------------------------------- roaming agents -----
+
+## Adds an agent that is not owned by its home chunk (police units cross
+## chunk borders): it is ticked and replicated like any awake agent but never
+## hibernated, despawned or pooled with the chunk. `a.id` must be a free id
+## in a slot at or above `per_chunk_cap`. Remove it with remove_roaming().
+func add_roaming(a: NpcAgent) -> void:
+	a.roaming = true
+	agents[a.id] = a
+	a.awake = true
+	a.hibernated_s = 0.0
+	awake.append(a)
+	a.encode()
+	a.changed_tick = tick_count + 1
+	a.sample_ms = now_ms
+	if interest != null:
+		interest.set_entity(a.id, a.gx, a.gz)
+
+
+func remove_roaming(a: NpcAgent) -> void:
+	if agents.get(a.id) != a:
+		return
+	agents.erase(a.id)
+	if a.awake:
+		awake.erase(a)
+		gone_ids.append(a.id)
+		if interest != null:
+			interest.remove_entity(a.id)
+	a.awake = false
+	a.roaming = false
 
 
 func _despawn(a: NpcAgent) -> void:
@@ -232,14 +266,23 @@ func tick(dt: float, p_now_ms: int) -> void:
 		_refill_timer = 1.0
 		if not _types.is_empty() and awake.size() < global_cap:
 			_fill()
-	for a: NpcAgent in agents.values():
-		if not a.awake:
-			a.hibernated_s += dt
+	if agents.size() != awake.size():
+		for a: NpcAgent in agents.values():
+			if not a.awake:
+				a.hibernated_s += dt
 	var t := tick_count
 	for a: NpcAgent in awake:
 		if a.owner != 0:
 			continue
-		a._tick(dt, self)
+		# Idle slots (dormant traffic, ABSENT pedestrians) only run timers:
+		# every 8th tick with the summed dt is enough (staggered by id).
+		var ty := a.type
+		if (ty <= NetProtocol.NPC_BUS and a.state == 255) or (ty == NetProtocol.NPC_PEDESTRIAN and (a.state & 0x0F) == 15):
+			if ((t + a.id) & 7) != 0:
+				continue
+			a._tick(dt * 8.0, self)
+		else:
+			a._tick(dt, self)
 		if a.encode():
 			a.changed_tick = t
 			a.sample_ms = p_now_ms
@@ -257,8 +300,22 @@ func tick(dt: float, p_now_ms: int) -> void:
 
 
 ## True when `a` must be included in a batch built at the current tick.
+## Idle slots (dormant traffic, ABSENT pedestrians) send their change once and
+## no keyframes: clients do not draw them (docs/TRAFFIC.md, docs/PEDESTRIANS.md).
 func due(a: NpcAgent) -> bool:
-	return a.changed_tick >= tick_count or ((tick_count + a.id) % keyframe_ticks) == 0
+	if a.changed_tick >= tick_count:
+		return true
+	if is_idle_slot(a.record[2] & NetProtocol.NPC_TYPE_MASK, a.record[18]):
+		return false
+	return ((tick_count + a.id) % keyframe_ticks) == 0
+
+
+## Dormant traffic slot (state 255) or pedestrian that is "indoors" (state
+## nibble 15): alive on the host, never drawn by a client.
+static func is_idle_slot(type: int, state: int) -> bool:
+	if type <= NetProtocol.NPC_BUS:
+		return state == 255
+	return type == NetProtocol.NPC_PEDESTRIAN and (state & 0x0F) == 15
 
 
 # ------------------------------------------------- puppets (agent mode) -----

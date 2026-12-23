@@ -25,6 +25,8 @@ var garage_menu: GarageMenu
 var scorer: StuntScorer
 var stunt_hud: StuntHud
 var rider: RiderRig
+## Realistic / Arcade handling of the player's bike (lap boards are per mode).
+var handling: HandlingControl
 var timer: VenueTimer
 var venue_hud: VenueHud
 
@@ -84,6 +86,11 @@ func _assemble_player() -> void:
 		stunt_hud.name = "StuntHud"
 		layer.add_child(stunt_hud)
 		stunt_hud.set_scorer(scorer)
+		handling = HandlingControl.new()
+		handling.name = "HandlingControl"
+		add_child(handling)
+		handling.setup(bike, scorer, hud)
+		garage_menu.handling = handling
 		_apply_dirt_materials()
 
 	timer = VenueTimer.new()
@@ -149,6 +156,8 @@ func _on_garage_closed() -> void:
 func _refit_bike() -> void:
 	_garage_dirty = false
 	garage.apply_to_bike(bike)
+	if handling != null:
+		handling.reapply()
 	hud.refresh_bike_name()
 	rider.rebuild_mounts()
 	_apply_dirt_materials()

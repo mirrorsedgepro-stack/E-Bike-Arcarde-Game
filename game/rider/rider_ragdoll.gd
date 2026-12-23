@@ -1,6 +1,7 @@
 class_name RiderRagdoll
 extends Node3D
-## Lightweight physical ragdoll for a bail: 11 capsule RigidBody3Ds joined
+## Lightweight physical ragdoll for a bail: 11 capsule RigidBody3Ds (plus a
+## boot capsule on each lower leg) joined
 ## with cone-twist (spine, neck, shoulders, hips) and limited hinge (elbows,
 ## knees) joints. Built from a snapshot of joint positions + velocities, so
 ## it starts exactly in the pose and motion the IK rider had.
@@ -20,6 +21,9 @@ enum Point {
 	SHOULDER_L, ELBOW_L, HAND_L, SHOULDER_R, ELBOW_R, HAND_R,
 	HIP_L, KNEE_L, FOOT_L, HIP_R, KNEE_R, FOOT_R,
 	COUNT,
+	## Optional (boot tips): points arrays of size COUNT_WITH_TOES add a boot
+	## collider to each lower leg.
+	TOE_L = COUNT, TOE_R, COUNT_WITH_TOES,
 }
 enum Seg {
 	PELVIS, CHEST, HEAD,
@@ -32,18 +36,23 @@ enum JointKind { NONE, CONE, ELBOW, KNEE }
 ## [name, point a, point b, radius m, mass fraction, parent segment,
 ##  joint kind, swing deg, twist deg]
 const SEGMENTS: Array = [
-	["Pelvis", Point.PELVIS, Point.CHEST, 0.135, 0.180, -1, JointKind.NONE, 0.0, 0.0],
-	["Chest", Point.CHEST, Point.NECK, 0.150, 0.256, Seg.PELVIS, JointKind.CONE, 28.0, 22.0],
-	["Head", Point.NECK, Point.HEAD_TOP, 0.125, 0.077, Seg.CHEST, JointKind.CONE, 38.0, 35.0],
-	["UpperArmL", Point.SHOULDER_L, Point.ELBOW_L, 0.050, 0.031, Seg.CHEST, JointKind.CONE, 80.0, 45.0],
-	["LowerArmL", Point.ELBOW_L, Point.HAND_L, 0.042, 0.024, Seg.UPPER_ARM_L, JointKind.ELBOW, 0.0, 0.0],
-	["UpperArmR", Point.SHOULDER_R, Point.ELBOW_R, 0.050, 0.031, Seg.CHEST, JointKind.CONE, 80.0, 45.0],
-	["LowerArmR", Point.ELBOW_R, Point.HAND_R, 0.042, 0.024, Seg.UPPER_ARM_R, JointKind.ELBOW, 0.0, 0.0],
-	["UpperLegL", Point.HIP_L, Point.KNEE_L, 0.075, 0.115, Seg.PELVIS, JointKind.CONE, 60.0, 22.0],
-	["LowerLegL", Point.KNEE_L, Point.FOOT_L, 0.058, 0.073, Seg.UPPER_LEG_L, JointKind.KNEE, 0.0, 0.0],
-	["UpperLegR", Point.HIP_R, Point.KNEE_R, 0.075, 0.115, Seg.PELVIS, JointKind.CONE, 60.0, 22.0],
-	["LowerLegR", Point.KNEE_R, Point.FOOT_R, 0.058, 0.073, Seg.UPPER_LEG_R, JointKind.KNEE, 0.0, 0.0],
+	# Mass split after Winter (2009): pelvis + abdomen 28.1 %, thorax 21.6 %,
+	# head + neck 8.1 %, upper arm 2.8 %, forearm + hand 2.2 %, thigh 10 %,
+	# shank + foot 6.1 % (sums to 1; build() normalises anyway). Radii match
+	# RiderMeshBuilder's body (helmet, boots included).
+	["Pelvis", Point.PELVIS, Point.CHEST, 0.128, 0.281, -1, JointKind.NONE, 0.0, 0.0],
+	["Chest", Point.CHEST, Point.NECK, 0.142, 0.216, Seg.PELVIS, JointKind.CONE, 28.0, 22.0],
+	["Head", Point.NECK, Point.HEAD_TOP, 0.130, 0.081, Seg.CHEST, JointKind.CONE, 38.0, 35.0],
+	["UpperArmL", Point.SHOULDER_L, Point.ELBOW_L, 0.052, 0.028, Seg.CHEST, JointKind.CONE, 80.0, 45.0],
+	["LowerArmL", Point.ELBOW_L, Point.HAND_L, 0.042, 0.022, Seg.UPPER_ARM_L, JointKind.ELBOW, 0.0, 0.0],
+	["UpperArmR", Point.SHOULDER_R, Point.ELBOW_R, 0.052, 0.028, Seg.CHEST, JointKind.CONE, 80.0, 45.0],
+	["LowerArmR", Point.ELBOW_R, Point.HAND_R, 0.042, 0.022, Seg.UPPER_ARM_R, JointKind.ELBOW, 0.0, 0.0],
+	["UpperLegL", Point.HIP_L, Point.KNEE_L, 0.080, 0.100, Seg.PELVIS, JointKind.CONE, 60.0, 22.0],
+	["LowerLegL", Point.KNEE_L, Point.FOOT_L, 0.058, 0.061, Seg.UPPER_LEG_L, JointKind.KNEE, 0.0, 0.0],
+	["UpperLegR", Point.HIP_R, Point.KNEE_R, 0.080, 0.100, Seg.PELVIS, JointKind.CONE, 60.0, 22.0],
+	["LowerLegR", Point.KNEE_R, Point.FOOT_R, 0.058, 0.061, Seg.UPPER_LEG_R, JointKind.KNEE, 0.0, 0.0],
 ]
+const BOOT_RADIUS := 0.045
 
 const MAX_FLEX := deg_to_rad(140.0)     # knee / elbow, from straight
 const HYPEREXTEND := deg_to_rad(4.0)
@@ -84,15 +93,16 @@ func _init() -> void:
 func build(points: PackedVector3Array, velocities: PackedVector3Array, total_mass: float, right: Vector3) -> void:
 	assert(bodies.is_empty(), "RiderRagdoll.build() called twice")
 	assert(points.size() >= Point.COUNT and velocities.size() >= Point.COUNT)
+	var point_count := mini(points.size(), velocities.size())
 	transform = Transform3D.IDENTITY
 	if right.length_squared() < 0.01 or not right.is_finite():
 		right = Vector3.RIGHT
 	right = right.normalized()
 
 	var mean_v := Vector3.ZERO
-	for v in velocities:
-		mean_v += v
-	mean_v /= float(velocities.size())
+	for i in point_count:
+		mean_v += velocities[i]
+	mean_v /= float(point_count)
 	if not mean_v.is_finite():
 		mean_v = Vector3.ZERO
 
@@ -143,6 +153,25 @@ func build(points: PackedVector3Array, velocities: PackedVector3Array, total_mas
 		body.add_child(collider)
 		add_child(body)
 		bodies.append(body)
+
+	# Boots: a second capsule on each lower leg, ankle -> toe.
+	if points.size() >= Point.COUNT_WITH_TOES:
+		for side: int in 2:
+			var ankle := points[Point.FOOT_L if side == 0 else Point.FOOT_R]
+			var toe := points[Point.TOE_L if side == 0 else Point.TOE_R]
+			var span := toe - ankle
+			var span_len := span.length()
+			if not is_finite(span_len) or span_len < 0.05:
+				continue
+			var body := bodies[Seg.LOWER_LEG_L if side == 0 else Seg.LOWER_LEG_R]
+			var boot := CapsuleShape3D.new()
+			boot.radius = BOOT_RADIUS
+			boot.height = span_len + BOOT_RADIUS
+			var boot_collider := CollisionShape3D.new()
+			boot_collider.shape = boot
+			boot_collider.transform = body.transform.affine_inverse() * Transform3D(
+					_basis_along(span / span_len, right), ankle + span * 0.55)
+			body.add_child(boot_collider)
 
 	for i in SEGMENTS.size():
 		var seg: Array = SEGMENTS[i]

@@ -63,6 +63,11 @@ func u32() -> int:
 	return _buf.decode_u32(p) if p >= 0 else 0
 
 
+func s32() -> int:
+	var p := _take(4)
+	return _buf.decode_s32(p) if p >= 0 else 0
+
+
 func f32() -> float:
 	var p := _take(4)
 	if p < 0:

@@ -154,6 +154,17 @@ struct AssistSpec {
     // the lateral grip left under the tyres after drive/brake forces took
     // their share, so full stick never asks for more than the grip can give. <= 0 disables the cap (raw: the rider can low-side at will).
     double grip_lean_margin = 0.84;
+    // (addition, arcade handling) 0..1 front-wheel-lift control: fades the
+    // throttle as the front tyre unloads under power, so a pinned throttle
+    // accelerates instead of flipping the bike. Leaning back (body_fore < 0)
+    // releases it: that is how an assisted rider asks for a wheelie, which
+    // wheelie_assist then holds at the balance point. 0 = off (raw sim).
+    double wheelie_control = 0.0;
+    // (addition, arcade handling) 0..1 flight levelling: with both wheels in
+    // the air the bike is steered towards its flight path (slightly nose-up,
+    // wings level) so it lands on its wheels. Body-stick input fades it out,
+    // so flips and whips stay available. 0 = off (raw sim).
+    double air_stability = 0.0;
 };
 struct BikeSpec {
     const char*    name = "unnamed";

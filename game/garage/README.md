@@ -6,7 +6,7 @@ lives in two data files; the code here only indexes, validates and applies it.
 | File | What |
 |---|---|
 | `game/data/bikes.gd` (`BikeData`) | Roster: 9 bikes over 4 tiers, stock component table |
-| `game/data/parts.gd` (`PartData`) | 77 parts, slot order, shop categories, spec limits, sell fractions |
+| `game/data/parts.gd` (`PartData`) | 83 parts, slot order, shop categories, spec limits, sell fractions |
 | `garage_catalog.gd` (`GarageCatalog`) | Index + validation + spec building + compatibility rules (pure, no save/cash) |
 | `garage_stats.gd` (`GarageStats`) | Display numbers derived from a spec |
 | `garage.gd` (`Garage`, group `garage`) | Ownership, loadouts, buy/sell/equip, persistence, `apply_to_bike()` |
@@ -385,6 +385,36 @@ Stats are `GarageStats` estimates of the stock build.
 | wrap | `wrap_galah` | Galah | 1,2,3,4 | $150 |
 | wrap | `wrap_outback_camo` | Outback Camo | 1,2,3,4 | $240 |
 | wrap | `wrap_southern_cross` | Midnight Chrome | 1,2,3,4 | $400 |
+
+## Rider-level gates
+
+Purchases need the rider level of `RiderProgression` (see
+`game/stunts/README.md`) as well as the cash. The level is checked first:
+`can_buy_bike` / `can_buy_part` return `{ok: false, code: &"level", reason:
+"Reach rider level 15 to buy ..."}`; the menu shows `LV n` on locked rows.
+
+| Rider level | Unlocks |
+|---|---|
+| 1 | tier 1 bikes and their parts (the starter bike is never gated) |
+| 6 | tier 2 bikes; parts whose lowest tier is 2 (left-hand rear brake kit, hydraulic upgrades for e-motos) |
+| 15 | tier 3 bikes and parts; `pegs_waxed`, `scrape_bar_ti` (part key `"level": 15`, fit every tier) |
+| 25 | tier 4 flagship and its parts: `fork_pro_mx`, `shock_pro_mx`, the HV packs / inverter, `wrap_works_stripe`, `wrap_circuit_club` |
+
+A part's gate is its optional `"level"` key, else the gate of the lowest tier
+it fits. Bikes and parts already owned (older saves) stay owned and usable.
+
+```gdscript
+var level_gates := true                         # per Garage; Garage.default_level_gates for new ones
+var progression: RiderProgression               # null = the shared instance
+func required_level_for_bike(id) -> int
+func required_level_for_part(part_id) -> int
+func rider_level() -> int
+```
+
+New with the gates: slot `scrape_bar` (stock steel bar on every bike,
+`scrape_bar_ti` upgrade, flag `scrape_bar`), flag `waxed_pegs` on
+`pegs_waxed`, the two pro MX valving parts and two flagship liveries.
+The flags are data only so far: the core does not read them.
 
 ## Tests
 

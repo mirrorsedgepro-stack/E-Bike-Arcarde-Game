@@ -139,14 +139,14 @@ func _initialize() -> void:
 	_drop(rig)
 	s.free_refs()
 
-	t.begin("multiplayer: MSG_HEAT as decoded today drives the same view (estimated timers)")
+	t.begin("multiplayer: a heat message without the view fields (protocol 1 shape) drives the same view (estimated timers)")
 	rig = _rig(null)
 	client = rig[0]
 	hud = rig[1]
 	scorer = rig[2]
 	wallet = rig[3]
-	var msg := NetMessages.decode_heat(NetMessages.encode_heat(1, 2, 7, 2, PursuitState.GroupState.PURSUIT, PackedInt32Array([1, 5]), PackedInt32Array([300, 301])))
-	client.apply_net_heat(NetMessages.decode_heat(NetMessages.encode_heat(9, 4, 8, 4, 0, PackedInt32Array([9]), PackedInt32Array())))
+	var msg := _legacy(NetMessages.encode_heat(1, 2, 7, 2, PursuitState.GroupState.PURSUIT, PackedInt32Array([1, 5]), PackedInt32Array([300, 301])))
+	client.apply_net_heat(_legacy(NetMessages.encode_heat(9, 4, 8, 4, 0, PackedInt32Array([9]), PackedInt32Array())))
 	t.eq(int(client.get_pursuit_view()[&"heat"]), 0, "another player's message is ignored")
 	client.apply_net_heat(msg)
 	var v := client.get_pursuit_view()
@@ -156,7 +156,7 @@ func _initialize() -> void:
 	t.eq(int(v[&"units"]), 2, "units")
 	t.check(scorer.banking_blocked, "banking blocked")
 	client._process(10.0)
-	client.apply_net_heat(NetMessages.decode_heat(NetMessages.encode_heat(1, 2, 7, 2, PursuitState.GroupState.SEARCH, PackedInt32Array([1, 5]), PackedInt32Array([300]))))
+	client.apply_net_heat(_legacy(NetMessages.encode_heat(1, 2, 7, 2, PursuitState.GroupState.SEARCH, PackedInt32Array([1, 5]), PackedInt32Array([300]))))
 	client._process(2.0)
 	hud._refresh(false)
 	hud._process(0.1)
@@ -164,9 +164,9 @@ func _initialize() -> void:
 	t.eq(String(d.state), "SEARCHING", "SEARCH -> SEARCHING")
 	var want := (client.tuning.by_heat_f(client.tuning.lose_s, 2) + 2.0) / client.tuning.evade_total_s(2)
 	t.near(float(d.bar), want, 0.02, "estimated evade bar")
-	client.apply_net_heat(NetMessages.decode_heat(NetMessages.encode_heat(1, 2, 7, 2, PursuitState.GroupState.COOLDOWN, PackedInt32Array([1, 5]), PackedInt32Array())))
+	client.apply_net_heat(_legacy(NetMessages.encode_heat(1, 2, 7, 2, PursuitState.GroupState.COOLDOWN, PackedInt32Array([1, 5]), PackedInt32Array())))
 	client._process(3.0)
-	client.apply_net_heat(NetMessages.decode_heat(NetMessages.encode_heat(1, 0, 0, 0, 0, PackedInt32Array(), PackedInt32Array())))
+	client.apply_net_heat(_legacy(NetMessages.encode_heat(1, 0, 0, 0, 0, PackedInt32Array(), PackedInt32Array())))
 	hud._refresh(false)
 	t.eq(String(hud.get_display().banner), "ESCAPED", "heat 0 out of COOLDOWN = escaped")
 	t.check(scorer.calls.size() == 2 and scorer.calls[0] == "bonus pursuit_escape %d" % client.tuning.escape_bonus(2, 15.0), "estimated bonus: %s" % [scorer.calls])
@@ -184,6 +184,38 @@ func _initialize() -> void:
 			"status": S.NONE, "outcome": "busted", "fine": 1200})
 	t.eq(scorer.calls, ["forfeit busted"] as Array[String], "explicit outcome")
 	t.eq(wallet.cash, 0, "fine capped at the wallet")
+	# ... and they survive the wire (protocol 2: MSG_HEAT carries the view)
+	scorer.calls.clear()
+	wallet.cash = 5000
+	client.apply_net_heat(NetMessages.decode_heat(NetMessages.encode_heat(1, 3, 3, 3, 0, PackedInt32Array([1]), PackedInt32Array([300]),
+			{"status": S.COOLDOWN, "peak_heat": 4, "unseen_s": 21.5, "evade_total_s": 43.0, "last_seen": Vector3(-120.5, 3.25, 44.0), "stake": 2750, "fine": 600})))
+	hud._refresh(false)
+	hud._process(0.1)
+	d = hud.get_display()
+	v = client.get_pursuit_view()
+	t.eq(int(v[&"status"]), S.COOLDOWN, "wire: status")
+	t.eq(int(v[&"peak_heat"]), 4, "wire: peak heat")
+	t.near(float(d.bar), 0.5, 0.005, "wire: evade bar")
+	t.check((v[&"last_seen"] as Vector3).distance_to(Vector3(-120.5, 3.25, 44.0)) < 0.02, "wire: last seen %s" % v[&"last_seen"])
+	t.check(String(d.stake).contains("$2750"), "wire: stake %s" % d.stake)
+	client.apply_net_heat(NetMessages.decode_heat(NetMessages.encode_heat(1, 0, 0, 0, 0, PackedInt32Array(), PackedInt32Array(),
+			{"outcome": NetProtocol.HEAT_OUTCOME_ESCAPED, "cash": 2750, "mult": 2.0})))
+	t.eq(scorer.calls, ["bonus pursuit_escape 2750", "bank 2.00 blocked=false"] as Array[String], "wire: escape outcome with the server's cash and multiplier")
+	scorer.calls.clear()
+	client.apply_net_heat(NetMessages.decode_heat(NetMessages.encode_heat(1, 2, 3, 2, 0, PackedInt32Array([1]), PackedInt32Array(), {"status": S.SEEN})))
+	client.apply_net_heat(NetMessages.decode_heat(NetMessages.encode_heat(1, 0, 0, 0, 0, PackedInt32Array(), PackedInt32Array(),
+			{"outcome": NetProtocol.HEAT_OUTCOME_CLEARED})))
+	t.eq(scorer.calls.size(), 0, "wire: a cleared pursuit pays nothing and fines nothing: %s" % [scorer.calls])
+	t.check(not scorer.banking_blocked, "banking unblocked after clear")
 	_drop(rig)
 
 	t.finish(self, "police_hud_test")
+
+
+# A decoded MSG_HEAT reduced to what protocol 1 carried (no per-player view):
+# PursuitClient then estimates timers, stake and outcome from PoliceTuning.
+func _legacy(packet: PackedByteArray) -> Dictionary:
+	var d := NetMessages.decode_heat(packet)
+	for key: String in ["status", "peak_heat", "unseen_s", "evade_total_s", "last_seen", "stake", "fine", "outcome", "cash", "mult"]:
+		d.erase(key)
+	return d

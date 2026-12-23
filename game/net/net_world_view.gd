@@ -9,10 +9,17 @@ extends Node3D
 ##
 ## Keep this node at the scene origin with identity transform: proxies are
 ## placed in scene space (global minus the client's floating origin).
+##
+## Offline the same view presents the in-process world: set_source() takes any
+## object with the NPC half of NetClient's surface (signals `npc_snapshot`,
+## `entities_left`; `is_online()`, `server_time_ms()`, `origin`) - see
+## game/sim/sim_loopback.gd. One presentation path for both modes.
 
 signal remote_bike_spawned(proxy: RemoteBikeProxy)
 signal npc_spawned(proxy: NpcProxy)
 signal entity_removed(id: int)
+## End of _process(): every proxy has its pose for this frame.
+signal frame_advanced(delta: float)
 
 const P := preload("res://net/net_protocol.gd")
 const RIDER_SCRIPT := "res://rider/rider_rig.gd"
@@ -30,6 +37,11 @@ const NPC_STALE_MS := 4500.0
 @export var remote_vfx_range_scale := 0.6
 
 var client: NetClient
+## What drives the view: `client`, or a loopback source (see class comment).
+var source: Object
+## Optional `func(proxy: NpcProxy) -> Node3D`: builds the visual of an NPC
+## (game/vehicles/npc_visual.gd). Unset = NpcProxy's placeholder boxes.
+var npc_visual_builder := Callable()
 var bikes: Dictionary = {}             ## id -> RemoteBikeProxy
 var npcs: Dictionary = {}              ## id -> NpcProxy
 ## Far players (1 Hz): id -> { "pos": Vector3 scene, "yaw", "info", "ms" }.
@@ -54,6 +66,7 @@ func _ready() -> void:
 
 
 func set_client(c: NetClient) -> void:
+	_unbind_source()
 	if client != null:
 		client.bike_snapshot.disconnect(_on_bike_snapshot)
 		client.npc_snapshot.disconnect(_on_npc_snapshot)
@@ -62,6 +75,7 @@ func set_client(c: NetClient) -> void:
 		client.radar.disconnect(_on_radar)
 		client.disconnected.disconnect(_on_disconnected)
 	client = c
+	source = c
 	if client != null:
 		client.bike_snapshot.connect(_on_bike_snapshot)
 		client.npc_snapshot.connect(_on_npc_snapshot)
@@ -69,6 +83,26 @@ func set_client(c: NetClient) -> void:
 		client.player_loadout.connect(_on_player_loadout)
 		client.radar.connect(_on_radar)
 		client.disconnected.connect(_on_disconnected)
+
+
+## Drives the NPC half of the view from something that is not a NetClient
+## (the in-process world of a single-player map). Pass null to detach.
+func set_source(src: Object) -> void:
+	if client != null:
+		set_client(null)
+	_unbind_source()
+	source = src
+	if src != null:
+		src.connect(&"npc_snapshot", _on_npc_snapshot)
+		src.connect(&"entities_left", _on_entities_left)
+
+
+func _unbind_source() -> void:
+	if source != null and source != client and is_instance_valid(source):
+		source.disconnect(&"npc_snapshot", _on_npc_snapshot)
+		source.disconnect(&"entities_left", _on_entities_left)
+	if source != client:
+		source = null
 
 
 ## Call when the local floating origin moves (docs/ARCHITECTURE.md 6.9):
@@ -95,18 +129,19 @@ func get_bike(id: int) -> RemoteBikeProxy:
 
 
 func _process(delta: float) -> void:
-	if client == null or not client.is_online():
+	if source == null or not source.is_online():
 		return
-	var now := client.server_time_ms()
-	for p: RemoteBikeProxy in bikes.values():
-		p.advance(now, delta)
-	for n: NpcProxy in npcs.values():
-		n.advance(now, delta)
+	var now: float = source.server_time_ms()
+	for id: int in bikes:
+		(bikes[id] as RemoteBikeProxy).advance(now, delta)
+	for id: int in npcs:
+		(npcs[id] as NpcProxy).advance(now, delta)
 	_drive_riders()
 	_stale_timer -= delta
 	if _stale_timer <= 0.0:
 		_stale_timer = 0.5
 		_drop_stale(now)
+	frame_advanced.emit(delta)
 	if _vfx_script != null:
 		_vfx_timer -= delta
 		if _vfx_timer <= 0.0:
@@ -138,14 +173,21 @@ func _on_bike_snapshot(id: int, snap: NetBikeSnapshot) -> void:
 
 func _on_npc_snapshot(s: NetNpcState) -> void:
 	var n: NpcProxy = npcs.get(s.id)
+	# Idle slots (dormant traffic: state 255, pedestrians indoors: state
+	# nibble 15) are alive on the host but not in the world: never shown.
+	if NpcWorld.is_idle_slot(s.type, s.state):
+		if n != null:
+			_remove(s.id)
+		return
 	if n == null:
 		n = NpcProxy.new()
 		n.entity_id = s.id
 		n.name = "Npc%d" % s.id
+		n.visual_builder = npc_visual_builder
 		add_child(n)
 		npcs[s.id] = n
 		npc_spawned.emit(n)
-	n.push_state(s, client.server_time_ms(), client.origin)
+	n.push_state(s, source.server_time_ms(), source.origin)
 
 
 func _on_entities_left(ids: PackedInt32Array) -> void:
@@ -248,6 +290,8 @@ func _drive_riders() -> void:
 
 # The nearest `max_vfx_directors` remote bikes each get a VfxDirector.
 func _assign_vfx() -> void:
+	if client == null:
+		return
 	while _vfx.size() < max_vfx_directors:
 		var d: Variant = _vfx_script.new()
 		if not (d is Node):

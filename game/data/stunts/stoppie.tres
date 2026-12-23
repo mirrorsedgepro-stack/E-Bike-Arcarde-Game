@@ -1,0 +1,19 @@
+[gd_resource type="Resource" script_class="StuntDefinition" format=3]
+
+[ext_resource type="Script" path="res://stunts/stunt_definition.gd" id="1_vjoj5"]
+
+[resource]
+script = ExtResource("1_vjoj5")
+id = &"stoppie"
+display_name = "Stoppie / Rolling Endo"
+order = 4
+tier = 2
+difficulty = 4
+base_xp = 65.0
+base_cash = 25.0
+per_second = true
+event_ids = Array[StringName]([&"stoppie", &"nose_wheelie"])
+requirement = "Front wheel only, rear lifted > 25 deg, modulated front brake without an endo flip"
+params = {
+"pitch_min_deg": 25.0
+}

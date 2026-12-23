@@ -463,6 +463,8 @@ func _validate_part(pid: StringName, reference: Dictionary, e: PackedStringArray
 		for tag: Variant in p.get(key, []):
 			if not PartData.KNOWN_TAGS.has(str(tag)):
 				e.append("%s: unknown tag '%s'" % [where, tag])
+	if p.has("level") and (not (p.level is int) or int(p.level) < 1 or int(p.level) > 50):
+		e.append("%s: 'level' must be an int 1..50" % where)
 	if p.has("drive") and not DRIVE_NAMES.has(p.drive):
 		e.append("%s: drive must be 'hub' or 'mid'" % where)
 	for flag: Variant in (p.get("flags", {}) as Dictionary):

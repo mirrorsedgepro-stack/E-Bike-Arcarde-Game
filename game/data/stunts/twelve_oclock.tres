@@ -1,0 +1,20 @@
+[gd_resource type="Resource" script_class="StuntDefinition" format=3]
+
+[ext_resource type="Script" path="res://stunts/stunt_definition.gd" id="1_ygh3d"]
+
+[resource]
+script = ExtResource("1_ygh3d")
+id = &"twelve_oclock"
+display_name = "12-O'Clock Scrape Wheelie"
+order = 8
+tier = 3
+difficulty = 6
+base_xp = 120.0
+base_cash = 50.0
+per_second = true
+requirement = "Pitch > 72 deg, rear scrape bar sparking on asphalt, feathered rear brake"
+params = {
+"brake_fraction": 0.1,
+"min_scrape_kmh": 10.0,
+"pitch_min_deg": 72.0
+}

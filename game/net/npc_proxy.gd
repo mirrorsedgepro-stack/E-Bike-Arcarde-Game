@@ -4,6 +4,11 @@ extends Node3D
 ## unit, helicopter, roadblock). Placeholder primitives by type until the art
 ## exists; same jitter buffer / interpolation as remote bikes. Group
 ## "npc_proxies"; police types are also in "police_units".
+##
+## The look is pluggable: `visual_builder` (set by NetWorldView) returns the
+## node to show for this proxy; if it has `update_from_proxy(proxy, delta)` it
+## is called every frame after interpolation. Pedestrians get no body at all
+## while a PedCrowdRenderer (group "ped_crowd") draws them.
 
 const GROUP := &"npc_proxies"
 const GROUP_POLICE := &"police_units"
@@ -24,6 +29,16 @@ var state := 0
 var last_update_ms := 0.0
 var render_time_ms := 0.0
 var mode := NetInterpBuffer.Mode.EMPTY
+## `func(proxy: NpcProxy) -> Node3D` or unset (placeholder boxes).
+var visual_builder := Callable()
+## Hidden by the presentation's distance cull / visual cap (interpolation
+## carries on, so colliders and the crowd renderer still get the pose).
+var culled := false:
+	set(v):
+		if culled != v:
+			culled = v
+			if _body != null:
+				_body.visible = not v
 
 var _floats := PackedFloat32Array()
 var _ints := PackedInt32Array()
@@ -35,6 +50,7 @@ var _bar_red: StandardMaterial3D
 var _bar_blue: StandardMaterial3D
 var _shown_flags := -1
 var _strobe := 0.0
+var _custom: Node3D
 
 
 func _init() -> void:
@@ -90,6 +106,10 @@ func advance(now_ms: float, delta: float) -> void:
 	if flags != _shown_flags:
 		_shown_flags = flags
 		_apply_flags()
+	if _custom != null:
+		if not culled:
+			_custom.call(&"update_from_proxy", self, delta)
+		return
 	if _bar_red != null and (flags & (P.NF_SIREN | P.NF_LIGHTS)) != 0:
 		# Fallback strobe when PoliceLightbar is not available.
 		_strobe = fposmod(_strobe + delta * 4.0, 1.0)
@@ -122,8 +142,19 @@ func _build() -> void:
 	_head_mat = null
 	_brake_mat = null
 	_shown_flags = -1
+	_custom = null
+	_body.visible = not culled
 	if is_police(npc_type):
 		add_to_group(GROUP_POLICE)
+	if npc_type == P.NPC_PEDESTRIAN and get_tree().get_first_node_in_group(&"ped_crowd") != null:
+		return                         # drawn by the crowd renderer (docs/PEDESTRIANS.md)
+	if visual_builder.is_valid():
+		var v: Variant = visual_builder.call(self)
+		if v is Node3D:
+			_body.add_child(v)
+			if (v as Node3D).has_method(&"update_from_proxy"):
+				_custom = v
+			return
 	match npc_type:
 		P.NPC_PEDESTRIAN:
 			var cap := CapsuleMesh.new()

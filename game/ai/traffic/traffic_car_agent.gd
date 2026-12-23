@@ -1442,6 +1442,29 @@ func _relocate() -> void:
 		speed = 0.0
 
 
+## Moves the car to lane `e` at arc length `at_s` (host: WorldSim keeps the
+## traffic of a large map around the riders). False, and nothing changes,
+## when the car is dormant or the spot is taken. The record carries
+## NF_TELEPORT for a moment, as after a stuck re-placement.
+func relocate_to(e: int, at_s: float) -> bool:
+	if dormant or shared == null or _h < 0 or not shared.span_free(e, at_s, p_len, 4.0):
+		return false
+	_release_all()
+	_plan_n = 0
+	_route_i = -1
+	_route.clear()
+	_stuck = 0.0
+	wait_s = 0.0
+	prev_edge = -1
+	_reset_transient()
+	_register(e, at_s)
+	v = 0.7 * minf(shared.edge_vmax[e], shared.graph.edge_speed_limit(e) * p_vfactor)
+	_teleport_t = 0.3
+	_yaw_valid = false
+	_output(0.033)
+	return true
+
+
 # ============================================================ lane changes ====
 
 func _discretionary() -> void:

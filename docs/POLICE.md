@@ -285,7 +285,12 @@ VFX: `NpcProxy` already builds the lightbar for police types and runs it from `N
 `PursuitClient` adds a `HeliSearchlight` child to every `NPC_POLICE_HELI` proxy (group `police_units`), aims it at
 `bike` and switches the beam with `NF_SPOTLIGHT`.
 
-### Network fields still needed
+### Network fields (protocol 2: implemented)
+
+Since protocol 2 `MSG_HEAT` carries every key of the table below (`net_messages.gd`, `INTEGRATION.md` §6), the
+server fills them from `HeatSystem.get_view()` and sends the outcome once; the estimates described here only
+apply to a server without a living world (debug heat on the demo population). Outcome `cleared` (heat removed
+without a verdict) pays and fines nothing.
 
 `MSG_HEAT` carries `player_id, heat, group_id, group_heat, group_state, members, units`. The client can derive the
 state line from `group_state`, but it has to **estimate** the evade bar and the stake from its own copy of
@@ -351,6 +356,7 @@ other jobs were running). No worker thread is used, so the 0.3 ms worker allowan
 * **Sensing is rate-limited** (5 Hz per pair, stretched up to 6× to hold 40 rays / s; roadblock cars and riders a
   unit is not assigned to are tested every third period), so a sighting can lag by up to about 1 s at heat 5 with
   several riders.
-* **Re-homing changes a unit's network id** until NpcWorld has the roaming API above.
-* **Multiplayer HUD values are estimates** and the outcome is inferred until the extra `MSG_HEAT` fields exist.
+* `NpcWorld.add_roaming()` / `remove_roaming()` exist now (integration): units keep their network id across chunk
+  borders; a unit whose own chunk is no longer active is still given up. `PoliceDirector.roam_slot_first` (default
+  24) is set by `WorldSim` to the map's chunk slot count (Tokyo: 28).
 * One helicopter per group; no spike strips, PIT manoeuvres, arrests on foot or damage to police vehicles.

@@ -1,0 +1,19 @@
+[gd_resource type="Resource" script_class="StuntDefinition" format=3]
+
+[ext_resource type="Script" path="res://stunts/stunt_definition.gd" id="1_3xljl"]
+
+[resource]
+script = ExtResource("1_3xljl")
+id = &"no_footer"
+display_name = "No-Footer / Can-Can"
+order = 5
+tier = 2
+category = &"leg"
+difficulty = 4
+base_xp = 160.0
+base_cash = 65.0
+event_ids = Array[StringName]([&"no_footer", &"can_can"])
+requirement = "Both feet off the pegs (or one crossed over the frame); feet back on the pegs before landing"
+params = {
+"min_air_s": 0.5
+}

@@ -30,6 +30,15 @@ const SAVE_VERSION := 1
 ## Validate the whole catalog when the node enters the tree (~0.1 s, once).
 @export var validate_on_ready := true
 
+## What new Garage nodes start with (tests of the cash economy switch it off).
+static var default_level_gates := true
+
+## Enforce the rider-level gates on purchases (StuntTuning.tier_gates and the
+## parts' "level"). Bikes and parts already owned are never taken away.
+var level_gates := default_level_gates
+## Rider progression the gates read; null = RiderProgression.instance().
+var progression: RiderProgression
+
 var catalog: GarageCatalog
 var catalog_errors: PackedStringArray = []
 var last_refusal := ""
@@ -135,7 +144,28 @@ func can_buy_bike(id: StringName) -> Dictionary:
 		return _no("Unknown bike", &"unknown")
 	if _bikes.has(id):
 		return _no("Already in your garage", &"owned")
+	var gate := _check_level(required_level_for_bike(id), "tier %d bikes" % int(catalog.bike(id).tier))
+	if not gate.ok:
+		return gate
 	return _check_cash(int(catalog.bike(id).price))
+
+
+## Rider level needed to buy this bike (1 = no gate).
+func required_level_for_bike(id: StringName) -> int:
+	if not level_gates or not catalog.has_bike(id) or id == BikeData.STARTER_BIKE:
+		return 1
+	return _progression().level_for_tier(int(catalog.bike(id).tier))
+
+
+## Rider level needed to buy this part (1 = no gate).
+func required_level_for_part(part_id: StringName) -> int:
+	if not level_gates or not catalog.has_part(part_id):
+		return 1
+	return _progression().level_for_part(catalog.part(part_id))
+
+
+func rider_level() -> int:
+	return _progression().level
 
 
 func buy_bike(id: StringName) -> bool:
@@ -204,6 +234,9 @@ func can_buy_part(bike_id: StringName, part_id: StringName) -> Dictionary:
 	var fit := _fit_check(bike_id, part_id)
 	if not fit.ok:
 		return fit
+	var gate := _check_level(required_level_for_part(part_id), "this part")
+	if not gate.ok:
+		return gate
 	return _check_cash(int(catalog.part(part_id).price))
 
 
@@ -438,6 +471,20 @@ func _no(reason: String, code: StringName) -> Dictionary:
 func _refuse(reason: String) -> bool:
 	last_refusal = reason
 	return false
+
+
+func _progression() -> RiderProgression:
+	return progression if progression != null else RiderProgression.instance()
+
+
+## Code &"level": the rider's level is below the gate.
+func _check_level(needed: int, what: String) -> Dictionary:
+	if not level_gates or needed <= 1:
+		return _yes()
+	var have := _progression().level
+	if have < needed:
+		return _no("Reach rider level %d to buy %s (you are level %d)" % [needed, what, have], &"level")
+	return _yes()
 
 
 func _check_cash(price: int) -> Dictionary:

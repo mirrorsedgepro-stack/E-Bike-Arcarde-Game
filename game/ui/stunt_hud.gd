@@ -1,8 +1,19 @@
 class_name StuntHud
 extends Control
-## Stunt / combo HUD, built in code. Shows the live combo (active stunts with
-## their measurements, recent scores, pot x multiplier, grace-timer bar), a
-## banked / lost popup and the wallet cash. Display only: no input, no focus.
+## Stunt / combo / progression HUD, built in code (the design calls it
+## res://scenes/ui/stunt_hud.tscn; this project builds its HUDs in script).
+## Display only: no input, no focus.
+##
+##   right edge, mid-height   cash, rider level + XP bar + title badge, then
+##                            the combo panel: live trick with its measurement,
+##                            freshness, recent scores, unbanked XP x multiplier,
+##                            unbanked cash, grace-timer bar
+##   centre, below the middle landing stamp (STOMPED! 1.5x / SKETCHY 0.5x /
+##                            BAILED!) and the banked / lost popup
+##   centre, above the middle level-up, mastery and title toasts
+##
+## The top-right corner (online leaderboard), the top centre (heat HUD) and
+## the bottom edge (speed, info, bars) are left alone.
 ##
 ## Add it under any CanvasLayer (or straight under a Node: it fills the
 ## viewport). It finds the `stunt_scorer` group by itself, or call set_scorer().
@@ -12,31 +23,49 @@ const TEXT_HZ := 15.0
 const FEED_LINES := 4
 const FEED_SECONDS := 3.5
 const POPUP_SECONDS := 2.6
+const STAMP_SECONDS := 1.8
+const TOAST_SECONDS := 3.2
 const CASH_FLASH_SECONDS := 1.6
+## Top of the right-hand block, px below the top edge (clear of the leaderboard).
+const BLOCK_TOP := 380
+const BLOCK_WIDTH := 420
 
 const COLOR_TEXT := Color(1, 1, 1)
 const COLOR_DIM := Color(0.78, 0.82, 0.88)
 const COLOR_GOOD := Color(0.45, 1.0, 0.55)
 const COLOR_BAD := Color(1.0, 0.38, 0.32)
+const COLOR_WARN := Color(1.0, 0.62, 0.2)
 const COLOR_ACCENT := Color(1.0, 0.82, 0.25)
+const COLOR_XP := Color(0.45, 0.78, 1.0)
 
 var _scorer: Node
 var _wallet: Node
+var _progression: RiderProgression
 var _text_timer := 0.0
 var _popup_timer := 0.0
+var _stamp_timer := 0.0
+var _toast_timer := 0.0
 var _cash_flash_timer := 0.0
 var _shown_cash := -1
+var _toasts: Array = []            # queued [title, sub, color]
 
 var _cash_label: Label
 var _cash_delta_label: Label
+var _level_label: Label
+var _title_label: Label
+var _xp_bar: ProgressBar
 var _panel: PanelContainer
 var _live_label: Label
+var _fresh_label: Label
 var _feed_label: Label
 var _score_label: Label
 var _pending_label: Label
 var _timer_bar: ProgressBar
+var _stamp_label: Label
 var _popup_label: Label
 var _popup_sub_label: Label
+var _toast_label: Label
+var _toast_sub_label: Label
 
 var _feed_text: PackedStringArray = []
 var _feed_age: PackedFloat32Array = []
@@ -54,8 +83,22 @@ func _ready() -> void:
 		_set_cash(_wallet.cash)
 	else:
 		_cash_label.visible = false
+	_progression = RiderProgression.instance()
+	_progression.level_up.connect(_on_level_up)
+	_progression.mastery_up.connect(_on_mastery_up)
+	_progression.title_unlocked.connect(_on_title_unlocked)
+	_progression.changed.connect(_refresh_progression)
+	_refresh_progression()
 	if _scorer == null:
 		set_scorer(get_tree().get_first_node_in_group(&"stunt_scorer"))
+
+
+func _exit_tree() -> void:
+	if _progression != null and _progression.changed.is_connected(_refresh_progression):
+		_progression.level_up.disconnect(_on_level_up)
+		_progression.mastery_up.disconnect(_on_mastery_up)
+		_progression.title_unlocked.disconnect(_on_title_unlocked)
+		_progression.changed.disconnect(_refresh_progression)
 
 
 ## Binds the HUD to a StuntScorer (or any node with the same signals and get_state()).
@@ -83,6 +126,31 @@ func set_scorer(scorer: Node) -> void:
 
 
 func _process(delta: float) -> void:
+	if _popup_timer > 0.0:
+		_popup_timer -= delta
+		var a := clampf(_popup_timer / 0.5, 0.0, 1.0)
+		_popup_label.modulate.a = a
+		_popup_sub_label.modulate.a = a
+	if _stamp_timer > 0.0:
+		_stamp_timer -= delta
+		_stamp_label.modulate.a = clampf(_stamp_timer / 0.4, 0.0, 1.0)
+	if _toast_timer > 0.0:
+		_toast_timer -= delta
+		var a := clampf(_toast_timer / 0.5, 0.0, 1.0)
+		_toast_label.modulate.a = a
+		_toast_sub_label.modulate.a = a
+	elif not _toasts.is_empty():
+		var t: Array = _toasts.pop_front()
+		_toast_label.text = t[0]
+		_toast_sub_label.text = t[1]
+		_toast_label.add_theme_color_override(&"font_color", t[2])
+		_toast_label.modulate.a = 1.0
+		_toast_sub_label.modulate.a = 1.0
+		_toast_timer = TOAST_SECONDS
+	if _cash_flash_timer > 0.0:
+		_cash_flash_timer -= delta
+		_cash_delta_label.modulate.a = clampf(_cash_flash_timer / 0.5, 0.0, 1.0)
+
 	if not is_instance_valid(_scorer):
 		_scorer = null
 		set_scorer(get_tree().get_first_node_in_group(&"stunt_scorer"))
@@ -90,19 +158,10 @@ func _process(delta: float) -> void:
 			_panel.visible = false
 			return
 
-	if _popup_timer > 0.0:
-		_popup_timer -= delta
-		var a := clampf(_popup_timer / 0.5, 0.0, 1.0)
-		_popup_label.modulate.a = a
-		_popup_sub_label.modulate.a = a
-	if _cash_flash_timer > 0.0:
-		_cash_flash_timer -= delta
-		_cash_delta_label.modulate.a = clampf(_cash_flash_timer / 0.5, 0.0, 1.0)
-
 	var state: Dictionary = _scorer.get_state()
 	var combo_active: bool = state.get("combo_active", state.combo_score > 0)
 	var active: Array = state.active
-	var grace: float = state.get("combo_grace", 3.0)
+	var grace: float = state.get("combo_grace", 2.5)
 	_timer_bar.value = state.combo_time_left / grace if grace > 0.0 else 0.0
 
 	_text_timer -= delta
@@ -139,9 +198,21 @@ func _process(delta: float) -> void:
 		_live_label.text = live
 		_live_label.visible = not live.is_empty()
 
+	# Freshness of the trick in progress (or of the last one scored).
+	var fresh: float = state.get("freshness", 1.0)
+	_fresh_label.visible = combo_active or not active.is_empty()
+	if fresh >= 0.999:
+		_fresh_label.text = "FRESH  x1.0"
+		_fresh_label.add_theme_color_override(&"font_color", COLOR_GOOD)
+	else:
+		_fresh_label.text = "STALE  x%.2f" % fresh
+		_fresh_label.add_theme_color_override(&"font_color", COLOR_WARN if fresh > 0.4 else COLOR_BAD)
+
 	if combo_active:
-		_score_label.text = "%s  x%.1f" % [_thousands(state.combo_score), state.multiplier]
-		_pending_label.text = "$%s unbanked" % _thousands(state.get("pending_cash", 0))
+		_score_label.text = "%s XP  x%.1f" % [_thousands(state.combo_score), state.multiplier]
+		_pending_label.text = "+%s XP  $%s unbanked  %s" % [
+			_thousands(state.get("pending_xp", state.combo_score)), _thousands(state.get("pending_cash", 0)),
+			state.get("mode_tag", "")]
 	_score_label.visible = combo_active
 	_pending_label.visible = combo_active
 	_timer_bar.visible = combo_active
@@ -149,13 +220,33 @@ func _process(delta: float) -> void:
 
 # ---------------------------------------------------------------- signals ---
 
-func _on_stunt_scored(id: StringName, points: int, _detail: Dictionary) -> void:
-	_push_feed("%s  +%s" % [StuntTable.display_name(id), _thousands(points)])
+func _on_stunt_scored(id: StringName, points: int, detail: Dictionary) -> void:
+	var line := "%s  +%s XP" % [StuntTable.display_name(id), _thousands(points)]
+	var b: Variant = detail.get("breakdown")
+	if b is Dictionary:
+		if float(b.freshness) < 0.999:
+			line += "  stale x%.2f" % float(b.freshness)
+		if float(b.risk) > 1.001:
+			line += "  risk x%.2f" % float(b.risk)
+		if float(b.bike) > 1.001:
+			line += "  bike x%.2f" % float(b.bike)
+	_push_feed(line)
 
 
-func _on_landing_judged(quality: int, _detail: Dictionary) -> void:
-	if quality == StuntDetector.Landing.SKETCHY:
-		_push_feed("SKETCHY LANDING  x0.5")
+func _on_landing_judged(quality: int, detail: Dictionary) -> void:
+	var t := StuntCatalog.shared().tuning
+	match detail.get("grade", &""):
+		&"stomped":
+			_show_stamp("STOMPED! %.1fx" % t.landing_stomped, COLOR_ACCENT)
+		&"sketchy":
+			_show_stamp("SKETCHY %.1fx" % t.landing_sketchy, COLOR_WARN)
+		&"crash":
+			_show_stamp("BAILED!", COLOR_BAD)
+		_:
+			if quality == StuntDetector.Landing.SKETCHY:
+				_show_stamp("SKETCHY %.1fx" % t.landing_sketchy, COLOR_WARN)
+			elif quality == StuntDetector.Landing.CRASH:
+				_show_stamp("BAILED!", COLOR_BAD)
 
 
 func _on_bonus_added(id: StringName, cash: int) -> void:
@@ -163,12 +254,14 @@ func _on_bonus_added(id: StringName, cash: int) -> void:
 
 
 func _on_combo_banked(cash: int, score: int, multiplier: float) -> void:
-	_show_popup("BANKED  +$%s" % _thousands(cash), "%s x%.1f" % [_thousands(score), multiplier], COLOR_GOOD)
+	_show_popup("BANKED  +%s XP  +$%s" % [_thousands(score), _thousands(cash)], "combo x%.1f" % multiplier, COLOR_GOOD)
 
 
 func _on_combo_lost(score: int, reason: StringName) -> void:
 	var why := "BAILED" if reason == &"bail" else ("BUSTED" if reason == &"busted" else "CRASHED")
-	_show_popup("COMBO LOST", "%s  -%s" % [why, _thousands(score)], COLOR_BAD)
+	if reason == &"bail" or reason == &"crash":
+		_show_stamp("BAILED!", COLOR_BAD)
+	_show_popup("COMBO LOST", "%s  -%s XP" % [why, _thousands(score)], COLOR_BAD)
 
 
 func _on_cash_changed(cash: int, delta: int, _reason: String) -> void:
@@ -178,6 +271,31 @@ func _on_cash_changed(cash: int, delta: int, _reason: String) -> void:
 		_cash_delta_label.add_theme_color_override(&"font_color", COLOR_GOOD if delta > 0 else COLOR_BAD)
 		_cash_delta_label.modulate.a = 1.0
 		_cash_flash_timer = CASH_FLASH_SECONDS
+
+
+func _on_level_up(level: int, unlocked: String) -> void:
+	_toasts.append(["RIDER LEVEL %d" % level, ("UNLOCKED: " + unlocked) if unlocked != "" else "", COLOR_XP])
+
+
+func _on_mastery_up(discipline: StringName, level: int) -> void:
+	_toasts.append(["%s MASTERY %d" % [_progression.discipline_name(discipline).to_upper(), level], "", COLOR_GOOD])
+
+
+func _on_title_unlocked(_id: StringName, text: String) -> void:
+	_toasts.append(["TITLE UNLOCKED", text, COLOR_ACCENT])
+
+
+func _refresh_progression() -> void:
+	if _progression == null or _level_label == null:
+		return
+	if _progression.is_max_level():
+		_level_label.text = "LV %d  MAX" % _progression.level
+	else:
+		_level_label.text = "LV %d   %s / %s XP" % [_progression.level,
+				_thousands(_progression.xp_in_level), _thousands(_progression.xp_for_next())]
+	_xp_bar.value = _progression.level_progress()
+	_title_label.text = _progression.active_title
+	_title_label.visible = _progression.active_title != ""
 
 
 # ---------------------------------------------------------------- helpers ---
@@ -192,11 +310,17 @@ func _live_line(id: StringName, detector: StuntDetector) -> String:
 			return "%s  %d m  %d°" % [stunt_name, int(v.x), int(v.y)]
 		StuntTable.SCRAPE:
 			return "%s  %d m" % [stunt_name, int(v.x)]
+		StuntTable.TWELVE_OCLOCK:
+			return "%s  %.1f s  %d°" % [stunt_name, v.x, int(v.y)]
+		StuntTable.GRIND_5050, StuntTable.GRIND_FEEBLE:
+			return "%s  %.1f s  %d m" % [stunt_name, v.x, int(v.y)]
+		StuntTable.SCRUB:
+			return "%s  %d°" % [stunt_name, int(v.x)]
 		StuntTable.STOPPIE, StuntTable.NOSE_WHEELIE, StuntTable.DRIFT, StuntTable.LEG_OUT_DRIFT:
 			return "%s  %d m  %d°" % [stunt_name, int(v.x), int(v.y)]
 		StuntTable.AIR:
 			return "%s  %.1f s  %.1f m" % [stunt_name, v.x, maxf(v.y, 0.0)]
-		StuntTable.BACKFLIP, StuntTable.FRONTFLIP, StuntTable.SPIN:
+		StuntTable.BACKFLIP, StuntTable.FRONTFLIP, StuntTable.SPIN, StuntTable.SPIN_360:
 			return "%s  %d°" % [stunt_name, int(v.y)]
 		StuntTable.WHIP:
 			return "%s  %d°" % [stunt_name, int(v.x)]
@@ -224,6 +348,13 @@ func _show_popup(title: String, sub: String, color: Color) -> void:
 	_popup_timer = POPUP_SECONDS
 
 
+func _show_stamp(text: String, color: Color) -> void:
+	_stamp_label.text = text
+	_stamp_label.add_theme_color_override(&"font_color", color)
+	_stamp_label.modulate.a = 1.0
+	_stamp_timer = STAMP_SECONDS
+
+
 func _set_cash(cash: int) -> void:
 	if cash != _shown_cash:
 		_shown_cash = cash
@@ -240,80 +371,87 @@ static func _thousands(value: int) -> String:
 
 
 func _build() -> void:
-	# Cash, top right.
-	_cash_label = _label(self, 40, HORIZONTAL_ALIGNMENT_RIGHT, COLOR_ACCENT)
-	_cash_label.set_anchors_preset(Control.PRESET_TOP_RIGHT)
-	_cash_label.offset_left = -420
-	_cash_label.offset_right = -32
-	_cash_label.offset_top = 22
-	_cash_label.offset_bottom = 72
-	_cash_delta_label = _label(self, 26, HORIZONTAL_ALIGNMENT_RIGHT, COLOR_GOOD)
-	_cash_delta_label.set_anchors_preset(Control.PRESET_TOP_RIGHT)
-	_cash_delta_label.offset_left = -420
-	_cash_delta_label.offset_right = -32
-	_cash_delta_label.offset_top = 72
-	_cash_delta_label.offset_bottom = 106
-	_cash_delta_label.modulate.a = 0.0
+	# Right-hand block: cash, level, XP bar, title, then the combo panel.
+	var block := VBoxContainer.new()
+	block.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	block.set_anchors_preset(Control.PRESET_TOP_RIGHT)
+	block.grow_horizontal = Control.GROW_DIRECTION_BEGIN
+	block.offset_left = -(BLOCK_WIDTH + 32)
+	block.offset_right = -32
+	block.offset_top = BLOCK_TOP
+	block.add_theme_constant_override(&"separation", 2)
+	add_child(block)
 
-	# Combo panel, right edge, upper third.
+	_cash_label = _label(block, 36, HORIZONTAL_ALIGNMENT_RIGHT, COLOR_ACCENT)
+	_cash_delta_label = _label(block, 22, HORIZONTAL_ALIGNMENT_RIGHT, COLOR_GOOD)
+	_cash_delta_label.modulate.a = 0.0
+	_level_label = _label(block, 20, HORIZONTAL_ALIGNMENT_RIGHT, COLOR_XP)
+	_xp_bar = _bar(block, COLOR_XP, 6)
+	_title_label = _label(block, 20, HORIZONTAL_ALIGNMENT_RIGHT, COLOR_ACCENT)
+	_title_label.visible = false
+
 	_panel = PanelContainer.new()
 	_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_panel.set_anchors_preset(Control.PRESET_TOP_RIGHT)
-	_panel.grow_horizontal = Control.GROW_DIRECTION_BEGIN
-	_panel.offset_left = -452
-	_panel.offset_right = -32
-	_panel.offset_top = 130
 	var style := StyleBoxFlat.new()
 	style.bg_color = Color(0.04, 0.05, 0.07, 0.62)
 	style.set_corner_radius_all(10)
-	style.set_content_margin_all(16)
+	style.set_content_margin_all(14)
 	_panel.add_theme_stylebox_override(&"panel", style)
 	_panel.visible = false
-	add_child(_panel)
+	block.add_child(_panel)
 
 	var box := VBoxContainer.new()
 	box.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	box.add_theme_constant_override(&"separation", 6)
+	box.add_theme_constant_override(&"separation", 4)
 	_panel.add_child(box)
 
-	_live_label = _label(box, 30, HORIZONTAL_ALIGNMENT_RIGHT, COLOR_TEXT)
+	_live_label = _label(box, 28, HORIZONTAL_ALIGNMENT_RIGHT, COLOR_TEXT)
 	_live_label.visible = false
-	_feed_label = _label(box, 22, HORIZONTAL_ALIGNMENT_RIGHT, COLOR_DIM)
-	_score_label = _label(box, 44, HORIZONTAL_ALIGNMENT_RIGHT, COLOR_ACCENT)
-	_pending_label = _label(box, 22, HORIZONTAL_ALIGNMENT_RIGHT, COLOR_GOOD)
+	_fresh_label = _label(box, 18, HORIZONTAL_ALIGNMENT_RIGHT, COLOR_GOOD)
+	_feed_label = _label(box, 20, HORIZONTAL_ALIGNMENT_RIGHT, COLOR_DIM)
+	_score_label = _label(box, 40, HORIZONTAL_ALIGNMENT_RIGHT, COLOR_ACCENT)
+	_pending_label = _label(box, 20, HORIZONTAL_ALIGNMENT_RIGHT, COLOR_GOOD)
+	_timer_bar = _bar(box, COLOR_ACCENT, 10)
 
-	_timer_bar = ProgressBar.new()
-	_timer_bar.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_timer_bar.min_value = 0.0
-	_timer_bar.max_value = 1.0
-	_timer_bar.step = 0.0
-	_timer_bar.show_percentage = false
-	_timer_bar.custom_minimum_size = Vector2(388, 10)
+	# Landing stamp and banked / lost popup: centre, below the middle (the heat
+	# banner and the HUD message sit above it, the speed readout below).
+	_stamp_label = _centre_label(72, COLOR_ACCENT, 60, 140)
+	_popup_label = _centre_label(44, COLOR_GOOD, 150, 204)
+	_popup_sub_label = _centre_label(26, COLOR_TEXT, 204, 240)
+	# Level / mastery / title toasts: centre, above the middle.
+	_toast_label = _centre_label(48, COLOR_XP, -270, -212)
+	_toast_sub_label = _centre_label(24, COLOR_TEXT, -212, -178)
+
+
+func _centre_label(font_size: int, color: Color, top: int, bottom: int) -> Label:
+	var label := _label(self, font_size, HORIZONTAL_ALIGNMENT_CENTER, color)
+	label.set_anchors_preset(Control.PRESET_CENTER)
+	label.offset_left = -640
+	label.offset_right = 640
+	label.offset_top = top
+	label.offset_bottom = bottom
+	label.modulate.a = 0.0
+	return label
+
+
+func _bar(parent: Node, fill: Color, height: int) -> ProgressBar:
+	var bar := ProgressBar.new()
+	bar.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	bar.min_value = 0.0
+	bar.max_value = 1.0
+	bar.step = 0.0
+	bar.show_percentage = false
+	bar.custom_minimum_size = Vector2(BLOCK_WIDTH - 32, height)
 	var bar_bg := StyleBoxFlat.new()
 	bar_bg.bg_color = Color(1, 1, 1, 0.15)
-	bar_bg.set_corner_radius_all(5)
+	bar_bg.set_corner_radius_all(height / 2)
 	var bar_fill := StyleBoxFlat.new()
-	bar_fill.bg_color = COLOR_ACCENT
-	bar_fill.set_corner_radius_all(5)
-	_timer_bar.add_theme_stylebox_override(&"background", bar_bg)
-	_timer_bar.add_theme_stylebox_override(&"fill", bar_fill)
-	box.add_child(_timer_bar)
-
-	# Banked / lost popup, upper centre.
-	_popup_label = _label(self, 64, HORIZONTAL_ALIGNMENT_CENTER, COLOR_GOOD)
-	_popup_label.set_anchors_preset(Control.PRESET_CENTER_TOP)
-	_popup_label.offset_left = -500
-	_popup_label.offset_right = 500
-	_popup_label.offset_top = 150
-	_popup_label.offset_bottom = 230
-	_popup_label.modulate.a = 0.0
-	_popup_sub_label = _label(self, 30, HORIZONTAL_ALIGNMENT_CENTER, COLOR_TEXT)
-	_popup_sub_label.set_anchors_preset(Control.PRESET_CENTER_TOP)
-	_popup_sub_label.offset_left = -500
-	_popup_sub_label.offset_right = 500
-	_popup_sub_label.offset_top = 228
-	_popup_sub_label.offset_bottom = 270
-	_popup_sub_label.modulate.a = 0.0
+	bar_fill.bg_color = fill
+	bar_fill.set_corner_radius_all(height / 2)
+	bar.add_theme_stylebox_override(&"background", bar_bg)
+	bar.add_theme_stylebox_override(&"fill", bar_fill)
+	parent.add_child(bar)
+	return bar
 
 
 func _label(parent: Node, font_size: int, align: HorizontalAlignment, color: Color) -> Label:
