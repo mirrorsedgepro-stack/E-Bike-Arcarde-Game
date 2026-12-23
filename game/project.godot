@@ -18,6 +18,8 @@ config/features=PackedStringArray("4.8", "Forward Plus")
 [autoload]
 
 Quality="*res://settings/quality.gd"
+SaveGame="*res://core/save_game.gd"
+Wallet="*res://economy/wallet.gd"
 
 [display]
 
