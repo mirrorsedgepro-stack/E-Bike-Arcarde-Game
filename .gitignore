@@ -17,3 +17,6 @@ assets_cache/
 /3d models/
 
 .claude/
+
+# Third-party addons are fetched by scripts/assets (Kenney particles, Terrain3D)
+game/addons/

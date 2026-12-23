@@ -1,0 +1,28 @@
+{
+  "_comment": [
+    "Ledger of every third-party 3D model and animation used by the game. One entry per file under res://assets/models. gen_attribution.py turns this into docs/ATTRIBUTION.md; fetch_models.py check validates it against the files on disk.",
+    "Nothing here is downloaded automatically: Sketchfab needs a logged-in account / API token, Mixamo an Adobe ID, and kenney.nl / quaternius.com expose no stable direct download URLs. See docs/ASSETS.md for the checklist.",
+    "Allowed licences: CC0-1.0, CC-BY-4.0 (attribution text is mandatory), project (made for this game). Anything NC / ND / SA or 'Standard' / 'Editorial' is rejected by the checker.",
+    "category decides the triangle budget (LOD0): hero_bike 25000, rider 20000, traffic_car 5000, police_car 8000, helicopter 8000, pedestrian 3000, prop 1500, kit unlimited.",
+    "redistributable=false marks files that may be shipped inside the built game but must not be committed to a public repository (Mixamo). They stay under the git-ignored game/assets/models/_private/."
+  ],
+  "schema": 1,
+  "budgets_tris": {"hero_bike": 25000, "rider": 20000, "traffic_car": 5000, "police_car": 8000, "helicopter": 8000, "pedestrian": 3000, "prop": 1500, "kit": 0},
+  "allowed_licenses": ["CC0-1.0", "CC-BY-4.0", "project"],
+  "models": [],
+  "template": {
+    "file": "bikes/mx_frame_base.glb",
+    "category": "hero_bike",
+    "title": "Name of the model as published",
+    "source": "sketchfab | kenney | quaternius | mixamo | project",
+    "source_url": "https://sketchfab.com/3d-models/<slug>-<uid>",
+    "author": "Author name (profile URL)",
+    "license": "CC-BY-4.0",
+    "license_url": "https://creativecommons.org/licenses/by/4.0/",
+    "attribution": "\"<Title>\" (<source_url>) by <author>, licensed under CC BY 4.0. Decimated and re-textured.",
+    "modified": true,
+    "redistributable": true,
+    "downloaded": "2026-12-23",
+    "notes": "What was changed: decimated from 180k to 24k tris, logos removed, livery replaced."
+  }
+}

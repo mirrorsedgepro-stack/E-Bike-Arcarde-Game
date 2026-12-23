@@ -1,0 +1,66 @@
+{
+  "_comment": [
+    "VFX sprite sources. fetch_vfx.py reads this; gen_attribution.py lists it in docs/ATTRIBUTION.md.",
+    "The Phase 0 brief named Godot AssetLib asset 678 for the Kenney Particle Pack. Asset 678 is the 'Third Person Shooter (TPS) Demo'; the particle pack is asset 784 (Godot 4) / 783 (Godot 3). Checked against https://godotengine.org/asset-library/api/asset/<id> on 2026-12-23.",
+    "The brief also named Unity's VisualEffectGraph-Samples for smoke flipbooks. That repository is under the Unity Companion License (use only with Unity), so it is deliberately absent here."
+  ],
+  "schema": 1,
+  "kenney_particle_pack": {
+    "title": "Kenney Particle Pack (Godot AssetLib packaging by Calinou)",
+    "assetlib_id": 784,
+    "assetlib_api": "https://godotengine.org/asset-library/api/asset/784",
+    "page_url": "https://godotengine.org/asset-library/asset/784",
+    "upstream_url": "https://kenney.nl/assets/particle-pack",
+    "repo_url": "https://github.com/Calinou/kenney-particle-pack",
+    "pinned_commit": "7e801dc538996622a91327bb1dd5879cf977aa09",
+    "author": "Kenney (kenney.nl); Godot packaging by Hugo Locurcio (Calinou)",
+    "license": "CC0-1.0",
+    "install_dir": "addons/kenney_particle_pack"
+  },
+  "opengameart": [
+    {
+      "id": "smoke-aura",
+      "title": "Smoke Aura",
+      "page_url": "https://opengameart.org/content/smoke-aura",
+      "author": "tehwave",
+      "license": "CC0-1.0",
+      "files": ["https://opengameart.org/sites/default/files/Smoke15Frames_0.png",
+                "https://opengameart.org/sites/default/files/Smoke30Frames_0.png",
+                "https://opengameart.org/sites/default/files/Smoke45Frames_0.png"],
+      "notes": "Animated smoke sprite sheets. Re-slice into the game's 4x4 / 8x8 512 px layout with flipbook_tool.py assemble --src-grid."
+    },
+    {
+      "id": "smoke-particle-assets",
+      "title": "Smoke particle assets",
+      "page_url": "https://opengameart.org/content/smoke-particle-assets",
+      "author": "Kenney, submitted by RaoulWB",
+      "license": "CC0-1.0",
+      "files": ["https://opengameart.org/sites/default/files/smokeParticleAssets.zip"],
+      "notes": "Individual puff sprites; assemble a sequence with flipbook_tool.py assemble."
+    },
+    {
+      "id": "particle-pack-80-sprites",
+      "title": "Particle Pack (80+ sprites)",
+      "page_url": "https://opengameart.org/content/particle-pack-80-sprites",
+      "author": "Kenney, submitted by Prime_8",
+      "license": "CC0-1.0",
+      "files": ["https://opengameart.org/sites/default/files/kenney_particlePack.zip"],
+      "notes": "Mirror of the Kenney pack; only needed if the AssetLib / GitHub source is unavailable."
+    }
+  ],
+  "procedural": {
+    "title": "Procedural flipbooks, dirt mask and droplet",
+    "generator": "scripts/assets/flipbook_tool.py generate-set",
+    "author": "this project",
+    "license": "project licence (generated, no third-party content)",
+    "outputs": ["dust_flipbook_4x4.png", "smoke_flipbook_4x4.png", "mist_flipbook_4x4.png", "dirt_mask.png", "droplet.png", "vfx_texture_set.tres"]
+  },
+  "excluded": [
+    {
+      "title": "Unity VisualEffectGraph-Samples",
+      "url": "https://github.com/Unity-Technologies/VisualEffectGraph-Samples",
+      "license": "Unity Companion License",
+      "reason": "Licensed for Unity-dependent projects only; its textures may not be used in a Godot game. Not fetched."
+    }
+  ]
+}

@@ -1,58 +1,69 @@
 #!/usr/bin/env bash
-# setup-arch.sh — prepare an Arch Linux / CachyOS machine to build and run the
-# e-bike simulator (see docs/ARCHITECTURE.md §9).
+# setup-arch.sh — check an Arch Linux / CachyOS machine for building and
+# running the e-bike simulator (see docs/ARCHITECTURE.md §9) and print, or
+# with --install run, the one root step.
 #
-# Idempotent: packages are installed with `pacman -S --needed`, the udev rule
-# is only copied when it differs from the installed one. Nothing that needs
-# root happens without it being printed first.
+# Packages are NOT listed here. The single root installer is
+# scripts/install-deps-sudo.sh (official repos only, `pacman -S --needed`);
+# this script calls it and then verifies the result as the normal user:
+# Vulkan device, audio server, DualSense udev rule, Python modules for the
+# asset pipeline, and the optional project venv.
 #
-#   scripts/setup-arch.sh                 # core build + runtime dependencies
-#   scripts/setup-arch.sh --importer      # + Phase 3 world-importer tools
-#   scripts/setup-arch.sh --udev          # + install the DualSense hidraw rule
+#   scripts/setup-arch.sh                 # check only; print what to run
+#   scripts/setup-arch.sh --install       # run `sudo scripts/install-deps-sudo.sh --no-art`
+#   scripts/setup-arch.sh --install --assets   # ... including blender, krita, gimp, qgis
+#   scripts/setup-arch.sh --assets        # check the Phase 0 asset-pipeline tools too
+#   scripts/setup-arch.sh --venv          # create .venv/ with the pip fallbacks (no root)
+#   scripts/setup-arch.sh --udev          # install the DualSense hidraw rule only
 #   scripts/setup-arch.sh --dry-run ...   # print the plan, change nothing
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
+INSTALLER="${SCRIPT_DIR}/install-deps-sudo.sh"
 UDEV_SRC_DIR="${ROOT_DIR}/native/feedback/udev"
 UDEV_DST_DIR="/etc/udev/rules.d"
 
-# Build toolchain, engine, input, audio and Vulkan stack (official repos only).
-CORE_PKGS=(
-    base-devel git cmake ninja python
-    godot
-    sdl3
-    pipewire pipewire-pulse wireplumber
-    mesa vulkan-radeon vulkan-icd-loader vulkan-tools
+# Commands this script expects after the installer ran (checked, not installed here).
+CORE_CMDS=(git cmake ninja python3 godot vulkaninfo)
+ASSET_CMDS=(gdalinfo blender krita gimp qgis curl unzip)
+# Python modules of the asset pipeline: "import name:pacman package:pip name".
+ASSET_PY_MODULES=(
+    "PIL:python-pillow:Pillow"
+    "numpy:python-numpy:numpy"
+    "pyproj:python-pyproj:pyproj"
+    "shapely:python-shapely:shapely"
+    "osgeo.gdal:python-gdal:rasterio"
+    "osmium:python-osmium:osmium"
 )
-# Nice to have: measuring and linting. Installed with --extras.
-EXTRA_PKGS=(mangohud perf shellcheck)
-# Phase 3 offline world importer (OSM + DEM processing). Installed with --importer.
-# osmium-tool is not in the official repos (AUR); python-osmium covers our needs.
-IMPORTER_PKGS=(
-    gdal python-gdal python-osmium
-    python-numpy python-scipy python-shapely python-pyproj python-pillow
-)
+# No official package (checked with `pacman -Si` on 2026-12-23): osmium-tool,
+# python-rasterio, material-maker. The pipeline needs none of them: GDAL's
+# Python binding replaces rasterio and pyosmium replaces the osmium CLI.
+VENV_PIP_PKGS=(numpy pyproj shapely Pillow rasterio osmium)
 
-WITH_IMPORTER=0
-WITH_EXTRAS=0
+WITH_INSTALL=0
+WITH_ASSETS=0
+WITH_VENV=0
 WITH_UDEV=0
 DRY_RUN=0
-NOCONFIRM=0
 
 usage() {
     cat <<'EOF'
 Usage: scripts/setup-arch.sh [options]
 
-  --importer    also install the Phase 3 world-importer tools (GDAL, osmium, numpy ...)
-  --extras      also install optional tools (mangohud, perf, shellcheck)
+  --install     run the root installer: sudo scripts/install-deps-sudo.sh --no-art
+                (add --assets to include blender, krita, gimp and qgis, about 2 GB)
+  --assets      also check the Phase 0 asset-pipeline tools and Python modules
+  --venv        create .venv/ and pip-install the asset-pipeline modules there
+                (fallback for machines without root; rasterio stands in for python-gdal)
   --udev        install the DualSense hidraw udev rule(s) from native/feedback/udev/
                 (without this flag the rule and the commands are only printed)
-  --noconfirm   pass --noconfirm to pacman
+  --upgrade     pass --upgrade to the installer (pacman -Syu first)
   --dry-run     print everything that would be done, change nothing
   -h, --help    this text
 
 Never run this script as root; it calls sudo itself for the steps that need it.
+Package lists live in scripts/install-deps-sudo.sh only.
 EOF
 }
 
@@ -60,6 +71,14 @@ log()  { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 info() { printf '    %s\n' "$*"; }
 warn() { printf '\033[1;33mwarning:\033[0m %s\n' "$*" >&2; }
 die()  { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
+
+# Print a command and run it even in a dry run (for read-only commands).
+run_always() {
+    printf '    $'
+    printf ' %q' "$@"
+    printf '\n'
+    "$@"
+}
 
 # Print a command, and run it unless --dry-run was given.
 run() {
@@ -71,12 +90,15 @@ run() {
     fi
 }
 
+WITH_UPGRADE=0
 while (( $# > 0 )); do
     case "$1" in
-        --importer)  WITH_IMPORTER=1 ;;
-        --extras)    WITH_EXTRAS=1 ;;
+        --install)   WITH_INSTALL=1 ;;
+        --assets|--importer) WITH_ASSETS=1 ;;   # --importer: old name, kept working
+        --venv)      WITH_VENV=1 ;;
         --udev)      WITH_UDEV=1 ;;
-        --noconfirm) NOCONFIRM=1 ;;
+        --upgrade)   WITH_UPGRADE=1 ;;
+        --extras|--noconfirm) warn "$1 is obsolete: install-deps-sudo.sh installs the dev tools as well" ;;
         --dry-run)   DRY_RUN=1 ;;
         -h|--help)   usage; exit 0 ;;
         *)           usage >&2; die "unknown option: $1" ;;
@@ -90,19 +112,6 @@ fi
 command -v pacman >/dev/null 2>&1 || die "pacman not found: this script is for Arch Linux / CachyOS"
 
 # ----------------------------------------------------------------- plan -----
-PKGS=("${CORE_PKGS[@]}")
-if (( WITH_EXTRAS == 1 ));   then PKGS+=("${EXTRA_PKGS[@]}"); fi
-if (( WITH_IMPORTER == 1 )); then PKGS+=("${IMPORTER_PKGS[@]}"); fi
-
-# base-devel may be a group or a meta package depending on the repo snapshot;
-# `pacman -S --needed` handles both, so only plain packages are pre-checked.
-MISSING=()
-for pkg in "${PKGS[@]}"; do
-    if ! pacman -Qq "$pkg" >/dev/null 2>&1; then
-        MISSING+=("$pkg")
-    fi
-done
-
 UDEV_RULES=()
 if [[ -d "$UDEV_SRC_DIR" ]]; then
     while IFS= read -r -d '' rule; do
@@ -110,13 +119,20 @@ if [[ -d "$UDEV_SRC_DIR" ]]; then
     done < <(find "$UDEV_SRC_DIR" -maxdepth 1 -type f -name '*.rules' -print0 | sort -z)
 fi
 
+INSTALLER_ARGS=()
+if (( WITH_ASSETS == 0 )); then INSTALLER_ARGS+=(--no-art); fi
+if (( WITH_UPGRADE == 1 )); then INSTALLER_ARGS+=(--upgrade); fi
+
 log "Plan"
 info "project root : ${ROOT_DIR}"
-info "package set  : core$( (( WITH_EXTRAS == 1 )) && printf ' + extras')$( (( WITH_IMPORTER == 1 )) && printf ' + importer')"
-if (( ${#MISSING[@]} > 0 )); then
-    info "to install   : ${MISSING[*]}"
+info "checks       : core$( (( WITH_ASSETS == 1 )) && printf ' + asset pipeline')"
+if (( WITH_INSTALL == 1 )); then
+    info "root step    : sudo scripts/install-deps-sudo.sh ${INSTALLER_ARGS[*]}"
 else
-    info "to install   : nothing (all ${#PKGS[@]} packages already present)"
+    info "root step    : none (check only; --install runs scripts/install-deps-sudo.sh)"
+fi
+if (( WITH_VENV == 1 )); then
+    info "venv         : ${ROOT_DIR}/.venv with ${VENV_PIP_PKGS[*]}"
 fi
 if (( ${#UDEV_RULES[@]} == 0 )); then
     info "udev rules   : none found in ${UDEV_SRC_DIR} (skipped)"
@@ -130,16 +146,67 @@ if (( DRY_RUN == 1 )); then
 fi
 
 # ------------------------------------------------------------- packages -----
-log "Packages"
-if (( ${#MISSING[@]} > 0 )); then
-    PACMAN_ARGS=(-S --needed)
-    if (( NOCONFIRM == 1 )); then PACMAN_ARGS+=(--noconfirm); fi
-    run sudo pacman "${PACMAN_ARGS[@]}" "${PKGS[@]}"
+log "Packages (scripts/install-deps-sudo.sh)"
+[[ -f "$INSTALLER" ]] || die "missing ${INSTALLER}"
+if (( WITH_INSTALL == 1 )); then
+    if (( DRY_RUN == 1 )); then
+        # The installer's own dry run needs no root and lists the exact packages.
+        run_always bash "$INSTALLER" --dry-run "${INSTALLER_ARGS[@]}"
+    else
+        run sudo bash "$INSTALLER" "${INSTALLER_ARGS[@]}"
+    fi
 else
-    info "up to date"
+    info "not run. To install or update everything in one step:"
+    info "  sudo scripts/install-deps-sudo.sh            # all groups, including the art tools"
+    info "  sudo scripts/install-deps-sudo.sh --no-art   # skip blender / krita / gimp / qgis (~2 GB)"
+    info "  sudo scripts/install-deps-sudo.sh --dry-run  # show the package list only"
 fi
-if (( WITH_IMPORTER == 0 )); then
-    info "importer tools not requested (add --importer for Phase 3 work)"
+
+MISSING_CMDS=()
+CHECK_CMDS=("${CORE_CMDS[@]}")
+if (( WITH_ASSETS == 1 )); then CHECK_CMDS+=("${ASSET_CMDS[@]}"); fi
+for cmd in "${CHECK_CMDS[@]}"; do
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+        # A pinned engine binary in tools/ is as good as the packaged one.
+        if [[ "$cmd" == godot && -x "${ROOT_DIR}/tools/godot" ]]; then continue; fi
+        MISSING_CMDS+=("$cmd")
+    fi
+done
+if (( ${#MISSING_CMDS[@]} > 0 )); then
+    warn "not found on PATH: ${MISSING_CMDS[*]}  (run: sudo scripts/install-deps-sudo.sh)"
+else
+    info "all ${#CHECK_CMDS[@]} expected commands are present"
+fi
+
+# -------------------------------------------------- asset pipeline (Phase 0) -----
+if (( WITH_ASSETS == 1 || WITH_VENV == 1 )); then
+    log "Asset pipeline (Phase 0, docs/ASSETS.md)"
+    VENV_PY="${ROOT_DIR}/.venv/bin/python"
+    if (( WITH_VENV == 1 )); then
+        if [[ ! -x "$VENV_PY" ]]; then
+            run python3 -m venv "${ROOT_DIR}/.venv"
+        fi
+        run "${ROOT_DIR}/.venv/bin/pip" install --quiet --only-binary=:all: "${VENV_PIP_PKGS[@]}"
+    fi
+    missing_mods=()
+    for entry in "${ASSET_PY_MODULES[@]}"; do
+        IFS=: read -r mod pkg pipname <<< "$entry"
+        if python3 -c "import ${mod}" >/dev/null 2>&1; then
+            info "python3: ${mod}  (system, ${pkg})"
+        elif [[ -x "$VENV_PY" ]] && "$VENV_PY" -c "import ${mod}" >/dev/null 2>&1; then
+            info "python3: ${mod}  (.venv)"
+        elif [[ "$mod" == "osgeo.gdal" && -x "$VENV_PY" ]] && "$VENV_PY" -c "import rasterio" >/dev/null 2>&1; then
+            info "python3: ${mod} missing, rasterio in .venv stands in"
+        else
+            missing_mods+=("${mod} (pacman: ${pkg}; pip: ${pipname})")
+        fi
+    done
+    if (( ${#missing_mods[@]} > 0 )); then
+        warn "missing Python modules: ${missing_mods[*]}"
+        info "fix: sudo scripts/install-deps-sudo.sh   or, without root: scripts/setup-arch.sh --venv"
+    fi
+    info "no official package: osmium-tool, python-rasterio, material-maker (none is required)"
+    info "then: scripts/assets/fetch_all.sh --dry-run"
 fi
 
 # --------------------------------------------------------------- vulkan -----
@@ -151,10 +218,12 @@ if command -v vulkaninfo >/dev/null 2>&1; then
             while IFS= read -r line; do
                 info "found:${line#*=}"
             done <<< "$devices"
-            if ! printf '%s\n' "$devices" | grep -qiE 'radeon|amd|radv'; then
-                warn "no AMD/RADV device listed; the performance budgets target the Radeon 680M"
+            if grep -qiE 'intel' <<< "$devices"; then
+                info "Intel iGPU: supported target (ANV); see docs/ARCHITECTURE.md §1.2 for the Intel notes"
+            elif ! grep -qiE 'radeon|amd|radv' <<< "$devices"; then
+                warn "no AMD (RADV) or Intel (ANV) device listed; the budgets target Radeon 680M / 780M and Arc / Iris Xe iGPUs"
             fi
-            if printf '%s\n' "$devices" | grep -qi 'llvmpipe' \
+            if grep -qi 'llvmpipe' <<< "$devices" \
                && [[ "$(printf '%s\n' "$devices" | wc -l)" -eq 1 ]]; then
                 warn "only the llvmpipe software rasteriser is available; install vulkan-radeon"
             fi
@@ -221,3 +290,4 @@ else
     info "cmake --build build/template_debug && ctest --test-dir build/template_debug --output-on-failure"
 fi
 info "godot --path game           # run the testbed"
+info "scripts/assets/fetch_all.sh # Phase 0: fetch textures, HDRIs, VFX sprites, Sydney map data"

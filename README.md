@@ -168,3 +168,40 @@ tools/                  optional local Godot binary (git-ignored)
   the directory, so no CMake or `register_types.cpp` edit is needed.
 - **godot-cpp** is pinned to tag `10.0.1-stable`, built against the Godot 4.8
   API (`EBIKE_GODOTCPP_REF` / `EBIKE_GODOT_API_VERSION` in `native/CMakeLists.txt`).
+
+## Phase 0: assets and map data
+
+No third-party texture, sky, sprite, model or map layer is committed. They are
+fetched (or generated) into `game/assets/` (`res://assets`, git-ignored) by the
+scripts in `scripts/assets/`. From a clean clone:
+
+```sh
+sudo scripts/install-deps-sudo.sh        # once; the only step that needs root
+scripts/setup-arch.sh --assets           # check tools and Python modules
+                                         # (no root at all: scripts/setup-arch.sh --venv)
+
+scripts/assets/fetch_all.sh --dry-run    # show what would be downloaded, and how much
+scripts/assets/fetch_all.sh --textures --hdri --vfx        # ~225 MiB of CC0 downloads
+scripts/assets/fetch_all.sh --map -- --chunks 7,5,8,6      # 2 km x 2 km of Sydney CBD (~30 MiB)
+godot --headless --path game --import    # compress to BC7 / BC5 / BC6H
+
+python3 -m unittest discover -s scripts/assets/tests       # 43 tests, no network
+```
+
+| Command | Result |
+|---|---|
+| `fetch_textures.py` | 19 PBR slots from Poly Haven and ambientCG, packed to albedo + OpenGL normal + ORM, each with an `ORMMaterial3D` |
+| `fetch_hdris.py` | four sky HDRIs (midday, sunset, overcast, night) with `Environment` resources |
+| `fetch_vfx.py` | Kenney Particle Pack and smoke / dust / mist flipbooks with a `VfxTextureSet` |
+| `build_map_data.py` | 16-bit height tiles, surface rasters and per-chunk road / path / building JSON for the 16 km × 16 km world |
+| `gen_liveries.py` | procedural Battenburg, chevron and road-marking textures |
+| `fetch_models.py check` | licence and triangle-budget check of manually added models |
+
+What stays manual (checklists in [docs/ASSETS.md](docs/ASSETS.md)): LiDAR
+elevation from the ELVIS portal (without it the terrain is a labelled 30 m
+fallback), and all 3D models and animations (Kenney, Quaternius, Sketchfab,
+Mixamo). The full-world map build downloads about 1 GB
+(`build_map_data.py --osm-source geofabrik --yes`) and has not been run yet.
+
+Credits and licences: [docs/ATTRIBUTION.md](docs/ATTRIBUTION.md), regenerated
+by `scripts/assets/gen_attribution.py`.

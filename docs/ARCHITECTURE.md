@@ -2,12 +2,13 @@
 
 E-bike simulator: physics-driven two-wheel handling, stunts and police pursuit in a
 condensed 16 km × 16 km Sydney, built on Godot 4.8 with a C++20 physics core, tuned
-for one specific integrated-GPU mini-PC.
+for integrated-GPU mini-PCs (reference machine: Ryzen 7 7735HS / Radeon 680M).
 
 **How to read this document**
 
 | Tag | Meaning |
 |---|---|
+| **[P0]** | Phase 0 scope: setup and asset retrieval (scripts in `scripts/assets/`, documented in `docs/ASSETS.md`). |
 | **[P1]** | Phase 1 scope: being implemented now (core physics, controls, feedback, testbed). |
 | **[P2]** | Designed here, built in Phase 2 (stunts, economy, roster, garage). |
 | **[P3]** | Designed here, built in Phase 3 (world importer, venues, traffic, pedestrians, police). |
@@ -27,7 +28,7 @@ and that header disagree, the header wins and this document is wrong.
 | Goals | Non-goals |
 |---|---|
 | Bike handling that comes from a real model: tyre forces, suspension, steering DOF, rider mass, powertrain limits | A rigid-body "capsule with a bike mesh" arcade controller |
-| Stable 60 FPS at 1080p output on a Radeon 680M | Ray tracing, SDFGI/VoxelGI, 4K, 120 FPS |
+| Stable 60 FPS at 1080p output on a Radeon 680M (reference); the same on a 780M and on Intel Arc iGPUs, a lower tier on Iris Xe (§1.2) | Ray tracing, SDFGI/VoxelGI, 4K, 120 FPS |
 | Deterministic, engine-independent core that is tested headless | Networked multiplayer / rollback (determinism makes it possible later; not planned) |
 | Every VFX, haptic and audio cue driven by physics telemetry | Hand-triggered, animation-driven effects |
 | A believable *condensed* Sydney built from open data | A 1:1 GIS-accurate city, real brands, real police insignia |
@@ -46,6 +47,40 @@ and that header disagree, the header wins and this document is wrong.
 | Input | SDL3 3.4 (Godot's joypad driver is SDL3-based since 4.5) | Xbox rumble through Godot; DualSense triggers through our own hidraw path |
 | Audio | PipeWire 1.6 with `pipewire-pulse` | Godot talks PulseAudio protocol to PipeWire |
 | Toolchain | cmake 4.5, g++ 16, godot-cpp 10.0.1-stable at API level 4.8 | See §9 |
+
+**Other supported iGPUs.** The budgets in this document are written for the 680M. The
+same build must also run on the machines below; none of them has been measured, so every
+entry is a **TARGET** and the tier assignment is a starting point for the auto-detect in
+§1.8, not a promise.
+
+| iGPU | Driver | Relative to the 680M (expectation, not measured) | Starting tier |
+|---|---|---|---|
+| Radeon 680M (RDNA2, 12 CU) | RADV | reference | Medium |
+| Radeon 780M (RDNA3, 12 CU) | RADV | somewhat faster with fast dual-channel memory; same budgets, more headroom | Medium (High to be tried) |
+| Intel Arc iGPU (Meteor Lake / Lunar Lake / Arrow Lake, Xe-LPG / Xe2) | ANV | same class as the 680M–780M | Medium |
+| Intel Iris Xe (Tiger / Alder / Raptor Lake, 80–96 EU) | ANV | clearly slower, roughly half | Low: Mobile renderer, lower 3D scale, particle cap 1,500 |
+
+Intel-specific cautions (**VERIFY** each on real hardware before calling Intel supported):
+
+1. **Driver package.** ANV comes from `vulkan-intel`, not `vulkan-radeon`. The root
+   installer currently installs only the Radeon ICD; an Intel machine without
+   `vulkan-intel` falls back to llvmpipe, which `scripts/setup-arch.sh` warns about.
+2. **Memory configuration decides everything.** A single-channel or slow-DDR4 Iris Xe
+   machine loses a large part of its GPU throughput. The settings screen must show the
+   detected GPU and the tier it picked, and the benchmark of §1.11 is the arbiter.
+3. **Texture formats.** BC7 / BC5 / BC6H (what the asset pipeline produces) are supported
+   by every desktop Intel and AMD iGPU in scope, so there is one texture set for all.
+4. **Shader and pipeline compilation.** Expect longer first-use hitches on ANV; the
+   pre-compilation pass of §6.6 / risk 11 matters more there. Ship with the pipeline
+   cache enabled and warm it on the loading screen.
+5. **Resolution scaling.** FSR 1 is vendor-neutral and stays the default; MSAA 2× may
+   have to go on Iris Xe. Do not assume the 680M's 0.77 scale: let the tier set it.
+6. **Kernel / Mesa age.** Arc iGPUs need a recent kernel and Mesa (the `xe` or `i915`
+   kernel driver, depending on the generation). On a rolling distribution this is a
+   non-issue; it is on LTS installs.
+7. **Shared memory.** Iris Xe machines are often 8–16 GB in total. The 1 GiB texture
+   budget of §8.2 must scale with the tier (Low: 1024² hero and road sets, via the
+   `--res 1K` switch of the asset fetcher or a size limit at import).
 
 ### 1.3 Frame budget (TARGET, 60 FPS = 16.67 ms)
 
@@ -130,8 +165,9 @@ budgets are therefore deliberately small compared with the 22 GB installed.
 | Main camera | ≤ 1,500 | ≤ 1.2 M | After frustum + occlusion culling |
 | Shadow cascades (all) | ≤ 800 | ≤ 0.6 M | Shadow meshes use lower LODs; small props do not cast |
 | Reflection probes | 0 at runtime | 0 | Baked/`UPDATE_ONCE` only |
-| Player bike + rider | ≤ 40 | ≤ 120 k | Hero asset; LOD0 only within 15 m |
-| One traffic vehicle (LOD0 / LOD2) | 4 / 1 | 15 k / 800 | |
+| Player bike + rider | ≤ 40 | ≤ 45 k (bike ≤ 25 k, rider ≤ 20 k) | Hero asset; LOD0 only within 15 m. Asset budget from the Phase 0 brief, enforced by `fetch_models.py check` |
+| One traffic vehicle (LOD0 / LOD2) | 4 / 1 | 5 k / 800 | Phase 0 brief: < 5 k (was 15 k in the first draft of this table) |
+| Police car, helicopter (LOD0) | 4 | 8 k | Proposal |
 | One pedestrian (skinned / VAT) | 2 / instanced | 6 k / 600 | §7.2 |
 
 Repeated objects (vegetation, street furniture, far traffic, far pedestrians) go through
@@ -233,8 +269,13 @@ ebike-sim/
 │   ├── gdextension/         libebike: thin godot-cpp binding (EBikeBody3D etc.)
 │   └── tests/               headless tests of core (+ feedback), run by ctest
 ├── game/                    Godot 4.8 project: testbed, input, HUD, vfx, bin/ (built .so)
-├── docs/                    this document
-├── scripts/                 setup-arch.sh, build.sh
+│   └── assets/              res://assets: fetched textures, HDRIs, VFX, models, map data
+│                            (git-ignored except READMEs; filled by scripts/assets) [P0]
+├── docs/                    this document, ASSETS.md (Phase 0), ATTRIBUTION.md (generated)
+├── scripts/                 install-deps-sudo.sh (root installer), setup-arch.sh (checks), build.sh
+│   └── assets/              Phase 0 asset pipeline: fetchers, ORM packer, map-data builder,
+│                            manifests, unit tests (§9.6)
+├── assets_cache/            raw downloads, DEM tiles, Overpass responses (git-ignored)
 └── tools/                   local Godot binary (git-ignored)
 ```
 
@@ -608,7 +649,8 @@ if needed, disable SDL's enhanced PS5 reports through the corresponding SDL hint
 | `thermal_derate` < 1 | R2 goes slack as power is cut | Slow low-frequency pulse | "The motor is cooking" without looking at the HUD |
 | `front_brake`, `front_load` | L2 progressive resistance | — | |
 | `front_locked` / `front_grip_usage` > 0.95 | L2 buzz at 25–40 Hz | High-frequency pulses | Lock-up warning |
-| `rear_locked` | Short high-frequency rumble | Same | |
+| `rear_brake` rising edge, then rear brake torque × `rear_wheel_speed` (**rear-brake bite**) | Left grip actuator: one 25 ms high-frequency click at pad contact, then a fine "pad drag" grain while the 120 ms ramp builds and the wheel is turning | High-frequency motor: one short pulse, then a faint buzz | See the note below |
+| `rear_locked` | Short high-frequency rumble | Same | Replaces the bite grain the moment the wheel locks |
 | Surface: `haptic_gain` × speed × load, `roughness_freq` | High-frequency rumble texture | High-frequency motor | Gravel chatters, pump tarmac is silent |
 | `front_/rear_susp_velocity`, `bottomed`, `bottom_out_force` | Low-frequency thump | Low-frequency motor | |
 | `landing_impact` | Low-frequency hit, decaying | Same | Scaled by impact speed |
@@ -616,6 +658,21 @@ if needed, disable SDL's enhanced PS5 reports through the corresponding SDL hint
 | `motor_rpm`, `phase_current` | Faint low-frequency hum under load | Same, lower | Off below a current threshold |
 | `crashed` | Full hit, then silence | Same | |
 | `regen_level`, negative `motor_torque` | R2 light pulsing on closed throttle | — | |
+
+**Rear-brake bite.** The rear brake is a digital L1 / LB press (§4.1), and L1 has no
+adaptive-trigger motor, so the cue cannot be trigger resistance. It is rendered on the
+rumble actuators in two parts. (1) *Contact click:* on the press edge, a single 25 ms
+burst at high frequency on the left actuator, which sits under the hand that pressed L1;
+its amplitude scales with wheel speed (nothing to bite on at standstill) and with the
+bike's brake strength, so tier 1 cable brakes feel dull and the apex bike's hydraulic
+caliper snaps. (2) *Pad drag:* while the input ramp of §4.1 rises and the wheel still
+turns, a low-amplitude grain proportional to delivered rear brake torque × wheel speed,
+fading to nothing as the wheel stops; `rear_brake_fade` (hot pads) thins it out. If the
+wheel locks, the `rear_locked` rumble takes over, which is the message "you went past the
+bite". The L2 trigger is deliberately left alone: it belongs to the front brake, and a
+tick there would be read as front-brake feedback. On Xbox pads the same two parts go to
+the high-frequency motor. Status: designed here; the mixer source is a Phase 2 item for
+`native/feedback`.
 
 Mixing rules: each channel takes the maximum of its sources after per-source gain, then a
 limiter; a global intensity slider and a "triggers off" toggle are mandatory settings.
@@ -707,11 +764,11 @@ Nothing in this section exists in Phase 1. Phase 1 uses a hand-built testbed sce
 | Data | Source | Licence | Obligation |
 |---|---|---|---|
 | Roads, buildings, land use, traffic signals, surfaces | OpenStreetMap: Geofabrik Australia extract cut to a Sydney bounding box, or Overpass for small windows | ODbL 1.0 | Credit "© OpenStreetMap contributors" visibly (credits screen and map screen). Share-alike applies to any *derivative database* we distribute |
-| Elevation, preferred | NSW Spatial Services 5 m DEM and 1 m / 2 m LiDAR-derived DEMs (also served through the national ELVIS portal) | Creative Commons Attribution (confirm the version on each tile's metadata) | Attribute the State of New South Wales (Spatial Services) with the wording the metadata requires |
-| Elevation, fallback | Copernicus GLO-30 | Free use under the Copernicus DEM licence | Reproduce the required DLR/Airbus/Copernicus credit line |
+| Elevation, preferred | NSW Spatial Services 5 m DEM and 1 m / 2 m LiDAR-derived DEMs through the national ELVIS portal (interactive order, links by e-mail: a manual step, checklist in `docs/ASSETS.md` §4) | Creative Commons Attribution (confirm the version on each tile's metadata) | Attribute the State of New South Wales (Spatial Services) with the wording the metadata requires |
+| Elevation, fallback | Copernicus GLO-30 (AWS Open Data, no login; fetched automatically in Phase 0) | Free use under the Copernicus DEM licence | Reproduce the required DLR/Airbus/Copernicus credit line. A 30 m *surface* model: only good enough to exercise the pipeline |
 | Elevation, fallback | SRTM 1-arc-second | Public domain (NASA/USGS) | Citation requested, not required |
 | Bathymetry / coastline | OSM coastline; harbour floor is authored | ODbL | As above |
-| Textures, models | Authored or CC0 libraries | Per asset | Track every asset in `docs/ASSETS.md` (to be created) |
+| Textures, models | Authored or CC0 libraries (Poly Haven, ambientCG, Kenney, Quaternius); CC0 / CC BY models from Sketchfab | Per asset | Manifests in `scripts/assets/` are the ledger; `docs/ATTRIBUTION.md` is generated from them; process in `docs/ASSETS.md` |
 
 **ODbL position.** Rendered meshes are plausibly a "Produced Work" (attribution only), but
 the baked lane graph is close to a "Derivative Database", which would have to be offered
@@ -784,8 +841,17 @@ cz 0  F F F F F F F F F A A A H H O O
 ### 6.4 Offline importer pipeline
 
 Python driving GDAL and osmium; deterministic; one command rebuilds the world from the
-raw downloads. Lives in `tools/importer/` in the repository (not in the git-ignored
-binary directory; the lead decides the final path).
+raw downloads. **Stage 1 exists since Phase 0** as `scripts/assets/build_map_data.py`
+(§9.6): download, reproject to EPSG:7856, apply the zone transforms, and write height
+tiles, a surface raster and per-chunk JSON (roads, paths, lane metadata, intersection
+graph, buildings, land use). The mesh, collider and bake stages below are Phase 3 and
+consume that neutral output; they will live next to it.
+
+**Terrain representation changed.** The terrain rows of the next table describe the
+original plan (pre-decimated meshes and one `HeightMapShape3D` per chunk). The project
+owner has since chosen **Terrain3D** as the terrain system; §6.10 describes how it
+replaces those rows and what stays. The tile format was chosen so that either route can
+be fed from the same files.
 
 ```
 raw/osm.pbf ─┐                                   ┌─► terrain: height tiles, LOD meshes, collision
@@ -797,7 +863,7 @@ zones.toml  ─┘      (EPSG:7856)   (§6.3)         ├─► buildings: extru
 
 | Stage | Detail |
 |---|---|
-| **Heightmap tiling** | Per chunk **513 × 513** samples at 1.953 m (shared edge row/column with neighbours), stored as 16-bit with a per-chunk offset and scale (sub-centimetre steps). Venue and steep-coast chunks may use **1025 × 1025** (0.977 m). Terrain is flattened and cross-fall-corrected under roads before tiling |
+| **Heightmap tiling** *(implemented, Phase 0)* | Per chunk **513 × 513** samples at 1.953 m (shared edge row/column with neighbours), stored as 16-bit with a per-chunk offset and scale (sub-centimetre steps). Venue and steep-coast chunks may use **1025 × 1025** (0.977 m). Terrain is flattened and cross-fall-corrected under roads before tiling |
 | **Terrain render LOD** | Pre-decimated meshes per chunk rather than a clipmap: LOD0 ≈ 60–120 k triangles (error ≤ 0.1 m), LOD1 ≈ 8–15 k, LOD2 ≈ 1–2 k, each with skirts to hide cracks. Static meshes are the cheapest thing an iGPU can draw: no per-vertex texture fetch, no per-frame CPU work, and they bake into lightmaps |
 | **Terrain collision** | `HeightMapShape3D` at the full 513² (or 1025²) grid, inner ring only. Jump faces, kerbs, berms and stairs are never represented by the height field: they are mesh colliders |
 | **Road meshes** | OSM ways → centre-line splines → swept cross-sections from `lanes`, `width`, `highway` class; 1 m longitudinal tessellation on curves, up to 8 m on straights. Road colliders are separate `ConcavePolygonShape3D` bodies 3–5 cm above the terrain collider so wheel rays hit the road first |
@@ -827,6 +893,10 @@ surface, plus thin *surface patch* colliders (trimesh, 2 cm above) for the other
 surfaces. If patch counts get out of hand, the alternative is a per-chunk 8-bit surface
 map sampled at the hit position inside the binding (**OPEN**, §11.3).
 
+With Terrain3D (§6.10) the second alternative becomes the design: the terrain's control
+map *is* that per-position surface map, and patch colliders are only needed for things
+that are not terrain (road markings, grates, timber decks).
+
 ### 6.5 Per-chunk baked data
 
 One directory per chunk, Godot binary resources so `ResourceLoader` can load them on
@@ -835,8 +905,8 @@ threads. Sizes are estimates for an urban chunk (TARGET); water chunks are near 
 | File | Content | Disk | Memory |
 |---|---|---:|---:|
 | `meta.res` | Bounds, zone, dominant surface, neighbour links, spawn points, safehouses | 10 KB | 20 KB |
-| `terrain_h.res` | 513² × 16-bit heights + offset/scale | 0.5 MB | 1.1 MB (as floats for the shape) |
-| `terrain_lod{0,1,2}.mesh` | Pre-decimated terrain | 2.5 MB | 3 MB |
+| `terrain_h.res` | 513² × 16-bit heights + offset/scale *(original plan; with Terrain3D this is the region file `terrain3d_XX_YY.res`: measured 0.3–0.65 MB on disk, 3.3 MiB in memory, §6.10)* | 0.5 MB | 1.1 MB (as floats for the shape) |
+| `terrain_lod{0,1,2}.mesh` | Pre-decimated terrain *(original plan; not produced when Terrain3D renders the terrain)* | 2.5 MB | 3 MB |
 | `roads.scn` | Road meshes, road and patch colliders | 3 MB | 6 MB |
 | `lanes.bin` | Lane graph | 0.2 MB | 0.4 MB |
 | `buildings.scn` | Building shells (LOD0), occluders | 4 MB | 6 MB |
@@ -921,6 +991,69 @@ buzz in the bars, shows up as false `grip_usage`, and feeds haptics and audio. W
   2,000 static bodies in one tick; if it hitches, colliders are grouped under one static
   body per chunk).
 - **Determinism:** rebasing happens at a tick boundary and is recorded in replays.
+
+---
+
+### 6.10 Terrain3D as the terrain system
+
+**Decision (project owner):** terrain is rendered, collided and edited with the
+[Terrain3D](https://github.com/TokisanGames/Terrain3D) add-on (C++ GDExtension, MIT).
+This section reconciles it with the chunk design above. Chunk streaming stays for
+everything that is not terrain: road meshes and colliders, buildings, props, lane graph,
+lightmaps, AI.
+
+**What was verified (2026-12-23, scratch project, not yet in `game/`):** release
+**v1.1.0** states support for Godot 4.5–4.8; its Linux x86-64 binary loads in the Godot
+4.8 stable binary used here; a headless script imported four of our height tiles and
+control maps and read heights and texture ids back correctly
+(`scripts/assets/examples/import_terrain3d.gd`). **Not verified:** anything that needs a
+GPU (clipmap rendering cost on the 680M, texture blending look), collision cost, and
+behaviour with 256 regions.
+
+| Topic | Our chunk design | Terrain3D | Reconciliation |
+|---|---|---|---|
+| Unit | 1 km chunk, 513² samples at 1.953125 m | Region of `region_size` vertices (64–2048) × `vertex_spacing`; regions addressed (−16, −16)…(15, 15), at most 1,024 | `region_size = 512`, `vertex_spacing = 1.953125` → **one region = one chunk**; chunk `(cx, cz)` = region `(cx − 8, cz − 8)`; 256 regions. Regions do not share edge samples, so the importer writes 512² `.r16` tiles next to the 513² PNGs |
+| Import | 16-bit height tiles with a global range | `Terrain3DUtil.load_image()` (`.r16` + height range, or `.exr`), `Terrain3DData.import_images([height, control, colour], position, offset, scale)` | Scripted, headless, one call per chunk. Godot cannot read 16-bit PNG as height, hence `.r16` |
+| Render LOD | LOD0/1/2 pre-decimated meshes with skirts, HLOD proxies | One GPU clipmap centred on the camera (defaults: `mesh_lods = 7`, `mesh_size = 48`), geomorphing between levels, height fetched in the vertex shader | Terrain3D replaces the terrain meshes and the terrain part of `hlod1` / `far`. This is exactly the per-vertex texture fetch §6.4 wanted to avoid on an iGPU: **measure it first** (TARGET: terrain ≤ 1.5 ms GPU at Medium). If it does not fit, the fallback is the original mesh route from the same tiles |
+| Collision | `HeightMapShape3D` per ring-0 chunk | Built-in: `DYNAMIC_GAME` generates node-less shapes around a target (defaults `collision_shape_size = 16`, `collision_radius = 64`); `FULL_GAME` builds everything | Use the dynamic mode with the bike as `collision_target` and a radius that covers the look-ahead of §6.6 (250 m at 130 km/h is far beyond the default 64: **VERIFY** the cost of a larger radius, or keep our own `HeightMapShape3D` for the predicted chunk). Road colliders stay separate meshes 3–5 cm above the terrain, as before |
+| Surface per hit | One surface per collider + patch colliders | Control map: per-vertex base texture id, overlay id and blend; `data.get_control_base_id(pos)`, `data.get_texture_id(pos)` | **Resolves OPEN #4.** When the wheel ray hits the Terrain3D body, the binding asks the control map at the hit position and maps texture id → `ebike::Surface`. The importer paints the control map from OSM land use (`surface/s_XX_YY.png`), with texture ids ordered like the enum. Measured from GDScript: 0.4 µs per lookup, so even three rays per wheel are free. Needs a small change in `native/gdextension` (duck-typed `call()`, no build dependency) |
+| Authoring | Importer output only | In-editor sculpt and paint tools | Venues (MX track, pump track, race circuit) can be shaped by hand on top of the imported heights; hand edits must live in separate overlay regions or be re-applied, because a re-import overwrites the region |
+| Streaming | Rings of chunks, hard memory caps | **All region files in `data_directory` are loaded when the node starts** (observed) | See the memory caveat below |
+| Floating origin (§6.9) | Shift every chunk root | **The node ignores its transform** (observed: assigning `position` leaves it at the origin) | See the caveat below |
+
+**Caveats that are not solved yet (each is in the risk register):**
+
+1. **Memory with 256 regions.** Measured per 512² region: height map 1.00 MiB
+   (`FORMAT_RF`), control map 1.00 MiB (`FORMAT_RF`), colour map 1.33 MiB (`RGBA8` with
+   mips), 3.33 MiB in system memory, and the maps are also uploaded as texture arrays.
+   All 256 regions would be about 850 MiB on the CPU side alone, which does not fit §1.5.
+   Options, to be decided after a GPU test: (a) only land chunks get a region (about 220
+   in the simple preset, fewer in the condensed one) and ocean is the add-on's ocean
+   mesh; (b) our streamer adds and removes regions around the player
+   (`add_region` / `remove_region`; cost of the texture-array rebuild unknown,
+   **VERIFY**); (c) `region_size = 256` at 3.9 m spacing for far zones; (d) fall back to
+   the mesh route. Until then the 256-region build is **not** known to fit.
+2. **Floating origin.** If the terrain cannot be translated, the rebasing scheme of §6.9
+   cannot move it. With a 16 km world the largest coordinate is 8 km, where single
+   precision still resolves about 1 mm; the bike core computes in doubles. The likely
+   outcome is that rebasing is dropped and replaced by "core in doubles, world centred
+   on the origin", but that reverses §6.8 and needs the precision test of Phase 3 exit
+   criterion 5 before it is accepted. **OPEN** for the lead (§11.3 #14).
+3. **Binary compatibility.** Terrain3D ships prebuilt GDExtension libraries per release
+   (`compatibility_minimum = 4.5`; Linux debug 4.5 MB, release 3.8 MB). Each Godot minor
+   upgrade needs a matching add-on release or a source build (godot-cpp, scons). Two
+   GDExtensions in one project (ours and Terrain3D) is supported, but both must match
+   the engine binary: pin the add-on version in the repository like godot-cpp (§9), and
+   add it to the CI smoke test of risk 7.
+4. **Headless and tests.** The node logs an error without a camera
+   (`set_camera()` / clipmap target) but data import and queries work headless, which
+   is what the importer needs.
+5. **Roads.** Terrain3D knows nothing about roads: heights must still be flattened and
+   cross-fall-corrected under road corridors by the importer before the regions are
+   written, and bridges and tunnels are meshes outside the terrain (holes via the
+   control map where a tunnel mouth needs one).
+6. **Renderer.** The add-on documents Forward+, Mobile and Compatibility as supported;
+   the Low tier's Mobile renderer must be checked on Intel (§1.2).
 
 ---
 
@@ -1019,7 +1152,8 @@ to make emissives, reflections and spray do the work.
 | Resolution | **2048²** hero e-bike parts and primary roads; **1024²** terrain blend layers, traffic, buildings, props; **512²** particle flipbooks (4×4 or 8×8 frames) |
 | Anisotropic filtering | 4× on roads and terrain, off elsewhere (`rendering/textures/default_filters/anisotropic_filtering_level`) |
 | Terrain and facades | `Texture2DArray` layers, so a chunk's terrain or a street of buildings is one material |
-| Authoring check | An import script validates channel packing, power-of-two size and the resolution class per folder; violations fail CI |
+| Authoring check | `scripts/assets/pack_orm.py` enforces channel packing, power-of-two square sizes and OpenGL normals when sets are built; `flipbook_tool.py validate` checks particle sheets; `fetch_models.py check` checks triangle budgets and licences. Wiring them into CI is still to do |
+| Import settings | Written by the Phase 0 scripts as `.import` sidecars next to each file, so no editor clicks and no import plugin are needed. Verified on 4.8: albedo / ORM → `BPTC_RGBA`, normal → `RGTC_RG`, HDR panoramas → `BPTC_RGBFU` (BC6H), all with mipmaps |
 
 Memory per texture with full mip chain (×1.33): 2048² = 5.3 MiB, 1024² = 1.33 MiB,
 512² = 0.33 MiB. A three-map set is therefore **16 MiB at 2048²** and **4 MiB at 1024²**.
@@ -1050,6 +1184,11 @@ vegetation) are loaded and released with the zone rather than with individual ch
 | **Peak** | | **≈ 870 of the 1,024 budget** |
 
 ### 8.3 Material library
+
+Phase 0 fetches a first, real version of every row below as CC0 scans (19 slots, listed
+with their source ids in `docs/ASSETS.md` §2 and `scripts/assets/texture_manifest.json`),
+each with a ready `ORMMaterial3D`. The descriptions here remain the art target; the
+fetched sets are the starting point an artist replaces or grades.
 
 **Sydney surfaces** (seamless, tileable; each one maps to a physics surface so that what
 the player sees is what the tyre feels):
@@ -1257,19 +1396,34 @@ colour buffer. They are spawned only while their trigger holds and are disabled 
 
 ### 9.1 Dependencies (official repositories)
 
+`scripts/install-deps-sudo.sh` is the single root installer and the only place where
+package names are listed in code; this table mirrors it. `scripts/setup-arch.sh` installs
+nothing by itself: it calls the installer (`--install`), then checks commands, Python
+modules, the Vulkan device, the audio server and the udev rule as the normal user, and
+can create the no-root Python venv (`--venv`).
+
 | Group | Packages |
 |---|---|
-| Build | `base-devel` `git` `cmake` `ninja` `python` |
+| Build | `base-devel` `git` `cmake` `ninja` `python` `clang` |
 | Engine | `godot` (4.8; a pinned binary may also live in `tools/`) |
-| Input, audio | `sdl3` `pipewire` `pipewire-pulse` `wireplumber` |
-| Graphics | `mesa` `vulkan-radeon` `vulkan-icd-loader` `vulkan-tools` |
-| Optional | `mangohud` `perf` `shellcheck` |
-| Importer **[P3]** | `gdal` `python-gdal` `python-osmium` `python-numpy` `python-scipy` `python-shapely` `python-pyproj` `python-pillow` |
+| Input, audio | `sdl3` `pipewire` `pipewire-pulse` `wireplumber` `steam-devices` |
+| Graphics | `mesa` `vulkan-radeon` `vulkan-tools` (Intel machines additionally need `vulkan-intel`: not in the installer yet, §1.2) |
+| Dev tools | `github-cli` `shellcheck` `perf` `mangohud` |
+| Asset and map pipeline **[P0]** | `gdal` `python-gdal` `python-osmium` `python-shapely` `python-pyproj` `python-numpy` `python-pillow` `python-requests` `python-pip` `unzip` `curl` `openexr` |
+| Art tools **[P0]** | `blender` (LOD / decimation batch script) `krita` `gimp` (liveries, graphics kits, texture touch-up) `qgis` (inspecting DEM and OSM layers) |
 
-`osmium-tool` is not in the official repositories on the target (AUR only); the importer
-uses `python-osmium` and GDAL instead. `scripts/setup-arch.sh` installs these groups with
-`sudo pacman -S --needed` (`--importer`, `--extras`), checks for a Vulkan device, and
-prints or (with `--udev`) installs the DualSense rule. `--dry-run` prints the plan only.
+Checked with `pacman -Si` on the target (2026-12-23):
+
+| Wanted | In the repositories? | What is used instead |
+|---|---|---|
+| `blender` `krita` `gimp` `qgis` `python-pip` `gdal` `python-gdal` `python-osmium` `python-numpy` `python-pillow` `python-shapely` `python-pyproj` `python-scipy` | yes | — |
+| `osmium-tool` | no (AUR) | `python-osmium` reads `.osm.pbf`; the default OSM path (Overpass JSON) needs no OSM library at all |
+| `python-rasterio` | no (AUR) | GDAL's Python binding (`python-gdal`); rasterio is only the venv fallback |
+| Material Maker | no (AUR / Flatpak / itch.io) | optional authoring tool; `scripts/assets/gen_liveries.py` covers the starter textures |
+
+`python-pip` is installed for convenience only: system Python on Arch is externally
+managed, so pip packages go into the project venv (`.venv/`, git-ignored), never into the
+system site-packages.
 
 ### 9.2 Build
 
@@ -1362,15 +1516,61 @@ by a benchmark scene and a script that reads the monitors of §1.11, not in CI.
 
 ---
 
+### 9.6 Phase 0: setup and asset retrieval **[P0]**
+
+Phase 0 makes the project reproducible from a clean clone without committing any
+third-party binary: one root command installs the tools, one user command fetches or
+generates every asset category into `game/assets/` (`res://assets`). Full description,
+commands, licences, the manual-download checklist and measured sizes are in
+`docs/ASSETS.md`; this section records the design decisions.
+
+```
+sudo scripts/install-deps-sudo.sh ──► tools (Godot, GDAL, pyosmium, Blender ...)
+scripts/assets/fetch_all.sh ──┬─► fetch_textures.py ─► pack_orm.py ─► textures/<slot>/{albedo,normal,orm}.png + .tres
+   manifests (*.json) ────────┼─► fetch_hdris.py ───────────────────► hdri/*.exr + <state>_env.tres
+                              ├─► fetch_vfx.py ─► flipbook_tool.py ─► vfx/*.png + vfx_texture_set.tres, addons/kenney_particle_pack
+                              ├─► build_map_data.py ────────────────► map_data/{heightmaps,surface,chunks}
+                              ├─► fetch_models.py (checklist + ledger check; models are manual)
+                              └─► gen_attribution.py ───────────────► docs/ATTRIBUTION.md
+godot --headless --path game --import ─► BC7 / BC5 / BC6H textures in .godot/imported
+```
+
+| Decision | Reason |
+|---|---|
+| Assets are fetched, not committed | Keeps the repository small and keeps licence provenance explicit; `.gitignore` excludes `game/assets/**` and `assets_cache/` |
+| Declarative manifests are the ledger | One JSON per category names source, asset id, author and licence; `ATTRIBUTION.md` is generated from them and a unit test fails when it is stale |
+| Raw downloads and engine-ready files are separate trees | `assets_cache/` holds zips, source JPGs, DEM tiles and Overpass responses; only packed output enters the Godot project, so the editor never imports source files twice |
+| Import settings are `.import` sidecars written by the scripts | No import plugin, no manual clicks; verified to produce BC7 / BC5 / BC6H with mipmaps on 4.8 |
+| OpenGL normals only | Godot's convention; DirectX normals are never downloaded (Poly Haven) or extracted (ambientCG) and the packer refuses them |
+| System Python first, venv second | Every module the pipeline needs is an official package except rasterio, which GDAL replaces; a venv works without root and yields identical output |
+| Map output is neutral (PNG16 / `.r16` / JSON) | It feeds Terrain3D (§6.10) and would equally feed the mesh route of §6.4; the Phase 3 importer bakes it into binary chunk resources |
+| A low-resolution elevation fallback is automatic, LiDAR is manual | The ELVIS portal cannot be scripted (orders are e-mailed); Copernicus GLO-30 lets the pipeline run end to end today and every output is labelled `low_res_fallback` |
+| Models and animations are checklist-only | Sketchfab needs a user token and per-model licence review, Mixamo an Adobe ID, Kenney and Quaternius have no stable download URLs; the ledger checker enforces licences and triangle budgets on whatever is added |
+
+Places where the Phase 0 brief could not be followed literally, and what was done:
+
+| Brief | Finding | Action |
+|---|---|---|
+| Kenney Particle Pack = AssetLib asset 678 | 678 is the "Third Person Shooter (TPS) Demo"; the pack is asset 784 | Fetch 784, and refuse to install if the API answer is not the CC0 Kenney pack |
+| Smoke flipbooks from Unity's VisualEffectGraph-Samples | Unity Companion License: Unity-only | Not fetched; procedural flipbooks plus verified CC0 sheets instead |
+| ELVIS 1–2 m LiDAR, automated | Interactive portal, links by e-mail | Checklist + automatic ingestion of dropped GeoTIFFs + 30 m fallback |
+| Geofabrik Australia extract | About 1 GB; fine for a full build, wasteful for iteration | Supported behind `--osm-source geofabrik --yes`; default is Overpass for the requested bounding box |
+| "Coastal" and "urban night" HDRIs | Location panoramas carry a foreign horizon into the Sydney skyline | Pure-sky HDRIs for all four states |
+| Mixamo animations in `res://assets/models` | Adobe-account download; raw files must not be redistributed | Local-only `_private/` folder, flagged non-redistributable in the ledger |
+| `osmium-tool`, `python-rasterio`, Material Maker | Not in the official repositories | Not needed: pyosmium, GDAL binding, procedural generator |
+
+---
+
 ## 10. Phased execution plan and risks
 
 ### 10.1 Phases and exit criteria
 
 | Phase | Scope | Exit criteria (all verifiable) |
 |---|---|---|
-| **1. Core physics and controls testbed** (now) | `ebike_core` with all DOFs, surfaces, powertrain, four presets; `native/tests`; `EBikeBody3D`; testbed scene with every surface, a jump, a slope and a kerb; DualSense + Xbox input; HUD telemetry; haptics; procedural audio; first tyre/stunt VFX | 1. `ctest` passes, including the determinism test. 2. Each preset rides a slalom, an emergency stop and a jump in the headless tests within stated envelopes. 3. With assists at zero the bike is rideable by counter-steering; with assists on a new player can lap the testbed without falling. 4. Testbed holds 60 FPS at the Medium tier on the target for 30 minutes (MangoHud log, 1 % low ≥ 55). 5. Core cost ≤ 0.15 ms per tick (custom monitor). 6. Adaptive triggers work over USB; Bluetooth either works or degrades cleanly with a message. 7. No audio underruns in 30 minutes. 8. Particle count never exceeds the tier cap (monitor) |
-| **2. Stunts, economy, roster, garage** | Stunt tracker and scoring, combo pot, banking and forfeits; cash; garage with upgrades as spec deltas; four-bike progression; rider IK, leg tricks, ragdoll bail; dirt shader; audio thread synth | 1. Each stunt in §3.9 has a replay-driven test that detects it and one that does not false-trigger. 2. Every upgrade is a data file; applying and removing all upgrades returns a bit-identical spec. 3. Save/load round-trips cash, bikes and bindings. 4. A crash forfeits the pot and a clean stop banks it, verified by scripted input. 5. Bail and reset never leave the bike or rider stuck (1,000 randomised crash soak) |
-| **3. World, venues, traffic, pedestrians, police** | Importer; 256 chunks; streaming; floating origin; three venues; lane-graph traffic; pedestrians; heat 1–5; weather; remaining VFX | 1. The importer rebuilds the world from raw data with one command, deterministically (identical hashes). 2. A scripted 16 km diagonal ride at 130 km/h never shows an unloaded ring-0 chunk and never exceeds a 25 ms frame. 3. Memory stays within §1.5 for a 60-minute soak. 4. CBD under a heat-5 pursuit holds 60 FPS at Medium (dynamic scale allowed down to 0.67). 5. Tyre-force noise at the map corner equals that at the centre (origin rebasing test). 6. Attribution screens and licence files are present and reviewed. 7. Traffic obeys signals and keeps left in a 10-minute observer soak with zero deadlocked junctions |
+| **0. Setup and asset retrieval** (done, §9.6) | Root installer and environment check; manifests and fetchers for CC0 PBR textures (ORM-packed, with materials), four HDRIs with environments, VFX sprites and flipbooks, the Sydney map data pipeline (DEM tiles, per-chunk OSM JSON, surface rasters), model ledger with LOD tooling, generated attribution | 1. `scripts/assets/fetch_all.sh --dry-run` resolves every manifest entry against the live APIs. 2. A real fetch of at least four texture slots, one HDRI and a 2 km × 2 km map area imports in Godot 4.8 with zero import errors and every generated `.tres` loads (done, `docs/ASSETS.md` §9). 3. The unit tests in `scripts/assets/tests` pass. 4. `docs/ATTRIBUTION.md` is in sync with the manifests. **Still open:** the full 256-chunk build, LiDAR elevation, and every model (manual steps) |
+| **1. Core physics and controls testbed** (done) | `ebike_core` with all DOFs, surfaces, powertrain, four presets; `native/tests`; `EBikeBody3D`; testbed scene with every surface, a jump, a slope and a kerb; DualSense + Xbox input; HUD telemetry; haptics; procedural audio; **core tyre and spark VFX** (roost, burnout, wet spray, landing burst, scrape sparks: implemented, `game/vfx`) | 1. `ctest` passes, including the determinism test. 2. Each preset rides a slalom, an emergency stop and a jump in the headless tests within stated envelopes. 3. With assists at zero the bike is rideable by counter-steering; with assists on a new player can lap the testbed without falling. 4. Testbed holds 60 FPS at the Medium tier on the target for 30 minutes (MangoHud log, 1 % low ≥ 55). 5. Core cost ≤ 0.15 ms per tick (custom monitor). 6. Adaptive triggers work over USB; Bluetooth either works or degrades cleanly with a message. 7. No audio underruns in 30 minutes. 8. Particle count never exceeds the tier cap (monitor) |
+| **2. Stunts, economy, roster, garage** (now) | Stunt tracker and scoring, combo pot, banking and forfeits; cash; garage with upgrades as spec deltas; four-bike progression; rider IK, leg tricks, ragdoll bail; **dynamic mud and dirt shader on the bike and on the rider** (§8.4, one shared material, instance uniforms); audio thread synth | 1. Each stunt in §3.9 has a replay-driven test that detects it and one that does not false-trigger. 2. Every upgrade is a data file; applying and removing all upgrades returns a bit-identical spec. 3. Save/load round-trips cash, bikes and bindings. 4. A crash forfeits the pot and a clean stop banks it, verified by scripted input. 5. Bail and reset never leave the bike or rider stuck (1,000 randomised crash soak) |
+| **3. World, venues, traffic, pedestrians, police** | Importer stages 2–3 on top of the Phase 0 map data; Terrain3D terrain (§6.10); 256 chunks; streaming; floating origin (or its replacement, §6.10); three venues; lane-graph traffic; pedestrians; heat 1–5; weather; remaining VFX | 1. The importer rebuilds the world from raw data with one command, deterministically (identical hashes). 2. A scripted 16 km diagonal ride at 130 km/h never shows an unloaded ring-0 chunk and never exceeds a 25 ms frame. 3. Memory stays within §1.5 for a 60-minute soak. 4. CBD under a heat-5 pursuit holds 60 FPS at Medium (dynamic scale allowed down to 0.67). 5. Tyre-force noise at the map corner equals that at the centre (origin rebasing test). 6. Attribution screens and licence files are present and reviewed. 7. Traffic obeys signals and keeps left in a 10-minute observer soak with zero deadlocked junctions |
 
 ### 10.2 Risk register
 
@@ -1392,6 +1592,13 @@ by a benchmark scene and a script that reads the monitors of §1.11, not in CI.
 | 14 | Real-world likeness: brands, police insignia, a recognisable real circuit | Low | High | Class-style names, original liveries and layouts, review before release |
 | 15 | GDScript cost of per-frame telemetry Dictionaries and VFX drivers | Medium | Low | Measured against the 1.5 ms script budget; typed accessors or a C++ VFX driver if exceeded |
 | 16 | Wayland-specific issues (pacing, fullscreen, overlay) | Low | Low | Launcher can force X11; both tested |
+| 17 | **Terrain3D memory and streaming**: all regions load at start, 3.3 MiB each; 256 regions do not fit §1.5 | High | High | §6.10 caveat 1: regions for land only, runtime add / remove, or the mesh route from the same tiles; decide after a GPU test |
+| 18 | **Terrain3D clipmap cost on an iGPU** (vertex-stage height fetch, texture-array blending) | Medium | High | Measure on the 680M before building on it; lower `mesh_size` / `mesh_lods` per tier; mesh route as fallback |
+| 19 | Terrain3D cannot be translated, which breaks floating-origin rebasing | High (observed) | Medium | §6.10 caveat 2; precision test at the map corner decides |
+| 20 | Add-on / engine version coupling (second GDExtension) | Medium | Medium | Pin the add-on release; CI loads both extensions in the exact engine binary |
+| 21 | Fallback elevation is a 30 m surface model: unrideable streets if it ships | Certain without LiDAR | High | Outputs are flagged `low_res_fallback`; ELVIS checklist; release gate: no fallback tiles in a public build |
+| 22 | Asset choices made from API metadata, not by eye | Medium | Low | Art pass over the 19 texture slots; ids are one-line changes in the manifest |
+| 23 | Intel iGPU support is specified but untested | Medium | Medium | §1.2 list; needs at least one Arc and one Iris Xe machine before it is advertised |
 
 ---
 
@@ -1443,7 +1650,7 @@ Setting names are as understood for Godot 4.x; each is confirmed in the 4.8 edit
 | 1 | **Floating origin:** no `shift_origin()` in the API and the binding passes scene coordinates through. Proposal: the binding keeps a `double` global offset and gives the core global coordinates (no API change). Needs a decision before Phase 3. | §6.9 |
 | 2 | **Wetness:** only `WetAsphalt` exists; no wet state for paint/metal, dirt or grass and no continuous wetness in `SimConfig` or `BikeInput`. Retagging colliders works for asphalt only. | §3.5, §8.4 |
 | 3 | **Missing surfaces:** sandstone/rock and generic concrete have no enum value; they map to `PumpTarmac` for now. "Dirt/clay/mud" in the VFX brief maps to `Hardpack` and `Mud`. | §6.4, §8.3 |
-| 4 | **One surface per collider:** terrain with mixed surfaces needs patch colliders or a per-hit surface map in the binding. | §6.4 |
+| 4 | **One surface per collider:** terrain with mixed surfaces needs patch colliders or a per-hit surface map in the binding. **Proposed resolution:** with Terrain3D the control map is the per-hit surface map; the binding queries it when the ray hits the terrain body (§6.10). Needs the binding change to be scheduled. | §6.4, §6.10 |
 | 5 | **`motor_temp_norm` definition:** "0..1 of `motor_temp_limit`" reads as T/limit, so 25 °C is already 0.21 and derating starts at 0.79. The "> 90 %" VFX trigger then means about 108 °C. Confirm, or normalise from ambient. There is also no `ctrl_temp_norm`, although overloaded DIY controllers are a named case. | §8.6 |
 | 6 | **Crouch / preload** exists in `BikeInput` but the design's action map assigns no control. ✕ / A is proposed here. | §4.1 |
 | 7 | **Rear brake** is "analog if available", but L1/LB is digital on both target pads; a ramp is specified here. | §4.1 |
@@ -1453,3 +1660,7 @@ Setting names are as understood for Godot 4.x; each is confirmed in the 4.8 edit
 | 11 | **Rotor thermal parameters** are not in `WheelSpec` although `rotor_temp` is in telemetry, so brake upgrades cannot change fade behaviour as data. | §3.8 |
 | 12 | **`BikeSpec::name` is `const char*`:** garage-built specs coming from Godot resources need a lifetime owner for that string. | §3.8 |
 | 13 | **Drift threshold units:** the brief says 12°, telemetry is in radians (0.209). Documented here; consumers must convert. | §8.6 |
+| 14 | **Floating origin vs Terrain3D:** the terrain node cannot be moved, so §6.9 rebasing cannot include it. Drop rebasing (world centred on the origin, core in doubles) or keep the mesh terrain route? | §6.9, §6.10 |
+| 15 | **Terrain3D region budget:** 256 always-loaded regions exceed the memory budget; choose between land-only regions, runtime region streaming, or coarser far regions. | §6.10 |
+| 16 | **`vulkan-intel`** is not in `scripts/install-deps-sudo.sh`; Intel targets need it. | §1.2, §9.1 |
+| 17 | **`game/addons/`** is not git-ignored: the Kenney pack (CC0, 4.8 MiB) and later Terrain3D (20 MB with Linux libraries only) would be committed unless the ignore file or the policy says otherwise. | §9.6 |

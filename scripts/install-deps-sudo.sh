@@ -36,7 +36,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # Engine + native build (Phase 1/2)
 BUILD=(godot cmake ninja base-devel git python clang)
 # Runtime: controller, audio, Vulkan (most are already present on this machine)
-RUNTIME=(sdl3 pipewire pipewire-pulse wireplumber vulkan-radeon vulkan-tools mesa steam-devices)
+RUNTIME=(sdl3 pipewire pipewire-pulse wireplumber vulkan-radeon vulkan-intel vulkan-tools mesa steam-devices)
 # Map/asset pipeline (Phase 0 / Phase 3 importer)
 PIPELINE=(gdal python-gdal python-osmium python-shapely python-pyproj python-numpy
           python-pillow python-requests python-pip unzip curl openexr)
