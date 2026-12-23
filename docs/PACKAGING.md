@@ -196,6 +196,58 @@ scripts/record_demo.sh                                 # the 30 s demo video, bu
 
 What they found is in [KNOWN_ISSUES.md](KNOWN_ISSUES.md).
 
+### The player's desktop, saves and controller
+
+Every script that starts the game, the engine or a `kwin_wayland --virtual`
+compositor sources `scripts/lib/safe_env.sh` first. It
+
+- exports `EBIKE_NO_HAPTICS=1` (no rumble on a connected controller);
+- points `XDG_DATA_HOME`, `XDG_CONFIG_HOME` and `XDG_CACHE_HOME` at an
+  absolute private folder (`build/private_home/<script>.<pid>`, removed at
+  exit; `EBIKE_KEEP_HOME=1` keeps it), so `user://` is never
+  `~/.local/share/godot/app_userdata/E-Bike Sim/`. Scripts that keep their
+  own folder use `ebike_use_home <dir>` or, per process, `ebike_run_in_home
+  <dir> <command>`; both make the path absolute (the game resolves a relative
+  one against its own folder);
+- starts the compositor only through `ebike_start_kwin <tag> <WxH> [log]`,
+  with a config folder of its own: KWin saves the virtual screen's layout to
+  `kwinoutputconfig.json`, and with the real `~/.config` that rewrites the
+  desktop's file.
+
+`scripts/test_all.sh` gives each suite its own folder the same way.
+`scripts/check_safe_env.py` (part of `scripts/lint.sh`, and the `script
+safety` suite) fails when a shell script starts the compositor itself, runs
+the engine or a build without the helper, assigns an `XDG_*_HOME` folder by
+hand, sets an EXIT trap that skips `ebike_safe_cleanup`, or turns
+`EBIKE_NO_HAPTICS` off. Its allowlist names the exceptions with the reason:
+the player-facing launchers (`desktop-shortcut.sh`, `install-desktop.sh`,
+`user-todo.sh`: they must use the real folders), `deploy/` (the dedicated
+server), and two runners with their own handling.
+
+### Recording the demo video
+
+`scripts/record_demo.sh [output.mp4]` writes `build/demo/ebike_demo.mp4`:
+1920x1080, 60 fps, exactly 1800 frames, H.264, no audio. It needs `ffmpeg`,
+`ffprobe`, `kwin_wayland` and a GPU (no monitor); nothing appears on the
+desktop. `--selftest` records three calibration frames and checks the frame
+arithmetic; `--help` prints the header.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `GODOT` | `tools/godot` | engine binary |
+| `GAME_DIR` | `<repo>/game` | project to record (a staged copy works) |
+| `RES` | `1920x1080` | size of the virtual screen and of the video |
+| `QUALITY` | `high` | graphics preset: `low`, `minipc`, `balanced`, `high` |
+| `CRF` | `20` | H.264 quality of the final encode (lower = larger file) |
+| `WORK` | `build/demo/work.<pid>` | scratch folder: stage movies, logs, the run's saves and private XDG folders |
+| `KEEP_WORK` | `0` | `1` keeps `WORK` after the run |
+| `STAGE_TIMEOUT` | `900` | seconds allowed per stage (menu, tokyo, oran, park, pursuit) |
+| `ONLY` | all stages | e.g. `ONLY="tokyo pursuit"`: record just these stages into `WORK` and stop, without joining (for tuning shots; implies `KEEP_WORK=1`) |
+| `NO_MAPS` | `0` | `1` records the stunt-park version that a clone without `game/assets` gets |
+
+Maps that are not installed are replaced by stunt-park shots of the same
+length automatically.
+
 Tags that matter: `python` (needs numpy and friends: its own CI job), `assets` (needs git-ignored models or map data), `gpu`
 (needs a display), `perf` (asserts on wall-clock time: run alone after the
 rest), `alone` (real-time multi-process runs that misbehave on a loaded

@@ -29,7 +29,6 @@
 # tuning shots; implies KEEP_WORK=1), NO_MAPS=1 records the stunt-park
 # version a clone without game/assets gets.
 set -euo pipefail
-export EBIKE_NO_HAPTICS=1      # automated runs never rumble a connected controller (game/feedback/haptics_gate.gd)
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 GAME_DIR="${GAME_DIR:-${ROOT}/game}"
@@ -59,20 +58,20 @@ done
 [[ -f "${GAME_DIR}/demo/demo_reel.tscn" ]] || die "${GAME_DIR}/demo/demo_reel.tscn is missing"
 
 mkdir -p "${ROOT}/build/demo"
-WORK="${WORK:-${ROOT}/build/demo/work.$$}"
-mkdir -p "${WORK}/saves" "${WORK}/xdg"
+# Private saves, config and compositor; no rumble (scripts/lib/safe_env.sh).
+# shellcheck source=scripts/lib/safe_env.sh
+source "${ROOT}/scripts/lib/safe_env.sh"
+WORK="$(ebike_abs "${WORK:-${ROOT}/build/demo/work.$$}")"
+mkdir -p "${WORK}/saves"
 # The game's user:// folder (saves, settings, caches) for this run only.
-export XDG_DATA_HOME="${WORK}/xdg"
+ebike_use_home "${WORK}/xdg"
 
-KWIN_PID=""
 GAME_PID=""
 cleanup() {
     if [[ -n "${GAME_PID}" ]] && kill -0 "${GAME_PID}" 2>/dev/null; then
         kill -KILL "${GAME_PID}" 2>/dev/null || true
     fi
-    if [[ -n "${KWIN_PID}" ]]; then
-        kill "${KWIN_PID}" 2>/dev/null || true
-    fi
+    ebike_safe_cleanup
     if [[ "${KEEP_WORK:-0}" != "1" ]]; then
         rm -rf "${WORK}"
     fi
@@ -112,18 +111,9 @@ fi
 
 # --- private compositor -------------------------------------------------------
 # Never the desktop session: the window exists only inside this virtual output.
-export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
-SOCKET="ebike-demo-$$"
-kwin_wayland --virtual --no-lockscreen --socket "${SOCKET}" --width "${RES%x*}" --height "${RES#*x}" \
-    >"${WORK}/kwin.log" 2>&1 &
-KWIN_PID=$!
-for _ in $(seq 100); do
-    [[ -S "${XDG_RUNTIME_DIR}/${SOCKET}" ]] && break
-    sleep 0.1
-done
-[[ -S "${XDG_RUNTIME_DIR}/${SOCKET}" ]] || { cat "${WORK}/kwin.log" >&2; die "the virtual compositor did not start"; }
-export WAYLAND_DISPLAY="${SOCKET}"
-unset DISPLAY
+# Its config is private too (scripts/lib/safe_env.sh), so the desktop's saved
+# screen layout is not rewritten.
+EBIKE_USE_SESSION=0 ebike_start_kwin "demo" "${RES}" "${WORK}/kwin.log" || die "the virtual compositor did not start"
 
 # --- one movie per stage ------------------------------------------------------
 T0=${SECONDS}
@@ -163,8 +153,7 @@ for stage in "${STAGES[@]}"; do
     grep -E '^REEL_(PROBLEM|CRASH)|^(SCRIPT )?ERROR' "${log}" | sed 's/^/    /' || true
     echo "==> stage ${stage}: $(grep -c '^REEL_CLIP ' "${log}") clip(s), $((SECONDS - t_stage)) s"
 done
-kill "${KWIN_PID}" 2>/dev/null || true
-KWIN_PID=""
+ebike_stop_kwin
 if [[ -n "${ONLY:-}" ]]; then
     echo "==> ONLY=${ONLY}: stage movies and logs are in ${WORK}"
     exit 0

@@ -28,6 +28,7 @@
 native ctest            | native        |                              | sh: ctest --test-dir "${EBIKE_CTEST_DIR:-build/template_release}" --output-on-failure -j4
 python unit tests       | python        | ^OK                          | sh: python3 -m unittest discover -s scripts/assets/tests 2>&1
 shellcheck              | lint          |                              | sh: scripts/lint.sh
+script safety           | lint          | SAFE ENV CHECK: PASS         | sh: python3 scripts/check_safe_env.py
 
 headless ride           | core          | HEADLESS RIDE: PASS          | godot: --fixed-fps 120 res://tests/headless_ride.tscn
 vfx logic               | core          |                              | godot: -s res://tests/vfx_logic_test.gd
@@ -43,6 +44,7 @@ garage menu             | core          | PASS                         | godot: 
 shell save slots        | core          | SHELL SAVE TEST: PASS        | godot: -s res://tests/shell_save_test.gd
 shell settings          | core          | SHELL SETTINGS TEST: PASS    | godot: -s res://tests/shell_settings_test.gd
 shell menu              | core          | SHELL MENU TEST: PASS        | godot: -s res://tests/shell_menu_test.gd -- --no-sim
+shell hud zones         | assets,slow   | SHELL MENU TEST: PASS        | godot: -s res://tests/shell_menu_test.gd -- --no-sim --ride=oran_park
 ride map                | core          | RIDE MAP TEST: PASS          | godot: -s res://tests/ride_map_test.gd
 garage ride             | core          | PASS                         | godot: --fixed-fps 120 res://tests/garage_ride_test.tscn
 bike visuals            | core          | BIKE VISUALS TEST: PASS      | godot: -s res://tests/bike_visuals_test.gd
@@ -57,6 +59,7 @@ kbm logic               |               | KBM LOGIC: PASS              | godot: 
 kbm ride                |               | KBM RIDE: PASS               | godot: --fixed-fps 120 res://tests/kbm_ride_test.tscn
 grind physics           |               | GRIND PHYSICS: PASS          | godot: --fixed-fps 120 res://tests/grind_physics_test.tscn
 grind world             |               | GRIND WORLD: PASS            | godot: --fixed-fps 120 res://tests/grind_world_test.tscn
+rider moves             | slow          | RIDER MOVES: PASS            | godot: --fixed-fps 120 res://tests/rider_moves_test.tscn
 jump line               | slow          | JUMP LINE TEST: PASS         | godot: --fixed-fps 120 res://tests/jump_line_test.tscn
 air stunt ride          | slow          | AIR STUNT RIDE: PASS         | godot: --fixed-fps 120 res://tests/air_stunt_ride_test.tscn
 models logic            |               | MODELS LOGIC: PASS           | godot: --fixed-fps 120 -s res://tests/models_logic_test.gd

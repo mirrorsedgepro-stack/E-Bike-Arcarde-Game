@@ -55,6 +55,7 @@ func _ready() -> void:
 	root.set_anchors_preset(Control.PRESET_FULL_RECT)
 	root.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	add_child(root)
+	HudZones.register(root)
 
 	_speed_label = _label(root, 88, HORIZONTAL_ALIGNMENT_CENTER)
 	_speed_label.set_anchors_preset(Control.PRESET_CENTER_BOTTOM)

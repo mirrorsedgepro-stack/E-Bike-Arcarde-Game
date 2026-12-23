@@ -103,7 +103,11 @@ is used when present (`GODOT=/path/to/godot` overrides both).
   server and three clients; `game/tests/soak_test.sh` runs the long rides.
   Rendered runs use a private virtual compositor, never the desktop.
 - `scripts/record_demo.sh` — records the 30 s demo video to
-  `build/demo/ebike_demo.mp4` without opening a window.
+  `build/demo/ebike_demo.mp4` without opening a window (options:
+  [docs/PACKAGING.md](docs/PACKAGING.md), "Recording the demo video").
+- All of these go through `scripts/lib/safe_env.sh`: private save and config
+  folders, a private compositor config, no controller rumble. The player's
+  own files are never read or written; `scripts/lint.sh` enforces it.
 - `ctest --test-dir build/template_release` — native core and feedback tests.
 - `scripts/test_headless.sh` — the quick core set: loads the testbed without a
   display, rides 20 simulated seconds on scripted inputs and checks the binding
@@ -155,11 +159,12 @@ device: riding keys go through a virtual analog layer before they reach the bike
 | Cycle camera (Chase, Far, Low Wheelie, Helmet, Handlebar, Side) | △ | Y | C |
 | Look back | R3 | R3 | V |
 | Photo / drone camera | ○ | B | P (W A S D fly, Q / E down / up, Shift fast, wheel FOV) |
-| Spot Builder | □ | X | B (click place, right click delete, wheel rotate, G slope align) |
+| Spot Builder (pad: ○ / B or the pause button leaves it; □ / X deletes inside it) | □ | X | B (click place, right click delete, wheel rotate, G slope align) |
 | Reset upright in place | Touchpad click | View | R |
-| Reset to spawn | | | Backspace |
+| Reset to spawn | hold Create (0.8 s) | hold View (0.8 s) | Backspace |
 | Next bike | L3 | L3 | N |
-| Garage | Mic / Share | Share | G |
+| Garage | hold R3 + ○ (or Mic) | hold R3 + B (or Share) | G |
+| Map (maps with roads) | hold R3 + □ | hold R3 + X | M |
 | Pause menu (Resume, Controls, Handling, Quit) | Options | Menu | Esc |
 | Debug overlay | hold R3 + Create | hold R3 + View | F3 |
 | LAN browser | hold R3 + Options | hold R3 + Menu | F2 |

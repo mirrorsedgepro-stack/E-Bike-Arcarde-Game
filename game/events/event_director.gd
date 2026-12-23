@@ -385,7 +385,14 @@ func heat() -> int:
 
 
 func abandon_hint() -> String:
-	return "hold Back" if Input.get_connected_joypads().size() > 0 else "hold Backspace"
+	# The device in the player's hands, not "a pad is plugged in" (a keyboard
+	# player with a controller on the desk was told to hold Back).
+	if InputHub.is_kbm():
+		return "hold Backspace"
+	var mgr := InputHub.manager()
+	var shapes: bool = int(mgr.get(&"device")) == 2
+	var names: Dictionary = mgr.PAD_BUTTON_SHAPES if shapes else mgr.PAD_BUTTON_LETTERS
+	return "hold %s" % str(names[JOY_BUTTON_BACK])
 
 
 ## Snapshot for a HUD or a map: {active, id, title, type, state, clock, value,

@@ -162,17 +162,21 @@ cat >"${STAGE}/game/build_info.json" <<EOF
 {"version": "${VERSION}", "commit": "${COMMIT}", "dirty": ${DIRTY}, "date": "${BUILD_DATE}", "flavour": "${FLAVOUR}"}
 EOF
 
+# The editor must not touch the player's settings or saves while packaging.
+# (Sourced only here: the export templates above are looked up in the real
+# XDG_DATA_HOME.)
+# shellcheck source=scripts/lib/safe_env.sh
+source "${ROOT}/scripts/lib/safe_env.sh"
+ebike_use_home "${WORK}/xdg"
+
 # The build is assembled in NAME.tmp and renamed at the end; a failed run
 # must not leave that half-made folder among the finished packages.
-cleanup_tmp() { rm -rf "${OUT}.tmp"; }
+cleanup_tmp() { rm -rf "${OUT}.tmp"; ebike_safe_cleanup; }
 trap cleanup_tmp EXIT
 rm -rf "${OUT}.tmp"; mkdir -p "${OUT}.tmp"
 sed -e "s|@EXPORT_PATH@|${OUT}.tmp/${APP}.x86_64|" -e "s|@TEMPLATE_RELEASE@|${TEMPLATE}|" \
     "${ROOT}/scripts/export_presets.client.cfg" >"${STAGE}/game/export_presets.cfg"
 
-# The editor must not touch the player's settings or saves while packaging.
-export XDG_DATA_HOME="${WORK}/xdg/data" XDG_CONFIG_HOME="${WORK}/xdg/config" XDG_CACHE_HOME="${WORK}/xdg/cache"
-mkdir -p "${XDG_DATA_HOME}" "${XDG_CONFIG_HOME}" "${XDG_CACHE_HOME}"
 
 say "importing the staged project"
 timeout 3600 "${GODOT}" --headless --path "${STAGE}/game" --import >"${WORK}/import.log" 2>&1 || true
@@ -240,6 +244,10 @@ for a in "\$@"; do
     game_args+=("\${a}")
 done
 cd "\${HERE}" || exit 1
+# glibc gives every worker thread its own malloc arena and never shrinks one:
+# without these two the game's memory climbs by 40 - 50 MiB per map load for a
+# long time although nothing is held (docs/KNOWN_ISSUES.md W4). Yours win.
+export MALLOC_ARENA_MAX="\${MALLOC_ARENA_MAX:-2}" MALLOC_MMAP_THRESHOLD_="\${MALLOC_MMAP_THRESHOLD_:-262144}"
 exec "\${HERE}/${APP}.x86_64" "\${engine_args[@]}" -- "\${game_args[@]}"
 EOF
 chmod +x "${OUT}.tmp/${APP}.sh"

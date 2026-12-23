@@ -12,15 +12,17 @@ extends Control
 ##
 ## Redraws only when the data changes (ScoreboardModel.revision). The panel
 ## spans y 112..340 px at most (8 rows): below the frame-time readout, above
-## the stunt HUD's right-hand block (StuntHud.BLOCK_TOP = 380), right of the
-## F3 overlay. `layout_changed(bottom)` reports how far down it reaches.
+## the stunt HUD's right-hand block (which reads `panel_bottom()` and makes room, see
+## HudZones), right of the F3 overlay. `layout_changed(bottom)` reports how far
+## down it reaches.
 
 signal layout_changed(bottom: float)
 
 const SAVE_SECTION := "scores"
-const WIDTH := 330.0
-const RIGHT := 32.0
-const TOP := 112.0
+const GROUP := &"hud_scoreboard"
+const WIDTH := HudZones.COLUMN_W
+const RIGHT := HudZones.RIGHT_MARGIN
+const TOP := HudZones.SCOREBOARD_TOP
 const PAD := 10.0
 const TITLE_H := 24.0
 const ROW_H := 23.0
@@ -44,6 +46,8 @@ var _bottom := TOP
 
 func _ready() -> void:
 	mouse_filter = Control.MOUSE_FILTER_IGNORE
+	add_to_group(GROUP)
+	HudZones.register(self)
 	_canvas = Control.new()
 	_canvas.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_canvas.set_anchors_preset(Control.PRESET_TOP_RIGHT)

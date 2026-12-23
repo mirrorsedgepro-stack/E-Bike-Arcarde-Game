@@ -214,6 +214,13 @@ const BF_OVERHEAT := 1 << 12             ## motor_temp_norm > 0.9
 const BF_BRAKING := 1 << 13
 const BF_RAGDOLL := 1 << 14
 const BF_TELEPORT := 1 << 15             ## discontinuity: do not interpolate across
+## When the client raises BF_TELEPORT by itself (NetBikeSource.is_reposition):
+## metres off the ballistic path, and m/s of velocity change, in one send step.
+## Both must stay below what the server tolerates unflagged (server_config.gd
+## `teleport_slack_m` 6 m, `max_accel` 400 m/s^2 x 50 ms = 20 m/s); the server
+## never applies a `teleport_slack_m` below 2 x this slack.
+const TELEPORT_FLAG_SLACK_M := 1.0
+const TELEPORT_FLAG_DV := 15.0
 
 # --- NPC types and flag bits -------------------------------------------------
 const NPC_CAR := 0

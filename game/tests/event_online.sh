@@ -10,11 +10,13 @@
 #
 # Exit code 0 = every check passed. Logs: build/event_online/.
 set -u
-export EBIKE_NO_HAPTICS=1      # never rumble a real controller from a test
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "${HERE}/../.." && pwd)"
 GAME_DIR="${ROOT}/game"
 GODOT="${GODOT:-${ROOT}/tools/godot}"
+# Private saves and config; no rumble (scripts/lib/safe_env.sh).
+# shellcheck source=scripts/lib/safe_env.sh
+source "${ROOT}/scripts/lib/safe_env.sh"
 OUT="${ROOT}/build/event_online"
 rm -rf "${OUT}"; mkdir -p "${OUT}/state"
 FAILS=0; PASSES=0
@@ -22,7 +24,7 @@ pass() { PASSES=$((PASSES + 1)); echo "PASS  $*"; }
 fail() { FAILS=$((FAILS + 1)); echo "FAIL  $*"; }
 SERVER_PID=""
 cleanup() { [[ -n "${SERVER_PID}" ]] && kill -0 "${SERVER_PID}" 2>/dev/null && kill -TERM "${SERVER_PID}" 2>/dev/null; }
-trap cleanup EXIT
+trap 'cleanup; ebike_safe_cleanup' EXIT
 
 port_free() { ! ss -Hlnu 2>/dev/null | awk '{print $4}' | grep -q ":$1\$"; }
 PORT=0
@@ -45,7 +47,7 @@ done
 grep -q "evt=server_listening" "${SERVER_LOG}" || { echo "server did not start:"; cat "${SERVER_LOG}"; exit 2; }
 
 CLIENT_LOG="${OUT}/client.log"
-XDG_DATA_HOME="${OUT}/xdg" timeout 420 "${GODOT}" --headless --audio-driver Dummy --path "${GAME_DIR}" \
+ebike_run_in_home "${OUT}/xdg" timeout 420 "${GODOT}" --headless --audio-driver Dummy --path "${GAME_DIR}" \
     res://tests/event_ride_test.tscn -- --map=tokyo --only=tokyo_kerb_grind,tokyo_street_session,tokyo_cross_town --join="127.0.0.1:${PORT}" --expect-online > "${CLIENT_LOG}" 2>&1
 code=$?
 grep -E "^(PASS|FAIL|INFO)" "${CLIENT_LOG}" | sed 's/^/  client: /'
@@ -62,9 +64,10 @@ fi
 if grep -qE "SCRIPT ERROR|Parse Error" "${CLIENT_LOG}"; then fail "script errors in the client log"; grep -E "SCRIPT ERROR" -A3 "${CLIENT_LOG}" | head -8; else pass "no script errors in the client log"; fi
 if grep -qE "evt=(client_joined|player_joined|join)" "${SERVER_LOG}"; then pass "the server logged the join"; else fail "no join in the server log"; fi
 # A grind on a Tokyo hero rail sends a normal rail spot result; this bare test
-# server has no rail table, so it answers spot_unknown_spot. That is the spot
-# records feature, not the events, and is not counted here.
-BAD='evt=player_kicked|evt=violation rule=(sanity|rate|malformed)[a-z_]*|SCRIPT ERROR|event:[a-z]'
+# server (npc_mode=off: no map loaded, no rail_map) has no rail table. It says
+# so once when it starts and ignores the results: no violation of any kind.
+if [[ "$(grep -c "evt=rail_table_missing" "${SERVER_LOG}")" == "1" ]]; then pass "the server warned once that it has no rail table"; else fail "expected one rail_table_missing line, got $(grep -c "evt=rail_table_missing" "${SERVER_LOG}")"; fi
+BAD='evt=player_kicked|evt=violation|evt=spot_rejected|evt=sanity_violation|SCRIPT ERROR|event:[a-z]'
 if grep -qE "${BAD}" "${SERVER_LOG}"; then fail "the server log has a kick, a violation, an error or an event id"; grep -E "${BAD}" "${SERVER_LOG}" | head -5 | cut -c1-200; else pass "server log: no kick, no violation, no error, no event id"; fi
 echo "event_online: ${PASSES} passed, ${FAILS} failed"
 [[ "${FAILS}" == "0" ]]

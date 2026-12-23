@@ -13,7 +13,7 @@ extends Control
 const TEXT_HZ := 10.0
 ## Top edge of the run panel and the result card (1080p units): under the
 ## police HUD's stars and status bar, which own the top centre of the screen.
-const PANEL_TOP := 160.0
+const PANEL_TOP := HudZones.EVENT_PANEL_TOP
 const RESULT_SECONDS := 9.0
 const FLASH_SECONDS := 3.0
 const COL_TEXT := Color(0.96, 0.96, 0.96)
@@ -51,6 +51,7 @@ var _prompt_text := ""
 func _ready() -> void:
 	set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	mouse_filter = Control.MOUSE_FILTER_IGNORE
+	HudZones.register(self)
 	_panel = _make_panel(Control.PRESET_CENTER_TOP, Vector2(-190.0, PANEL_TOP), Vector2(380.0, 0.0))
 	var box := _panel.get_child(0) as VBoxContainer
 	_title = _label(box, 15, COL_DIM)
@@ -71,11 +72,14 @@ func _ready() -> void:
 	_big.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	add_child(_big)
 	_prompt = Label.new()
-	_prompt.set_anchors_and_offsets_preset(Control.PRESET_CENTER_BOTTOM)
+	# Bottom centre, ending EVENT_PROMPT_GAP above the speed readout and growing
+	# upwards with the number of lines (see HudZones).
+	_prompt.set_anchors_preset(Control.PRESET_CENTER_BOTTOM)
+	_prompt.grow_vertical = Control.GROW_DIRECTION_BEGIN
 	_prompt.offset_left = -520.0
 	_prompt.offset_right = 520.0
-	_prompt.offset_top = -290.0
-	_prompt.offset_bottom = -200.0
+	_prompt.offset_top = -(HudZones.SPEED_TOP + HudZones.EVENT_PROMPT_GAP)
+	_prompt.offset_bottom = -(HudZones.SPEED_TOP + HudZones.EVENT_PROMPT_GAP)
 	_prompt.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	_prompt.vertical_alignment = VERTICAL_ALIGNMENT_BOTTOM
 	_prompt.add_theme_font_size_override(&"font_size", 20)

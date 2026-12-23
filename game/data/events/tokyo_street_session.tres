@@ -17,6 +17,7 @@ start_yaw_deg = -90.0
 route = PackedVector3Array()
 medals = PackedFloat32Array(425, 285, 140)
 medals_by_tier = {
+1: PackedFloat32Array(105, 70, 35),
 2: PackedFloat32Array(425, 285, 140),
 3: PackedFloat32Array(565, 375, 185),
 4: PackedFloat32Array(840, 560, 280)
@@ -26,7 +27,7 @@ xp = PackedInt32Array(1200, 520, 200)
 discipline = &"street_balance"
 reference = {
 "factors": [1.5, 1.0, 0.5],
-"notes": "",
+"notes": "tier 1: ESTIMATED, not measured (the scripted rider cannot hold a wheelie on the starter bike): a quarter of tier 2, the level of the testbed foam session",
 "pilot": "wheelies",
 "rider": "EventPilot, empty streets",
 "route_m": 0.0,

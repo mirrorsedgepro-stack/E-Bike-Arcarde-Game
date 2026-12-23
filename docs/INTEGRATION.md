@@ -323,7 +323,8 @@ panel under the cash readout: rank, name, R / A, best single banked combo of
 the current map session, best first, the local row highlighted; at most 8
 rows (top 7 + the local row when it is further down). It occupies y 112-340
 px: under the frame-time readout, above the stunt HUD's right-hand block
-(`StuntHud.BLOCK_TOP`); the F3 sim overlay was moved to its left. Online the rows are the
+(which grows upwards from the minimap and makes room for the board, see
+`HudZones` and SHELL.md "HUD zones"); the F3 sim overlay was moved to its left. Online the rows are the
 server's (`SCOREBOARD`); offline it is the local row plus "PB", the all-time
 best on this map (`save.json` section `scores`, one number per map id). The
 value is what `StuntScorer.combo_banked` reports. It redraws only when the

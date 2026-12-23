@@ -3,8 +3,10 @@ extends ShellScreen
 ## First start: two pages, shown once (GameSettings "first_run_done"; the
 ## command line's `--no-first-run` skips the whole flow, tutorial included).
 ##
-##   1. HANDLING   Realistic or Arcade, with what each one means. Stored in the
-##                 active save slot through GameSettings.set_handling().
+##   1. HANDLING   Realistic or Arcade, with what each one means. Stored as the
+##                 player's default through GameSettings.set_default_handling():
+##                 the active save slot and every slot without a choice of its
+##                 own ride in it.
 ##   2. CONTROLS   one screen with the dozen inputs that matter, drawn for the
 ##                 device in the player's hands (InputGlyph); then "Ride the
 ##                 tutorial" (a few minutes, starting on the starter bike: throttle,
@@ -160,7 +162,7 @@ func _first_focus() -> Control:
 func _choose_mode(mode: int) -> void:
 	var settings := get_node_or_null(^"/root/GameSettings")
 	if settings != null:
-		settings.call(&"set_handling", mode)
+		settings.call(&"set_default_handling", mode)      # this slot and every slot without a choice of its own
 	show_page(1)
 
 

@@ -257,10 +257,36 @@ func _test_rejections() -> void:
 	tr.sent.clear()
 	_spot(9, SPOT, 12.0, 1.5, 10.0)
 	t.eq([core.stat_malformed, core.stat_spot_results, _rec().distance_cm], [1, 0, 0], "an agent cannot report grinds")
+	# A server without a rail table says so once when it starts and then
+	# ignores rail results quietly: the client's map has the rail, it did
+	# nothing wrong.
+	var seen: Array = []
+	ServerLog.tap = func(level: String, evt: String, fields: Dictionary) -> void:
+		seen.append([level, evt, fields])
 	_make([], false)
+	var warned := seen.filter(func(e: Array) -> bool: return e[1] == "rail_table_missing")
+	t.eq(warned.size(), 1, "one rail_table_missing warning at start")
+	if warned.size() == 1:
+		t.eq(warned[0][0], "warn", "it is a warning")
+	_join(1, "Ada")
+	seen.clear()
+	var v0 := core.stat_violations
+	for i: int in 5:
+		_spot(1, SPOT, 12.0, 1.5, 10.0)
+	t.eq([core.stat_spot_rejected, core.stat_spot_results, core.stat_spot_ignored], [0, 0, 5], "no rail table: ignored, not rejected")
+	t.eq(core.stat_violations, v0, "and not a violation")
+	t.eq(seen.filter(func(e: Array) -> bool: return e[0] == "warn").size(), 0, "no warning per result")
+	t.eq(seen.filter(func(e: Array) -> bool: return e[1] == "spot_result_ignored").size(), 1, "one info line for the first, the rest are counted")
+	t.eq(tr.of_type(1, P.MSG_SPOT_RECORDS).filter(func(m: Array) -> bool: return not (NetMessages.decode_spot_records(m[1]).get("records", []) as Array).is_empty()).size(), 0, "nothing recorded or sent")
+	core.packet(1, NetMessages.encode_spot_result("x", 1.0, 0, 1.0, 1.0, 1.0, 0).slice(0, 8))
+	t.eq(core.stat_malformed, 1, "a malformed one still counts as malformed")
+	seen.clear()
+	_make(["--rail-map=oran_park", "--rail-dir=" + DIR.path_join("missing")], false)
+	t.eq(seen.filter(func(e: Array) -> bool: return e[1] == "rail_table_missing").size(), 1, "an empty table (wrong rail_dir) warns once too")
 	_join(1, "Ada")
 	_spot(1, SPOT, 12.0, 1.5, 10.0)
-	t.eq([core.stat_spot_rejected, core.stat_spot_results], [1, 0], "no rail catalog (no map): unknown spot")
+	t.eq([core.stat_spot_rejected, core.stat_spot_ignored, core.stat_violations], [0, 1, 0], "and is ignored the same way")
+	ServerLog.tap = Callable()
 
 
 func _test_rate_limit() -> void:
@@ -510,7 +536,7 @@ func _test_config_and_map_life() -> void:
 	var lobby_tables: Array = tr.of_type(1, P.MSG_SPOT_RECORDS)
 	t.eq(lobby_tables.size(), 1, "lobby joiner gets an empty table")
 	_spot(1, "oran_test_rail_07", 5.0, 1.0, 12.0)
-	t.eq(core.stat_spot_rejected, 1, "results in the lobby are refused")
+	t.eq([core.stat_spot_rejected, core.stat_spot_ignored, core.stat_spot_results], [0, 1, 0], "results in the lobby are ignored (no table, nothing recorded)")
 	tr.sent.clear()
 	core.packet(1, NetMessages.encode_map_select("grid"))
 	if t.check(not core.in_lobby() and core.rails != null, "grid loaded: a catalog exists"):

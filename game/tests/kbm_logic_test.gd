@@ -300,6 +300,18 @@ func _test_devices() -> void:
 	_check(_mgr.label(&"stunt_modifier", _mgr.KBM) == "F", "KB label for stunt_modifier")
 	_check(_mgr.glyph(&"crouch", _mgr.PAD_SHAPES).shape == "face_down", "crouch glyph on a shape pad: %s" % [_mgr.glyph(&"crouch", _mgr.PAD_SHAPES)])
 	_check(_mgr.glyph(&"throttle", _mgr.PAD_LETTERS).text == "RT", "throttle on a letter pad")
+	# Controller combinations and the long press have a name (they used to draw as "-").
+	_check(_mgr.label(&"toggle_map", _mgr.PAD_LETTERS) == "R3 + X" and _mgr.label(&"toggle_map", _mgr.PAD_SHAPES) == "R3 + Square",
+			"map on a pad: '%s' / '%s'" % [_mgr.label(&"toggle_map", _mgr.PAD_LETTERS), _mgr.label(&"toggle_map", _mgr.PAD_SHAPES)])
+	_check(_mgr.label(&"toggle_handling", _mgr.PAD_LETTERS) == "R3 + Y" and _mgr.label(&"open_garage", _mgr.PAD_LETTERS) == "R3 + B"
+			and _mgr.label(&"net_menu", _mgr.PAD_LETTERS) == "R3 + Menu" and _mgr.label(&"reset_to_spawn", _mgr.PAD_LETTERS) == "Hold View",
+			"handling / garage / LAN / back to spawn on a pad: %s" % [[_mgr.label(&"toggle_handling", _mgr.PAD_LETTERS), _mgr.label(&"open_garage", _mgr.PAD_LETTERS),
+			_mgr.label(&"net_menu", _mgr.PAD_LETTERS), _mgr.label(&"reset_to_spawn", _mgr.PAD_LETTERS)]])
+	for action: StringName in _mgr.PAD_COMBOS:
+		_check(InputMap.has_action(action) or action == &"net_menu", "pad combo for an action that exists: %s" % action)
+		_check(_mgr.glyph(action, _mgr.KBM).kind != "none" or action == &"net_menu", "...which also has a key: %s" % action)
+	for entry: Array in FirstRun.PRIMER:
+		_check(_mgr.glyph(entry[0], _mgr.PAD_LETTERS).kind != "none" and _mgr.glyph(entry[0], _mgr.KBM).kind != "none", "first-run primer row '%s' has a button on both devices" % entry[1])
 	_mgr.set_device(_mgr.KBM)
 
 

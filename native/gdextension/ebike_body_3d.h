@@ -136,6 +136,9 @@ public:
     bool is_crashed() const;
     void reset_bike(const godot::Transform3D &p_transform);
     void clear_crash();
+    /// How often the simulation was re-seated on the body's pose (reset_bike(),
+    /// a new spec, entering the tree): whatever the bike did before is over.
+    int get_reset_count() const { return reset_count_; }
     void set_state_of_charge(double p_soc);
     double get_state_of_charge() const;
     double get_sim_time_usec() const { return sim_usec_; }
@@ -174,6 +177,7 @@ private:
 
     bool needs_reset_ = true;        // (re)seat the sim on the body's pose next tick
     bool has_pending_teleport_ = false;
+    int reset_count_ = 0;
     godot::Transform3D pending_teleport_;
 
     // Telemetry dictionary is allocated once and refreshed in place.

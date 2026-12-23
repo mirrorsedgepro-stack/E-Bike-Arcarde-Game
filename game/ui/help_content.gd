@@ -21,7 +21,7 @@ const PAGES: Array[Dictionary] = [
 			{"actions": [&"rear_brake"], "text": "Rear brake. Tap = a light drag, hold = full. It also brings the front wheel down in a wheelie."},
 			{"actions": [&"body_back", &"body_fore"], "text": "Weight back and forward: wheelie pull, and loading the front for a stoppie or a steep landing."},
 			{"actions": [&"body_left", &"body_right"], "text": "Weight to the side: whip in the air, scrub on the ground."},
-			{"actions": [&"reset_bike", &"reset_to_spawn"], "text": "Back on the bike after a crash / back to the start point."},
+			{"actions": [&"reset_bike", &"reset_to_spawn"], "text": "Back on the bike after a crash / back to the start point (controller: tap View / hold View)."},
 			{"actions": [&"pause"], "text": "Pause: map, garage, settings, this help."},
 		],
 		"notes": [
@@ -48,7 +48,7 @@ const PAGES: Array[Dictionary] = [
 		"id": "handling", "title": "Realistic and Arcade",
 		"intro": "Two ways the same bike can handle. Your choice is kept with your save slot.",
 		"rows": [
-			{"actions": [&"toggle_handling"], "text": "Switch while riding. Also in the pause menu and in Settings.", "pad_text": "R3 + Y"},
+			{"actions": [&"toggle_handling"], "text": "Switch while riding. Also in the pause menu and in Settings."},
 		],
 		"notes": [
 			"REALISTIC: the raw bike. You hold the wheelie on the throttle and rear brake, level the bike in the air with your weight, and must put tricks away before the wheels touch down. Stunts earn more XP.",
@@ -107,10 +107,10 @@ const PAGES: Array[Dictionary] = [
 			{"actions": [&"camera_cycle"], "text": "Next view: Chase, Far, Low Wheelie, Helmet, Handlebar, Side."},
 			{"actions": [&"look_back"], "text": "Look back. Mouse or right stick: look around; the view springs back."},
 			{"actions": [&"drone_cam"], "text": "Photo / drone camera: fly freely; offline the game stands still."},
-			{"actions": [&"toggle_map"], "text": "Big map (maps with roads).", "pad_text": "Pause menu"},
-			{"actions": [&"open_garage", &"next_bike"], "text": "Garage: buy bikes and parts, fit them, paint. Next owned bike."},
-			{"actions": [&"spot_builder"], "text": "Spot Builder: place kickers, ramps and rails anywhere (offline)."},
-			{"actions": [&"net_menu"], "text": "LAN servers, on city maps. From the main menu: Multiplayer.", "pad_text": "R3 + Start"},
+			{"actions": [&"toggle_map"], "text": "Big map (maps with roads). Also in the pause menu."},
+			{"actions": [&"open_garage", &"next_bike"], "text": "Garage: buy bikes and parts, fit them, paint. Next owned bike. The garage is in the pause menu too."},
+			{"actions": [&"spot_builder"], "text": "Spot Builder: place kickers, ramps and rails anywhere (offline). On a controller B or Start leaves it; X deletes the piece you aim at."},
+			{"actions": [&"net_menu"], "text": "LAN servers, on city maps. From the main menu: Multiplayer."},
 		],
 		"notes": [
 			"Every key can be changed: Settings, Gameplay, Controls and key bindings. The prompts on screen follow your bindings and the device in your hands.",

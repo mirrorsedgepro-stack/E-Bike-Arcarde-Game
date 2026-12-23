@@ -56,33 +56,55 @@ Run the rendered benchmark ALONE. The script prints the load average and
 warns above 2: with ten busy cores the same build measured 8 - 11 ms average
 in Tokyo instead of 5.
 
+The rendered runs use their own home, `build/perf/home` (kept between
+invocations: the shader and pipeline caches stay warm; your settings and
+saves are not read), a private virtual compositor from
+`scripts/lib/safe_env.sh`, `EBIKE_NO_HAPTICS=1`, and the allocator settings
+of the player launchers (`MALLOC_ARENA_MAX=2`,
+`MALLOC_MMAP_THRESHOLD_=262144`; `PERF_RAW_MALLOC=1` runs without). When that
+home is new, one short unmeasured run per map fills the caches first
+(`build/perf/runs/warm_<map>.log`).
+
 ## 2. Results
 
-### 2.1 Now (`scripts/perf_bench.sh`, median of 3 runs, machine idle: load 0.2 - 2.7)
+### 2.1 Now (`scripts/perf_bench.sh`, median of 3 runs; load average 1.1 - 3.7 at the start of eleven runs, 6.1 at one)
 
-MINI_PC preset (FSR 0.77), 1920 × 1080, vsync off. Frame times in ms.
+MINI_PC preset (FSR 0.77), 1920 × 1080, vsync off. Frame times in ms. The
+machine was not idle (other test runs came and went), so averages are 0.2 -
+0.4 ms above the idle numbers of section 2.2.
 
 | scenario | avg | p95 | p99 | max | frames > 16.7 ms | draw calls | video mem | sim tick (thread) | sim on main, avg / p99 |
 |---|---|---|---|---|---|---|---|---|---|
-| `tokyo_day` | 4.86 | 6.20 | 6.88 | 22.9 ¹ | 1 of 4,100 | 498 | 565 MiB | 2.98 | 0.05 / 0.47 |
-| `tokyo_dusk_pursuit` (3 stars, 4 units) | 5.06 | 6.41 | 6.99 | 11.7 | 0 | 658 | 568 MiB | 2.95 | 0.06 / 0.54 |
-| `oran_town` | 4.25 | 5.85 | 6.75 | 10.4 | 0 | 415 | 709 MiB | 3.03 | 0.03 / 0.38 |
-| `oran_flight` (4 borders, 110 km/h) | 3.97 | 5.56 | 6.41 | 19.5 ² | 1 of 20,900 | 427 | 757 MiB | 2.38 | 0.03 / 0.39 |
+| `tokyo_day` | 5.17 | 6.62 | 7.45 | 23.9 ¹ | 1 of 3,900 | 491 | 656 MiB ³ | 3.17 | 0.06 / 0.55 |
+| `tokyo_dusk_pursuit` (3 stars, 4 units) | 5.48 | 6.79 | 7.42 | 13.9 | 0 ² | 642 | 659 MiB ³ | 3.06 | 0.08 / 0.58 |
+| `oran_town` | 4.39 | 6.35 | 7.33 | 12.0 | 0 | 407 | 794 MiB ³ | 2.78 | 0.04 / 0.41 |
+| `oran_flight` (4 borders, 110 km/h) | 4.31 | 5.69 | 6.45 | 11.9 | 0 of 19,300 | 411 | 850 MiB ³ | 2.39 | 0.03 / 0.37 |
 
-Worst single run: p99 7.09 ms, max 28.8 ms (Tokyo day ¹). The 14 ms line is
-crossed by 0 - 2 frames per run. Node callbacks (all scripts): 1.5 - 1.8 ms per
-frame plus 0.5 - 0.6 ms per 120 Hz physics tick. Streamer main-thread slices
-in the flight: p50 1.83, p99 2.3 - 2.5, max 3.2 - 4.1 ms; ground under the
-camera in every frame. Start-up (not in the table): one frame of 165 - 230 ms
-when the map appears (pipelines), then no frame over 16.7 ms in the 8 s
-before sampling.
+Worst single run: p99 7.70 ms, max 24.0 ms (Tokyo day ¹). Every frame over
+16.7 ms of the twelve runs: four in the three Tokyo day runs (¹), one in one
+pursuit run (²), none in the six Oran Park runs (max 11.7 - 12.1 ms in the
+flight, 11.8 - 15.1 ms in town). Node callbacks (all scripts): 1.5 - 1.9 ms
+per frame plus 0.6 - 0.7 ms per 120 Hz physics tick. Streamer in the flight:
+main-thread slices p50 1.84 - 1.89, p99 2.2 - 2.3, max 2.3 - 2.7 ms; its
+management step (anchor change included) at most 0.9 - 1.2 ms (2.7 - 3.0 ms
+before the anchor change was spread, section 3.3); 35 display changes over
+the three anchor changes, never more than one in a frame; longest worker job
+211 - 247 ms; ground under the camera in every frame.
 
-¹ The rail ride runs into a car at 8.8 s: the rider is thrown and the first
-ragdoll costs one frame of 21 - 29 ms (physics server 23 ms or render 17 - 19 ms,
-scripts 3 ms). Section 6.
-² 80 m after two of the four borders the minimap window moves: 5 - 7 ms of
-script (road lines of the new chunks) and 11 - 14 ms of render in one frame.
-Section 6.
+¹ The rail ride runs into a car at 8.8 s and the rider is thrown: one frame
+of 21.4 - 24.0 ms in every run (render 19 - 19.5 ms in two runs, physics server
+15.4 ms in the third; scripts 2 - 4 ms). The ragdoll is prewarmed at load
+(`RiderRagdoll.prewarm`) and the frame is still there: what is paid is not
+only the first ragdoll. One run had a second frame of 17.3 ms three seconds
+later (render 12.5 ms, cause not known). Section 6.
+² One of the three pursuit runs had one frame of 16.9 ms at 19.0 s (render
+13.1 ms, scripts 3.0 ms, no physics): cause not known.
+³ 75 - 90 MiB more than the last table (565 / 568 / 709 / 757). Most of it
+is not from this round's code: a copy of the committed tree before it
+measured 779 MiB (town) and 836 - 838 MiB (flight) in the same environment on
+the same night; the working tree adds 12 - 15 MiB on top (not traced). The
+old numbers were taken in a different environment (the user's own data home);
+which part of the environment makes the difference was not found.
 
 ### 2.2 The same build with the old paths (`--legacy`: inline sim tick, masked terrain cells, combined building files)
 
@@ -191,6 +213,30 @@ meshes, materials and pipelines exist before the first pursuit.
   reads the cell at the hit position. 64 terrain bodies per chunk instead of
   about 200, no masking loops on the worker, exact surfaces.
   docs/WORLD_STREAMING.md section 6.1.
+* **The anchor change is spread over frames.** The flight had one frame of
+  17 - 30 ms 80 m past the second and the third border (x = 1080 and
+  x = 2080: the hysteresis of the streamer's anchor). That is the frame in
+  which the streamer moves its anchor: about a dozen chunks changed what they
+  display, the LRU overflowed, three jobs started, and the dressing and rail
+  nodes of the chunks that left the skyline (100 - 250 MultiMesh nodes per
+  chunk) were freed in one go; the script side took 6 - 7 ms and the renderer
+  paid the rest in the same frame (render 9 - 14 ms). Only from the second
+  border on, because only then do chunks that were once FULL leave the
+  skyline. It was NOT the minimap (the last version of this page said so; the
+  minimap builds its road meshes on workers and does not follow the anchor).
+  Now: one display change and one job start per frame
+  (`ChunkStreamer.changes_per_frame`, `job_starts_per_frame`), unloaded
+  dressing and rail nodes freed one at a time under 0.3 ms per frame
+  (`ChunkDressingLoader` / `ChunkRailLoader.free_budget_ms`). Same night,
+  same environment, load 2 - 5: the committed tree 17.0 and 17.5 ms at
+  x = 2080 (one frame over 16.7 ms each run), this tree 10.6 - 13.6 ms in six
+  runs, no frame over 14 ms. docs/WORLD_STREAMING.md section 3.3.
+* **Leaving a map gives its memory back.** `WorldSim.dispose()` breaks the
+  reference rings of the sim (agents, directors, police units, heat) when the
+  host stops: 57 MiB of engine memory per Oran Park load and 133 objects per
+  menu round trip were never freed. The last streamer to leave the tree
+  releases the shared world materials (about 310 MiB of textures) and the
+  surface rasters. docs/KNOWN_ISSUES.md W4 / W5.
 * **The 35 - 45 ms frame a tenth of a second after a chunk border was the
   minimap**, not the streamer: `RideMap` redrew its road texture with one
   `draw_polyline` per road, and the canvas renderer does not batch polygons:
@@ -272,7 +318,16 @@ Which preset for which GPU (rule of thumb from the numbers above; only the
 * No per-frame `add_theme_*_override`, no `draw_polyline` / `draw_polygon`
   in bulk (not batched): `self_modulate`, meshes, MultiMesh.
 * A MultiMeshInstance3D that is added at runtime and never moves gets
-  `physics_interpolation_mode = OFF` (1.4 - 4.7 ms per node otherwise).
+  `physics_interpolation_mode = OFF` (1.4 - 4.7 ms per node otherwise). So
+  does one whose instances are written in `_process` with positions that are
+  already interpolated (`PedVisuals`: the engine warned on every write and
+  would have interpolated a second time).
+* Nothing reacts to a streaming event with work for every chunk in one frame:
+  one chunk's change per frame, and nodes are freed a few at a time
+  (`queue_free()` on a chunk root with 200 children is a hitch).
+* A RefCounted graph with back references (agent -> director -> agents) is
+  never freed by dropping the last outside reference: whoever owns it clears
+  the links (`WorldSim.dispose()`).
 * GPU resources created on worker threads go through the streamer's upload
   gate (`_gpu_begin` / `_gpu_end`), one unit per drawn frame.
 * A first-use cost belongs in the loading frames: prewarm it
@@ -292,25 +347,22 @@ Which preset for which GPU (rule of thumb from the numbers above; only the
   `scripts/perf_bench.sh` kills such a run after 150 s and keeps its
   numbers. Whether it also happens on a real desktop session (the game not
   closing on quit) was not tested.
-* **First ragdoll**: one frame of 21 - 29 ms when the rider is thrown for the
-  first time (physics server or render side, not scripts). A prewarm of the
-  ragdoll at load would move it into the loading frames (`game/rider`).
-* **Minimap window move**: 17 - 23 ms once per kilometre in a fast flight
-  (5 - 7 ms script for the chunks' road lines, 11 - 14 ms render). The lines
-  could be prepared on a worker.
-* **`buildings materials`** is now the largest worker stage of a chunk job
-  (1.1 s of 1.6 s over the 25 spawn chunks, GDScript loops over surfaces);
-  jobs still take up to 0.7 s. It is worker time: it delays a teleport, not
-  a frame.
-* **Traffic logic in C++**: not done (section 3.1). The dedicated server pays
-  the GDScript tick: 4 ms for eight riders on this machine; an estimate for
-  small ARM boards from another stream was 20 - 27 ms. The place to start is
-  `TrafficCarAgent._step` / `_leader` / `_scan_obstacles` behind the same
-  API, with the traffic tests as the oracle.
-* **NPC vehicles are not batched**: one node tree per vehicle, 150 - 250 of
-  the 500 - 660 draw calls in Tokyo. MultiMesh batching of bodies and wheels
-  was not attempted; the frame is not draw-call bound on the 680M (GPU time
-  3.6 - 3.9 ms of a 4.9 - 5.1 ms frame).
-* **Mobile renderer** rung of the ladder: not measured.
-* **Only the 680M was measured.** The GPU table in section 4 is a rule of
-  thumb, not data.
+* **The frame of the first crash**: 21 - 24 ms when the rider is thrown for
+  the first time in `tokyo_day`, in every run. The ragdoll itself is prewarmed
+  at load (`RiderRagdoll.prewarm`: bodies, joints, solver) and that did not
+  remove the frame: two runs of three pay it in the renderer (19 ms), one in
+  the physics server (15 ms). What else is first used in that frame (crash
+  effects, the doll's meshes in view, the bike body switching mode) is not
+  separated yet (`game/rider`, `game/vfx`).
+* **Single frames of 17 ms in Tokyo** (one in three runs of each Tokyo
+  scenario, render 12.5 - 13 ms, no streamer, scripts normal): not
+  reproducible on demand, cause not known; the machine was not idle.
+* **`buildings materials`** is still the largest worker stage of a chunk job,
+  70 - 213 ms per job now; the longest whole job of a run takes 211 - 381 ms
+  (was 0.7 s). It is worker time: it delays a teleport, not a frame.
+* **Video memory** reads 75 - 90 MiB higher than in the previous table in
+  every scenario (footnote ³ of 2.1); not explained.
+* **RSS after many map loads.** Engine memory is flat over map switches now;
+  the process's RSS still creeps (glibc keeps freed memory in its arenas:
+  +40 - 50 MiB per Oran Park load without the launchers' allocator settings,
+  +7 - 10 with them, flattening). docs/KNOWN_ISSUES.md W4.

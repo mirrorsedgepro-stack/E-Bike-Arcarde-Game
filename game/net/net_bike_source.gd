@@ -10,9 +10,14 @@ const P := preload("res://net/net_protocol.gd")
 var tree: SceneTree
 var bike: Node3D
 var rider: Node
-## Set true for one capture after reset_bike() / a respawn so remote views
-## snap instead of interpolating. Also raised automatically on a > 8 m jump.
+## Set true for one capture after a deliberate reposition so remote views snap
+## instead of interpolating and the server's sanity check lets it through.
+## Raised automatically by `is_reposition()` for every reset_bike() / respawn /
+## put-back that moves the bike further than physics could (the reset key,
+## back-to-spawn, venue put-backs, event starts), so callers need not set it.
 var teleport_pending := false
+## Seconds between two captures; 0 = measure it in physics frames.
+var capture_dt := 0.0
 ## Headlight state (no light system yet): replicated as BF_LIGHTS.
 var lights_on := false
 ## Ship the optional raw IK block (set `ik_provider` to a Callable returning
@@ -23,6 +28,8 @@ var ik_provider := Callable()
 var _has_steer := false
 var _has_throttle := false
 var _last_pos := Vector3.ZERO
+var _last_vel := Vector3.ZERO
+var _last_frame := 0
 var _have_last := false
 var _landing_count := 0
 var _was_airborne := false
@@ -54,6 +61,26 @@ func set_bike(node: Node3D) -> void:
 				and &"body_fore" in bike and &"steer" in bike
 		_has_crouch = &"crouch" in bike
 		_grind = null
+
+
+## True when the step from the last captured state to this one is not something
+## the bike's physics did: the bike was put somewhere (reset, respawn, event
+## start) or stopped / launched in one step. Such a snapshot carries
+## BF_TELEPORT. The limits sit well inside the server's sanity checks
+## (server_core.gd `_on_bike_state`: `teleport_slack_m` 6 m beyond 1.5 x the
+## distance the speed allows, `max_accel` 400 m/s^2 over at least 50 ms), so
+## every step the server would object to is flagged by an honest client:
+##   server objects at  dist > 1.5 * S * dt + 6      (S = faster of the two speeds)
+##   then               |pos - (prev + prev_vel * dt)| >= dist - S * dt > 0.5 * S * dt + 6
+##   client flags at    that deviation > 0.5 * S * dt + P.TELEPORT_FLAG_SLACK_M (1 m).
+## A bike that stops dead from S deviates by at most S * dt from its ballistic
+## path, which stays under the limit up to send intervals of 1 m / (0.5 * S).
+static func is_reposition(prev_pos: Vector3, prev_vel: Vector3, pos: Vector3, vel: Vector3,
+		dt: float, crashed: bool = false) -> bool:
+	var s := maxf(prev_vel.length(), vel.length())
+	if pos.distance_to(prev_pos + prev_vel * dt) > 0.5 * s * dt + P.TELEPORT_FLAG_SLACK_M:
+		return true
+	return not crashed and (vel - prev_vel).length() > P.TELEPORT_FLAG_DV
 
 
 func capture(out: NetBikeSnapshot, origin: Vector3) -> bool:
@@ -122,12 +149,21 @@ func capture(out: NetBikeSnapshot, origin: Vector3) -> bool:
 	if float(t.get(&"motor_temp_norm", 0.0)) > 0.9: f |= P.BF_OVERHEAT
 	if float(t.get(&"accel_long", 0.0)) < -2.0: f |= P.BF_BRAKING
 	if lights_on: f |= P.BF_LIGHTS
-	if _have_last and xf.origin.distance_squared_to(_last_pos) > 64.0:
-		teleport_pending = true
+	var frame := Engine.get_physics_frames()
+	if _have_last:
+		var dt := capture_dt
+		if dt <= 0.0:
+			dt = float(frame - _last_frame) / float(maxi(Engine.physics_ticks_per_second, 1))
+			if dt <= 0.0:
+				dt = 1.0 / 30.0
+		if is_reposition(_last_pos, _last_vel, xf.origin + origin, out.lin_vel, dt, (f & P.BF_CRASHED) != 0):
+			teleport_pending = true
 	if teleport_pending:
 		f |= P.BF_TELEPORT
 		teleport_pending = false
-	_last_pos = xf.origin
+	_last_pos = xf.origin + origin     # global: a floating-origin shift is not a jump
+	_last_vel = out.lin_vel
+	_last_frame = frame
 	_have_last = true
 
 	# Rider pose (contract: docs/PHASE2_CONTRACTS.md).

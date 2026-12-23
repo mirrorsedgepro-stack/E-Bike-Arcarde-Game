@@ -79,6 +79,26 @@ func attach(streamer: Node) -> void:
 func _exit_tree() -> void:
 	for coord: Vector2i in _chunks.keys():
 		unload_chunk(coord)
+	# _process will not run again: finish the workers of the chunks that were
+	# still loading and free the scenes they built (they have no parent, so
+	# nothing else frees them; a scene change in the middle of a map load left
+	# them behind as leaked nodes, meshes and RIDs at exit).
+	for o: Dictionary in _orphans:
+		WorkerThreadPool.wait_for_task_completion(int(o["task"]))
+		var scene: Variant = (o["result"] as Dictionary).get("scene")
+		if scene is Node and is_instance_valid(scene):
+			(scene as Node).free()
+	_orphans.clear()
+	_garbage.clear()                     # children of this node: freed with it
+
+
+# The visual scene of a chunk whose worker has finished but whose "add the
+# scene" op has not run yet belongs to nobody: free it when the chunk goes.
+func _free_unattached(entry: Dictionary) -> void:
+	for op: Array in entry["ops"]:
+		if op[0] == 1 and op[1] is Node and is_instance_valid(op[1]) and (op[1] as Node).get_parent() == null:
+			(op[1] as Node).free()
+	(entry["ops"] as Array).clear()
 
 
 func _on_chunk_loaded(coord: Vector2i, level: int) -> void:
@@ -131,12 +151,20 @@ func unload_chunk(coord: Vector2i) -> void:
 	var entry: Dictionary = _chunks[coord]
 	_chunks.erase(coord)
 	entry["cancelled"] = true
+	_free_unattached(entry)
 	for d: GrindRailData in entry["rails"]:
 		GrindRailIndex.remove(d)
 	stats["rails"] -= (entry["rails"] as Array).size()
 	var root: Node3D = entry["root"]
 	if root != null and is_instance_valid(root):
-		root.queue_free()
+		# Freed leaf by leaf in _process (see _free_garbage): the rail meshes and bodies of the three
+		# to five chunks that unload with one anchor change were freed in one frame.
+		# Node mode (tools): the Path3D rails are the registration itself, so they go at once.
+		if as_nodes:
+			root.queue_free()
+		else:
+			_garbage.append(root)
+			set_process(true)
 	if int(entry["task"]) >= 0 and not bool(entry["done"]):
 		# Let the worker finish; _process drops the result.
 		_orphans.append(entry)
@@ -146,6 +174,28 @@ func unload_chunk(coord: Vector2i) -> void:
 
 
 var _orphans: Array = []
+## Roots of unloaded chunks, freed a few nodes per frame.
+var _garbage: Array[Node] = []
+## Main-thread time per frame for freeing the nodes of unloaded chunks.
+var free_budget_ms := 0.3
+
+
+## Frees unloaded rail nodes one leaf at a time within the budget (at least one per call).
+func _free_garbage(budget_us: float) -> void:
+	var t0 := Time.get_ticks_usec()
+	var n := 0
+	while not _garbage.is_empty() and (n == 0 or float(Time.get_ticks_usec() - t0) < budget_us):
+		var root: Node = _garbage[_garbage.size() - 1]
+		if not is_instance_valid(root):
+			_garbage.pop_back()
+			continue
+		var victim := root
+		while victim.get_child_count() > 0:
+			victim = victim.get_child(victim.get_child_count() - 1)
+		if victim == root:
+			_garbage.pop_back()
+		victim.free()
+		n += 1
 
 
 ## Blocks until every requested chunk is in (tests, tools).
@@ -158,6 +208,7 @@ func finish_blocking() -> void:
 				e["task"] = -1
 				_collect(e)
 		_run(1.0e9)
+	_free_garbage(1.0e12)
 
 
 # ------------------------------------------------------------------ worker ---
@@ -266,10 +317,11 @@ func _process(_delta: float) -> void:
 			e["task"] = -1
 			_collect(e)
 	_run(budget_ms * 1000.0)
+	_free_garbage(free_budget_ms * 1000.0)
 	var ms := (Time.get_ticks_usec() - t0) / 1000.0
 	if ms > stats["max_frame_ms"]:
 		stats["max_frame_ms"] = ms
-	if _pending.is_empty() and _orphans.is_empty():
+	if _pending.is_empty() and _orphans.is_empty() and _garbage.is_empty():
 		set_process(false)
 
 

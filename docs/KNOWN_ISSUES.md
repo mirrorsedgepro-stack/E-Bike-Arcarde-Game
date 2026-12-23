@@ -64,7 +64,7 @@ stunt's minimum speed.
 Ride into a wall, press R. The bike is upright in the same place with the same
 heading (measured: moved 0.0 m); there is no reverse or walk-back, so with the
 nose on the wall the ways out are full steering lock with throttle or Backspace
-(back to the spawn). A pad has no back-to-spawn control at all (see C1). The
+(back to the spawn; on a pad: hold View). The
 reset itself is sound: in each Oran Park venue the bike rode 12 – 14 m in the
 5 s after a reset.
 
@@ -79,77 +79,22 @@ handling — worth five minutes with a real keyboard.
 
 ## Controls and HUD
 
-### C1. Controller: no way to open the map, toggle handling by one button, go back to the spawn or open the LAN menu
+### C6. Developer text in a distributable build on a map that is not installed  (shell)
 
-Map (M), back to spawn (Backspace) and the LAN browser (F2) have no pad binding;
-the garage is on the Misc / Share button (button 15), which many pads do not
-have (the pause menu's Garage row works). Handling is R3 + Y.
+A distributable build started on a map that is not installed shows developer
+text ("Tokyo assets are not installed (scripts/models/process_user_models.sh
+…)") and the debug HUD.
 
-### C2. Spot Builder on a pad: the button shown as "Done" deletes the piece  (builder / input)
+### C8. With the telemetry readout on, the debug text can reach the venue lap panel  (ui)
 
-Open the builder with X, place a piece with A, press X again as the prompt row
-says ("Done"): the piece under the aim is deleted (pieces 1 → 0) and the builder
-stays open, because X is also `builder_delete` while it is open. Start closes it.
-Every pad session shows it (`NOTE Spot Builder (pad)` in the report). On the
-keyboard B closes it as shown.
-
-### C3. Prompts show controller glyphs to a keyboard player in places  (ui)
-
-The garage's bottom row is fixed text: "A Buy / Fit / Remove   X Sell   LB RB Tab
-B Close   Y / H Handling", and "A to buy and fit" in the detail panel, also when
-only the keyboard has been used (screenshot `play_15_garage_part.png`). The
-first-run screen shows the d-pad and A glyphs until the first key press. The LAN
-map picker lists both ("D-pad / stick / arrows: move").
-
-### C4. Venue timer panel is drawn over the best-combo board  (ui / venues)
-
-Oran Park, enter any venue: the lap panel ("Ironbark Park Circuit  Full
-circuit …") sits on top of the BEST COMBO board in the top right corner, both
-readable through each other; it also stays on top of the full-screen map (M)
-(`play_07_venue_pump_track.png`, `play_08_venue_race_circuit.png`,
-`play_22_big_map.png`).
-
-### C7. The stunt HUD (cash, level, combo panel, stamps) is laid out at the left screen edge  (ui)
-
-Ride any map and do a stunt: the cash / level block and the combo panel that
-belong on the right above the minimap are clipped at the left edge or missing
-(no cash block in any play-session screenshot, e.g. `play_06_cruise.png`).
-`game/ui/stunt_hud.gd:76` calls `set_anchors_preset(Control.PRESET_FULL_RECT)`,
-which sets the anchors only, so the control stays 0 × 0;
-`set_anchors_and_offsets_preset` is the call that was meant. The demo recorder
-corrects the layout at run time for the video (`_fix_stunt_hud` in
-`game/demo/demo_reel.gd`), so the video shows the HUD as designed and the game
-does not. With the panel in place, a combo of four or more lines runs under the
-minimap.
-
-### C5. Two different medal targets for the circuit lap  (events / venues)
-
-At the Ironbark start line the event prompt says "Ironbark Hot Lap — Gold
-1:00.00 Silver 1:15.00 Bronze 1:30.00" while the venue panel beside it says
-"G 2:18.900 S 2:34.700 B 2:59.000" for the full circuit. 1:00 – 1:30 are also
-the targets shown for "Pump Track: Three Laps" and look like defaults.
-
-### C6. Small text errors  (shell)
-
-* After the next-bike control (N / L3) the bike changes (Yakka 1000 →
-  Brickfielder 25, it rides) but the HUD line read "Yakka 1000" 1.5 s later in
-  the one session that owned two bikes. To confirm by eye.
-* Save slot card of a slot that has not been ridden: "Ridden not ridden yet".
-* A distributable build started on a map that is not installed shows developer
-  text ("Tokyo assets are not installed (scripts/models/process_user_models.sh
-  …)") and the debug HUD.
+Settings, HUD, Telemetry readout on, F3 overlay open, inside a venue: the
+overlay's text block (top left, up to 520 px tall) and the venue lap panel
+(left edge, from 530 px) meet when the overlay is at its longest. Off by
+default; the normal HUD has no overlap (see "Fixed" below).
 
 ## Saves and menus
 
-### S1. The first-run handling choice goes to slot 1 only  (shell)
-
-New save folder: choose Arcade on the first-run screen, open *Save slot*, pick
-slot 2 (or 3), start a map: the ride is Realistic. The choice was written to
-slot 1 (its card shows "Handling: Arcade" although it was never ridden). Seen
-in every Arcade session; H or the pause menu's Handling row corrects it and
-that choice is kept by the slot.
-
-Everything else about saving held in every session: cash, XP, the bought part,
+Saving held in every session: cash, XP, the bought part,
 the last map and the handling mode were the same after quitting and starting
 the game again (`report_verify.json`, 13 checks, 0 failed, in all 5 sessions
 that ran the relaunch: three rendered, two headless).
@@ -209,15 +154,6 @@ would explain it (see R3). A chase, once started, works: SEEN state, stars in
 the HUD, "ESCAPED" with a $171 bonus at a safehouse, or busted with a $250 fine.
 
 ## Multiplayer
-
-### M1. Clients print engine errors while quitting after a server-driven map change  (net / shutdown)
-
-`game/tests/e2e_lan.sh 4`: every headless client that was moved to the server's
-map during its own load (3 of 4) prints 7 error lines after the Quit row —
-"Pages in use exist at exit in PagedAllocator", "26 resources still in use at
-exit", "N RID allocations … were leaked at exit". The picker's client, which
-changed map through the picker, does not. Play is not affected; saves are
-written before.
 
 ### M2. A short `lobby_grace_s` hands the picker role to the next player
 
@@ -300,6 +236,60 @@ No engine error line in any soak run; orphan nodes 0 at every loop sample.
   not exist; `final` deleted the old copy before the new one was complete and
   left a stale menu entry. All fixed, with `scripts/test_packaging.sh` and
   `scripts/test_desktop_shortcut.sh` to keep them so.
+
+* Play-test findings C1 – C5, C7, S1 and two of C6 (fix round after the first QA pass):
+  * **C7** the stunt HUD (cash, level, combo panel, stamps) was 0 × 0 and so laid
+    out at the left edge; it fills the screen now, the demo recorder's run-time
+    correction is gone, and the block ends above the minimap and makes room under
+    a long scoreboard (`HudZones`, SHELL.md "HUD zones").
+  * **C4** the venue lap panel moved to the left edge (it was drawn over the
+    best-combo board); the garage and the full-screen map hide the ride HUD
+    instead of showing it through themselves; the event start prompt ends 34 px
+    above the speed readout. `shell hud zones` (and `shell_shots.sh`) check the
+    rectangles at their fullest.
+  * **C5** the venue panel's targets are labelled FREE LAP (they are the venue's
+    flying-lap targets; an event starting at the same line has its own, standing
+    start, in its prompt) and the panel steps aside while an event runs. The
+    1:00 / 1:15 / 1:30 targets seen in the play session were authoring defaults
+    of an older events build; the shipped files have measured ones.
+  * **C1** controller: R3 + X map, R3 + B garage, hold View back to spawn
+    (R3 + Y handling and R3 + Start LAN menu were there already); the prompts
+    name them (CONTROLS.md, "Default controller bindings").
+  * **C2** Spot Builder on a pad: X is delete only while it is open, B (or
+    Start) is Done and the prompt row shows B.
+  * **C3** the garage's footer, tab ends and detail panel, the LAN browser and
+    the map / handling pickers name the buttons of the device in use; the
+    first-run primer shows "R3 + X" / "R3 + Y" on a pad where it showed "-".
+    (Before the first input the game still guesses "controller" when one is
+    plugged in; the first key press or mouse movement switches.)
+  * **S1** the first-run handling choice is the player's default: every slot
+    without a choice of its own rides in it.
+  * **C6** "Ridden not ridden yet" reads "Not ridden yet". The stale bike name
+    after next-bike was the play script reporting the name from before the
+    switch; the HUD line follows (checked in `shell hud zones`).
+  * Events: tier 1 has its own, estimated, targets for the two stunt sessions
+    (EVENTS.md); the "hold Back" hint follows the device in use.
+
+* Scripts that started `kwin_wayland --virtual` used the desktop's `~/.config`
+  (rewriting `kwinoutputconfig.json`) and some game launches wrote to the real
+  `user://` folder; all go through `scripts/lib/safe_env.sh` now and
+  `scripts/check_safe_env.py` (suite `script safety`, also run by `lint.sh`)
+  enforces it.
+
+* Multiplayer (fix round after the first QA pass):
+  * **M1** clients moved to the server's map during their own load printed 7
+    engine error lines at quit: chunk nodes built by worker threads and not yet
+    parented were never freed when the scene was replaced mid-load
+    (`chunk_streamer.gd`, `chunk_rail_loader.gd`). `e2e_lan.sh 4`: 0 of 4 clients
+    with engine errors (was 3 of 4).
+  * Short resets (reset key, put-backs, event starts) tripped the server's
+    6 m step check because the client flagged a teleport only above 8 m. The
+    client now flags every step the server would refuse
+    (`NetBikeSource.is_reposition`), an unflagged jump is still a violation and
+    flagged teleports are rationed by a small bucket (NETWORK.md).
+  * A server started without a rail table no longer logs `spot_unknown_spot`
+    against the client: one `rail_table_missing` warning at start-up, results
+    quietly ignored.
 
 * Automated runs rumbled a connected controller. The game now gates haptics
   (`game/feedback/haptics_gate.gd`) and every test, soak and recording script

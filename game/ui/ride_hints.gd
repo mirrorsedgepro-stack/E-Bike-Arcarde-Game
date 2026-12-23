@@ -87,6 +87,7 @@ func _ready() -> void:
 	_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_panel.visible = false
 	add_child(_panel)
+	HudZones.register(_panel)
 	var col := VBoxContainer.new()
 	col.add_theme_constant_override(&"separation", 6)
 	col.mouse_filter = Control.MOUSE_FILTER_IGNORE

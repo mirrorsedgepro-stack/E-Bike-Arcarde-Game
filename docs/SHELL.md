@@ -81,7 +81,11 @@ silent in headless runs).
   count, time ridden, last map and handling. A / Enter makes a slot active,
   Del / X empties one after a confirmation (default answer: keep).
 - **First run** (`first_run.gd`): shown once. Page 1 asks Realistic or Arcade
-  (cannot be skipped), page 2 is a one-screen controls primer for the device
+  (cannot be skipped). The answer is the player's default
+  (`GameSettings.set_default_handling`, global key `default_handling`): the
+  active slot rides in it, and so does every slot that has no handling choice
+  of its own yet, whichever slot is picked afterwards. H, the pause menu and
+  Settings still change one slot only. Page 2 is a one-screen controls primer for the device
   in use with two buttons: "Ride the tutorial" and "Skip to the menu".
 - **Help and tutorial** (`ui/help_screen.gd`, text in `ui/help_content.gd`):
   "How to ride", seven pages: riding, power maps and lift control, Realistic
@@ -167,6 +171,31 @@ and `TutorialModel` holds the rules (pure, `update(dt, state)`).
   (`map_gameplay.gd`, `venue_scene.gd`); it adds the ride map and pause rows,
   applies the HUD toggles, records the last map and counts play time.
 
+### HUD zones
+
+`HudZones` (`game/ui/hud_zones.gd`) is the one place that says where each part
+of the ride HUD goes, in 1920x1080 canvas units (the canvas is stretched, so
+1280x720 is the same layout at two thirds the size):
+
+| Zone | Owner |
+| --- | --- |
+| top left | button prompt row, riding hints |
+| left, middle | venue lap panel (`VenueHud`), its lap flash under it |
+| bottom left | bike info lines |
+| top centre | wanted stars, then the event run panel and result card |
+| centre | toasts, countdown, landing stamp, banked popup |
+| bottom centre | event start prompt, ending 34 px above the speed readout |
+| top right | scoreboard, 112 px to 340 px at most |
+| right, middle | cash, level, combo panel (`StuntHud`): ends 14 px above the minimap and grows upwards; under a long scoreboard it drops the title badge, then feed lines, then the freshness line |
+| bottom right | minimap, telemetry bars under it |
+
+The garage and the full-screen map hide the whole ride HUD while they are
+open (`HudZones.cover(tree, key, on)`; every HUD root calls
+`HudZones.register`), so nothing shows through them. The venue lap panel
+steps aside while an event is running (the event panel has the clock and the
+targets); its own targets are labelled FREE LAP because they are the venue's
+flying-lap targets, not those of the event that starts at the same line.
+
 ## Quitting
 
 `Shell.quit_game(tree)` is the one way out (main menu Quit, pause menu Quit
@@ -241,6 +270,13 @@ RES=1280x720 game/tests/shell_shots.sh                               the same at
 SCRIPT=tutorial_test.gd game/tests/shell_shots.sh                    PNG of every tutorial step
 game/tests/quit_probe.sh [runs] [--ride=tokyo] [--no-exit-watchdog]  repeated rendered quits, counts hangs (not in the manifest)
 ```
+
+`shell_shots.sh` and `quit_probe.sh` source `scripts/lib/safe_env.sh`: private
+save and config folders, a private compositor config, no controller rumble
+(see PACKAGING.md). With `--ride=` the rendered run also takes the HUD layout
+shots (`24_` .. `28_`: full combo panel under a long scoreboard, venue lap
+panel, event prompt, garage and big map over the ride) and checks that the
+HUD zones do not overlap.
 
 The first four headless tests are in `scripts/tests.manifest` with the `core`
 tag; `tutorial` is there without it.

@@ -12,19 +12,21 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "${HERE}/../.." && pwd)"
 GAME_DIR="${ROOT}/game"
 GODOT="${GODOT:-${ROOT}/tools/godot}"
-OUT="${1:-${ROOT}/build/integration_shots}"
+# Private saves, config and compositor; no rumble (scripts/lib/safe_env.sh).
+# shellcheck source=scripts/lib/safe_env.sh
+source "${ROOT}/scripts/lib/safe_env.sh"
+OUT="$(ebike_abs "${1:-${ROOT}/build/integration_shots}")"
 LOGS="${ROOT}/build/join_ui_shots"
 RES="${RES:-1920x1080}"
 rm -rf "${LOGS}"; mkdir -p "${LOGS}/state" "${OUT}"
 
 PIDS=()
-KWIN_PID=""
 cleanup() {
     local p
     for p in "${PIDS[@]:-}"; do [[ -n "${p}" ]] && kill -0 "${p}" 2>/dev/null && kill -TERM "${p}" 2>/dev/null; done
     sleep 0.3
     for p in "${PIDS[@]:-}"; do [[ -n "${p}" ]] && kill -0 "${p}" 2>/dev/null && kill -KILL "${p}" 2>/dev/null; done
-    [[ -n "${KWIN_PID}" ]] && kill "${KWIN_PID}" 2>/dev/null
+    ebike_safe_cleanup
 }
 trap cleanup EXIT
 
@@ -44,17 +46,7 @@ HEADLESS=("${GODOT}" --headless --display-driver headless --audio-driver Dummy -
 PIDS+=($!)
 for i in $(seq 1 100); do grep -q "evt=server_listening" "${SERVER_LOG}" 2>/dev/null && break; sleep 0.1; done
 
-if [[ "${EBIKE_USE_SESSION:-0}" != "1" ]]; then
-    command -v kwin_wayland >/dev/null 2>&1 || { echo "kwin_wayland is required (or set EBIKE_USE_SESSION=1)" >&2; exit 2; }
-    export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
-    SOCKET="ebike-shots-$$"
-    kwin_wayland --virtual --no-lockscreen --socket "${SOCKET}" --width "${RES%x*}" --height "${RES#*x}" > "${LOGS}/kwin.log" 2>&1 &
-    KWIN_PID=$!
-    for _ in $(seq 50); do [[ -S "${XDG_RUNTIME_DIR}/${SOCKET}" ]] && break; sleep 0.1; done
-    [[ -S "${XDG_RUNTIME_DIR}/${SOCKET}" ]] || { echo "virtual compositor did not start:" >&2; cat "${LOGS}/kwin.log" >&2; exit 2; }
-    export WAYLAND_DISPLAY="${SOCKET}"
-    unset DISPLAY
-fi
+ebike_start_kwin "shots" "${RES}" "${LOGS}/kwin.log" || exit 2
 
 "${GODOT}" --path "${GAME_DIR}" --display-driver wayland --audio-driver Dummy --resolution "${RES}" \
     res://tests/join_ui_shots.tscn -- --map=tokyo --join="127.0.0.1:${PORT}" --out="${OUT}" > "${LOGS}/game.log" 2>&1 &

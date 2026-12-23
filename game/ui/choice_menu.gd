@@ -73,6 +73,10 @@ func _ready() -> void:
 	col.add_child(_list)
 	_hint = _label(18, COL_DIM)
 	col.add_child(_hint)
+	var mgr := InputHub.manager()
+	if mgr != null:
+		mgr.connect(&"device_changed", func(_device: int) -> void:
+			_hint.text = hint_text(cancel_text if can_cancel else ""))
 	visible = false
 
 
@@ -129,7 +133,7 @@ func open(title: String, subtitle: String, entries: Array, focus: int = 0) -> vo
 		b.focus_neighbor_right = NodePath(".")
 		b.focus_previous = b.focus_neighbor_top
 		b.focus_next = b.focus_neighbor_bottom
-	_hint.text = "D-pad / stick / arrows: move      A / Enter: choose" + (("      B / Esc: " + cancel_text) if can_cancel else "")
+	_hint.text = hint_text(cancel_text if can_cancel else "")
 	visible = true
 	if focus >= 0 and focus < _buttons.size() and not _buttons[focus].disabled:
 		_buttons[focus].grab_focus.call_deferred()
@@ -230,3 +234,11 @@ func open_mode_picker(saved: int) -> void:
 	cancel_text = "keep the current one"
 	open("HANDLING", "Your own choice; other riders pick theirs. Change it any time with H (pad: R3 + Y) or in the garage.",
 			entries, clampi(saved, 0, HandlingMode.COUNT - 1))
+
+
+## The hint line for the device in use ("" = no back entry).
+static func hint_text(back: String) -> String:
+	var mgr := InputHub.manager()
+	var device: int = int(mgr.get(&"device")) if mgr != null else 0
+	var names: Array = [["Arrows", "Enter", "Esc"], ["D-pad / stick", "A", "B"], ["D-pad / stick", "Cross", "Circle"]][clampi(device, 0, 2)]
+	return "%s: move      %s: choose" % [names[0], names[1]] + (("      %s: %s" % [names[2], back]) if not back.is_empty() else "")

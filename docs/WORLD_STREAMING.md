@@ -59,8 +59,10 @@ godot --path game --resolution 1920x1080 res://tests/world_render_check.tscn -- 
    │ ChunkStreamer._process            main thread, per frame │
    │  1 wanted set: skyline ring FAR, 3 × 3 FULL around the   │
    │    anchor chunk and around the chunk predicted in 8 s    │
-   │  2 evict: hide / LRU / hand to the garbage list          │
-   │  3 start jobs (≤ 3 in flight, FULL first, nearest first) │
+   │  2 evict: ONE display change per frame (show / hide /    │
+   │    LRU / hand to the garbage list), nearest FULL first   │
+   │  3 start jobs (≤ 3 in flight, one new per frame,         │
+   │    FULL first, nearest first)                            │
    │  4 collect finished jobs  →  per-chunk list of ops       │
    │  5 run ops for ≤ 2.0 ms   (nearest chunk first)          │
    │  6 free garbage for ≤ 0.6 ms (one leaf node at a time)   │
@@ -122,6 +124,18 @@ insert is one *op* with a cost estimate. `_run_ops` stops when the next op would
   time: 0 ticks without ground in 4 km over 4 borders).
 * Chunks leaving the FULL set go to an LRU list (`lru_size` = 6) with everything kept; coming back is free.
   Evicted chunks are stripped to FAR (still in the skyline) or removed.
+* **An anchor change is spread over frames.** When the anchor moves, about a dozen chunks change what
+  they display at once (35 changes over the three anchor changes of the benchmark flight): the row behind steps down from FULL to FAR, the skyline row behind is removed, the
+  LRU overflows and strips three chunks. Each change touches every mesh instance of the chunk in the
+  renderer; all of them in one frame, together with the dressing and rail nodes of the removed chunks
+  (freed in that frame by `queue_free()`), were the 20 – 30 ms frame 80 m past a border. `_evict()` now
+  makes `changes_per_frame` = 1 change per frame (FULL chunks the player is about to see first, nearest
+  first), `_start_jobs()` starts `job_starts_per_frame` = 1 job per frame, and `ChunkDressingLoader` /
+  `ChunkRailLoader` free the nodes of an unloaded chunk one at a time under their own 0.3 ms budget
+  (`free_budget_ms`). The display changes of one anchor change are through after about a dozen frames
+  (50 ms at the flight's frame rate, 0.2 s at 60 fps; none of it is in view: FULL chunks ahead were
+  loaded and shown by the look-ahead long before). Blocking loads and `trim()` are not
+  limited.
 * Unloading never frees a chunk in one call. Its nodes stay in the tree, hidden, and are freed leaf by leaf
   under `free_budget_ms`. (Removing 1,500 bodies at once costs 4.6 ms; freeing a chunk's sub-tree in one call
   costs up to 7.6 ms with the real renderer.)
@@ -152,6 +166,11 @@ Chunk files repeat the same 16 material slots. `WorldMaterials.preload_all()` bu
 name once (textures from `assets/textures/oran_park`, flat colours when they are missing) and
 `_share_materials()` swaps every surface material by name on the worker. A loaded map holds 16 materials,
 not 16 per chunk; draw calls in town: 310 – 450.
+
+The set belongs to the map, not to the process: when the last `ChunkStreamer` leaves the tree (map switch,
+back to the menu) it calls `WorldMaterials.release()` and unbinds `WorldSurface` (the `WorldData` with its
+raw-tile cache and up to 64 MiB of surface rasters). Before, about 310 MiB of Oran Park textures stayed in
+video memory in the main menu and on every other map after one visit. The next load reads them again.
 
 ### 3.6 Missing data
 
@@ -189,6 +208,8 @@ signal chunk_loaded(coord, level)   signal chunk_unloaded(coord)   signal load_p
 | `lookahead_s` | 8 | prediction horizon; lower it and fast riders outrun the loader |
 | `budget_ms` | 2.0 | main-thread insert time per frame |
 | `free_budget_ms` | 0.6 | main-thread free time per frame |
+| `changes_per_frame` | 1 | display changes (show FULL / FAR, hide, remove, strip) per frame after an anchor change |
+| `job_starts_per_frame` | 1 | new worker jobs per frame |
 | `gate_uploads` | true | one GPU upload step per drawn frame |
 | `lru_size` | 6 | FULL chunks kept after leaving the ring |
 | `max_parallel_jobs` | 3 | worker jobs in flight |
@@ -357,6 +378,9 @@ present, drawn to 900 m; adds the places `spot_<id>`) and `ChunkRailLoader.insta
 data.map_dir)`. The loader listens to `chunk_loaded` (FULL only) / `chunk_unloaded`, reads
 `chunks/rails/chunk_XX_YY_rails.json` + `.glb` + `col/*_col.glb` on a worker thread and inserts them with
 its own 0.6 ms per-frame budget; the streamer itself is unchanged. Details and numbers: docs/GRIND_RAILS.md.
+Rails and dressing follow `chunk_unloaded`, which is only emitted when a chunk leaves the skyline as well
+(a chunk stripped to FAR keeps both, out of every visibility range), and both loaders free an unloaded
+chunk's nodes a few per frame (section 3.3).
 
 ## 8. Budgets and measurements
 
@@ -583,10 +607,12 @@ remove them; `OranParkMap.places` for markers.
 
 ## 13. Known issues and rough edges
 
-* **Whole-frame spikes at borders.** See docs/PERFORMANCE.md for the current numbers. The 35 - 45 ms frame
-  that used to follow a border by a tenth of a second was not the streamer: it was the minimap redrawing its
-  road texture with one unbatched draw call per road (fixed in `ui/ride_map.gd`). Building meshes now
-  arrive per LOD (section 3.1).
+* **Whole-frame spikes at borders.** See docs/PERFORMANCE.md for the current numbers. Two different frames
+  used to follow a border: a 35 - 45 ms one a tenth of a second later, which was the minimap redrawing its
+  road texture with one unbatched draw call per road (fixed in `ui/ride_map.gd`), and a 20 - 30 ms one 80 m
+  past the border, which WAS the streaming: every display change of the anchor change plus the dressing and
+  rail nodes of the removed chunks in one frame (fixed, section 3.3). Building meshes arrive per LOD
+  (section 3.1).
 * **Measurements were taken on a shared machine** (other test runs were active at times). One early run
   showed the industrial site at 7.8 ms avg; three later runs showed 3.5 – 3.7 ms. Treat single numbers as
   ± 0.5 ms.

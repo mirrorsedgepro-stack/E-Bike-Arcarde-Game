@@ -62,7 +62,9 @@ Keyboard and mouse:
 
 Controller: left stick steers, right trigger throttle, left trigger front brake,
 LB rear brake, right stick up / down moves your weight, A jumps, RB is the stunt
-modifier, Back resets, Start pauses. The complete list, the virtual analog layer
+modifier, View (Back) resets and held for a moment takes you back to the start,
+Start pauses. Hold the right stick down (R3) and press X for the map, B for the
+garage, Y to switch Realistic / Arcade. The complete list, the virtual analog layer
 for keys and the remap screen are described in [CONTROLS.md](CONTROLS.md).
 
 Things worth knowing on the first ride:

@@ -42,6 +42,12 @@ const OP_NODE_DETAIL := 3
 const OP_CELL := 4
 const OP_TRIMESH := 5
 const OP_FINISH := 6
+## op_trace kinds of the display changes of _evict() (not ops of a job).
+const EV_SHOW_FULL := 10
+const EV_SHOW_FAR := 11
+const EV_REMOVE := 12
+const EV_STRIP := 13
+const EV_REDRAW := 14
 
 const LAYER_WORLD := 1
 const BUILDING_SURFACE := 3          ## roofs and walls: smooth concrete (PumpTarmac)
@@ -60,6 +66,13 @@ const BUILDING_SURFACE := 3          ## roofs and walls: smooth concrete (PumpTa
 @export var free_budget_ms := 0.6
 ## One GPU upload step (a chunk's buildings, its roads or its terrain textures) per drawn frame.
 @export var gate_uploads := true
+## Display changes per frame when the anchor moves (a chunk switched to FULL or FAR, hidden,
+## removed or stripped): each one touches every mesh instance of the chunk in the renderer, and
+## the eleven to sixteen of one anchor change in ONE frame were a 20 - 30 ms frame 80 m past a
+## chunk border (docs/PERFORMANCE.md). Nearest FULL chunk first. Blocking loads are not limited.
+@export var changes_per_frame := 1
+## New worker jobs started per frame (a job start creates the chunk node and probes files).
+@export var job_starts_per_frame := 1
 ## Full chunks kept after they leave the ring.
 @export var lru_size := 6
 ## Worker tasks running at once while riding (the blocking load uses more).
@@ -98,6 +111,8 @@ var stats := {
 var last_frame_ms := Vector3.ZERO
 ## Last 4,096 non-idle main-thread slices (ms), for percentiles.
 var slice_history := PackedFloat32Array()
+
+static var _live := 0                # streamers in the tree (the shared materials go with the last one)
 
 var _chunks := {}                    # Vector2i -> WorldChunk
 var _jobs := {}                      # Vector2i -> job Dictionary
@@ -146,10 +161,35 @@ func _backend_choice() -> String:
 	return kind
 
 
+func _enter_tree() -> void:
+	_live += 1
+	if data != null:
+		WorldMaterials.preload_all(data.material_dir)      # again after a release (re-entered the tree)
+
+
 func _exit_tree() -> void:
+	# Nodes a worker built that were never added to a chunk (the job was still
+	# running, or its ops were still queued) have no parent: free them here, or
+	# they are leaked when the scene is replaced in the middle of a load.
 	for coord: Vector2i in _jobs:
 		WorkerThreadPool.wait_for_task_completion(int(_jobs[coord]["task"]))
+		_discard_result(_jobs[coord]["result"])
 	_jobs.clear()
+	for c: WorldChunk in _chunks.values():
+		if not c.ops.is_empty():
+			_discard_result({"ops": c.ops})
+			c.ops = []
+	_preloaded.clear()
+	_polylines.clear()
+	_polyline_order.clear()
+	# Map unload: the shared material set (310 MiB of textures in video memory) and the surface
+	# rasters (WorldSurface keeps the WorldData and up to 64 MiB of rasters) go with the last streamer.
+	_live -= 1
+	if _live <= 0:
+		_live = 0
+		WorldMaterials.release()
+	if WorldSurface.data == data:
+		WorldSurface.bind(null)
 
 
 # ------------------------------------------------------------------ public ---
@@ -400,8 +440,8 @@ func _process(_delta: float) -> void:
 	_fallback_y = _focus.y - 1.0
 	var t0 := Time.get_ticks_usec()
 	_update_want()
-	_evict()
-	_start_jobs(max_parallel_jobs)
+	_evict(changes_per_frame)
+	_start_jobs(max_parallel_jobs, job_starts_per_frame)
 	_collect_jobs()
 	var t1 := Time.get_ticks_usec()
 	var ran := _run_ops(budget_ms * 1000.0)
@@ -475,7 +515,7 @@ func _dist2(coord: Vector2i) -> float:
 
 # ------------------------------------------------------------------- jobs ---
 
-func _start_jobs(limit: int) -> void:
+func _start_jobs(limit: int, max_new := 1 << 30) -> void:
 	if _jobs.size() >= limit:
 		return
 	var todo: Array = []
@@ -494,8 +534,9 @@ func _start_jobs(limit: int) -> void:
 		return
 	todo.sort_custom(func(a: Array, b: Array) -> bool: return a[0] < b[0])
 	for item: Array in todo:
-		if _jobs.size() >= limit:
+		if _jobs.size() >= limit or max_new <= 0:
 			break
+		max_new -= 1
 		_start_job(item[1], _want[item[1]])
 
 
@@ -544,8 +585,14 @@ func _collect_jobs() -> void:
 
 func _discard_result(res: Dictionary) -> void:
 	for op: Array in res.get("ops", []):
-		if (op[0] == OP_NODE_FAR or op[0] == OP_NODE_DETAIL) and op[1] is Node:
+		if (op[0] == OP_NODE_FAR or op[0] == OP_NODE_DETAIL) and op[1] is Node and is_instance_valid(op[1]) \
+				and (op[1] as Node).get_parent() == null:
 			(op[1] as Node).free()
+		elif (op[0] == OP_TERRAIN_FAR or op[0] == OP_TERRAIN_DETAIL) and op[1] is Dictionary:
+			# The terrain backend's prepared nodes ("far_node", "detail_node").
+			for v: Variant in (op[1] as Dictionary).values():
+				if v is Node and is_instance_valid(v) and (v as Node).get_parent() == null:
+					(v as Node).free()
 
 
 ## WORKER THREAD. Reads the chunk's files and turns them into main-thread ops.
@@ -1034,8 +1081,17 @@ func _run_op(c: WorldChunk, op: Array) -> void:
 
 # ----------------------------------------------------------------- unload ---
 
-func _evict() -> void:
-	for coord: Vector2i in _chunks.keys():
+## Brings what is displayed in line with the wanted set: at most `max_changes`
+## display changes per call (see changes_per_frame), the rest in later frames.
+## Order: chunks the player is about to see in full (nearest first), skyline
+## chunks to show again, chunks that fall back to their skyline level, chunks
+## to remove, then the LRU overflow.
+func _evict(max_changes := 1 << 30) -> void:
+	var show_full: Array = []
+	var redraw: Array[WorldChunk] = []
+	var show_far: Array[WorldChunk] = []
+	var remove: Array[WorldChunk] = []
+	for coord: Vector2i in _chunks:
 		var c: WorldChunk = _chunks[coord]
 		if _jobs.has(coord) or not c.ops.is_empty() or c.content == NONE:
 			continue
@@ -1043,29 +1099,72 @@ func _evict() -> void:
 		if c.content == FULL:
 			if want == FULL:
 				if c.shown != FULL or not c.drawn:
-					_lru.erase(coord)
-					c.set_drawn(true)
-					c.show_level(FULL)
+					show_full.append([_dist2(coord), c])
 				continue
 			# Left the full ring: keep it for a while (LRU), drawn as skyline or hidden.
 			if not _lru.has(coord):
 				_lru.append(coord)
-			c.set_drawn(want != NONE)
-			if c.shown != FAR:
-				c.show_level(FAR)
+			if c.drawn != (want != NONE) or c.shown != FAR:
+				show_far.append(c)
 		elif want == NONE:
-			_remove_chunk(c)
-		else:
+			remove.append(c)
+		elif not c.drawn:
+			redraw.append(c)
+	var left := max_changes
+	if not show_full.is_empty():
+		show_full.sort_custom(func(a: Array, b: Array) -> bool: return a[0] < b[0])
+		for item: Array in show_full:
+			if left <= 0:
+				return
+			left -= 1
+			var c: WorldChunk = item[1]
+			var t := Time.get_ticks_usec()
+			_lru.erase(c.coord)
 			c.set_drawn(true)
+			c.show_level(FULL)
+			_trace(EV_SHOW_FULL, c.coord, t)
+	for c: WorldChunk in redraw:
+		if left <= 0:
+			return
+		left -= 1
+		var t := Time.get_ticks_usec()
+		c.set_drawn(true)
+		_trace(EV_REDRAW, c.coord, t)
+	for c: WorldChunk in show_far:
+		if left <= 0:
+			return
+		left -= 1
+		var t := Time.get_ticks_usec()
+		c.set_drawn(_want.get(c.coord, NONE) != NONE)
+		if c.shown != FAR:
+			c.show_level(FAR)
+		_trace(EV_SHOW_FAR, c.coord, t)
+	for c: WorldChunk in remove:
+		if left <= 0:
+			return
+		left -= 1
+		var t := Time.get_ticks_usec()
+		_remove_chunk(c)
+		_trace(EV_REMOVE, c.coord, t)
 	while _lru.size() > lru_size:
+		if left <= 0:
+			return
 		var old: Vector2i = _lru.pop_front()
 		var c: WorldChunk = _chunks.get(old)
 		if c == null:
 			continue
+		left -= 1
+		var t := Time.get_ticks_usec()
 		if _want.get(old, NONE) == NONE:
 			_remove_chunk(c)
 		else:
 			_strip_detail(c)
+		_trace(EV_STRIP, old, t)
+
+
+func _trace(kind: int, coord: Vector2i, t0_usec: int) -> void:
+	if op_trace != null:
+		op_trace.append([Engine.get_frames_drawn(), kind, coord, (Time.get_ticks_usec() - t0_usec) / 1000.0])
 
 
 ## FULL -> FAR: drop the detail meshes and every collider (freed over frames).

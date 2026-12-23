@@ -19,32 +19,24 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "${HERE}/../.." && pwd)"
 GAME_DIR="${ROOT}/game"
 GODOT="${GODOT:-${ROOT}/tools/godot}"
-OUT="${1:-${ROOT}/build/shell_shots}"
+# Private saves, config and compositor; no rumble (scripts/lib/safe_env.sh).
+# shellcheck source=scripts/lib/safe_env.sh
+source "${ROOT}/scripts/lib/safe_env.sh"
+OUT="$(ebike_abs "${1:-${ROOT}/build/shell_shots}")"
 MAPS="${2-tokyo,oran_park}"
-LOGS="${LOGS:-${ROOT}/build/shell_shots_logs}"
+LOGS="$(ebike_abs "${LOGS:-${ROOT}/build/shell_shots_logs}")"
 RES="${RES:-1920x1080}"
 SCRIPT="${SCRIPT:-shell_menu_test.gd}"
 rm -rf "${LOGS}"; mkdir -p "${LOGS}/saves" "${OUT}"
 
-KWIN_PID=""
 GAME_PID=""
 cleanup() {
     [[ -n "${GAME_PID}" ]] && kill -0 "${GAME_PID}" 2>/dev/null && kill -TERM "${GAME_PID}" 2>/dev/null
-    [[ -n "${KWIN_PID}" ]] && kill "${KWIN_PID}" 2>/dev/null
+    ebike_safe_cleanup
 }
 trap cleanup EXIT
 
-if [[ "${EBIKE_USE_SESSION:-0}" != "1" ]]; then
-    command -v kwin_wayland >/dev/null 2>&1 || { echo "kwin_wayland is required (or set EBIKE_USE_SESSION=1)" >&2; exit 2; }
-    export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
-    SOCKET="ebike-shell-shots-$$"
-    kwin_wayland --virtual --no-lockscreen --socket "${SOCKET}" --width "${RES%x*}" --height "${RES#*x}" > "${LOGS}/kwin.log" 2>&1 &
-    KWIN_PID=$!
-    for _ in $(seq 50); do [[ -S "${XDG_RUNTIME_DIR}/${SOCKET}" ]] && break; sleep 0.1; done
-    [[ -S "${XDG_RUNTIME_DIR}/${SOCKET}" ]] || { echo "virtual compositor did not start:" >&2; cat "${LOGS}/kwin.log" >&2; exit 2; }
-    export WAYLAND_DISPLAY="${SOCKET}"
-    unset DISPLAY
-fi
+ebike_start_kwin "shell-shots" "${RES}" "${LOGS}/kwin.log" || exit 2
 
 "${GODOT}" --path "${GAME_DIR}" --display-driver wayland --audio-driver Dummy --resolution "${RES}" \
     -s "res://tests/${SCRIPT}" -- --shots="${OUT}" --ride="${MAPS}" --save-dir="${LOGS}/saves" --no-spots \

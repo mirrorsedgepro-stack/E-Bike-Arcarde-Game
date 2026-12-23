@@ -24,6 +24,9 @@ set -u
 GAME_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 ROOT="$(cd -- "${GAME_DIR}/.." && pwd)"
 GODOT="${GODOT:-godot}"
+# Private saves and config; no rumble (scripts/lib/safe_env.sh).
+# shellcheck source=scripts/lib/safe_env.sh
+source "${ROOT}/scripts/lib/safe_env.sh"
 GODOT_ABS="$(command -v "${GODOT}" || true)"
 [[ -n "${GODOT_ABS}" ]] || { echo "godot not found (set GODOT)"; exit 2; }
 GODOT_ABS="$(readlink -f "${GODOT_ABS}")"
@@ -47,7 +50,7 @@ cleanup() {
     sleep 0.3
     for p in "${PIDS[@]:-}"; do [[ -n "${p}" ]] && kill -0 "${p}" 2>/dev/null && kill -KILL "${p}" 2>/dev/null; done
 }
-trap cleanup EXIT
+trap 'cleanup; ebike_safe_cleanup' EXIT
 trap 'echo "interrupted"; exit 130' INT TERM
 
 if [[ ! -f "${GAME_DIR}/assets/sim/tokyo.simmap.json" || ! -f "${GAME_DIR}/assets/sim/oran_park.simmap.json" ]]; then

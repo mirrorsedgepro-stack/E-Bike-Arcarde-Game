@@ -18,6 +18,7 @@ route = PackedVector3Array()
 duration_s = 90.0
 medals = PackedFloat32Array(55, 35, 20)
 medals_by_tier = {
+1: PackedFloat32Array(30, 20, 10),
 2: PackedFloat32Array(55, 35, 20),
 3: PackedFloat32Array(180, 110, 65),
 4: PackedFloat32Array(205, 130, 75)
@@ -27,7 +28,7 @@ xp = PackedInt32Array(1800, 780, 300)
 discipline = &"mx_air"
 reference = {
 "factors": [4.0, 2.5, 1.5],
-"notes": "",
+"notes": "tier 1: ESTIMATED, not measured: tier 2's lapping score scaled by the starter bike's lap pace (about 0.6), same factors, rounded down",
 "pilot": "venue",
 "rider": "EventPilot",
 "route_m": 0.0,

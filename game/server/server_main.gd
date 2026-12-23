@@ -264,7 +264,7 @@ func _log_stats(interval: float) -> void:
 		"malformed": core.stat_malformed,
 		"rate_limited": core.stat_rate_limited, "rejected_non_lan": core.stat_rejected_non_lan,
 		"rejected_handshake": core.stat_rejected_handshake,
-		"spot_results": core.stat_spot_results, "spot_rejected": core.stat_spot_rejected,
+		"spot_results": core.stat_spot_results, "spot_rejected": core.stat_spot_rejected, "spot_ignored": core.stat_spot_ignored,
 		"spot_records": core.stat_spot_records,
 		"combos": core.stat_combo_accepted, "combo_rejected": core.stat_combo_rejected,
 		"spot_pieces": core.pieces.count(), "spot_pieces_refused": core.pieces.stat_refused,

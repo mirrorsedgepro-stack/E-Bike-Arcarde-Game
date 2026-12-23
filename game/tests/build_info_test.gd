@@ -1,7 +1,10 @@
 extends SceneTree
 ## BuildInfo (version stamp for the menu / about text):
 ##   godot --headless --path game -s res://tests/build_info_test.gd
-## Runs the same in the project folder and inside a packaged build.
+## Runs in the project folder only: packaged builds leave tests/ out of the
+## pack (scripts/export_presets.client.cfg), so there it checks the dev stamp.
+## BuildInfo inside a packaged build is checked by scripts/test_packaging.sh,
+## which starts the build on a small probe scene of its own.
 
 var _fails := 0
 var _checks := 0

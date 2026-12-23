@@ -32,7 +32,8 @@ signal big_toggled(open: bool)
 
 const ACTION := &"toggle_map"
 const TEX := 1024
-const MINI := 230.0
+const MINI := HudZones.MINIMAP_SIZE
+const COVER_KEY := &"big_map"
 const COL_BG := Color(0.05, 0.06, 0.08, 0.80)
 const COL_ROAD := Color(0.80, 0.82, 0.86)
 const COL_PATH := Color(0.55, 0.62, 0.52)
@@ -298,6 +299,8 @@ func _reap_tasks() -> void:
 
 
 func _exit_tree() -> void:
+	if _big_open:
+		HudZones.cover(get_tree(), COVER_KEY, false)      # never leave the next ride's HUD hidden
 	for coord: Vector2i in _jobs:
 		WorkerThreadPool.wait_for_task_completion(_jobs[coord])
 	_jobs.clear()
@@ -357,14 +360,15 @@ func _build() -> void:
 	_mini = Control.new()
 	_mini.name = "Mini"
 	_mini.set_anchors_preset(Control.PRESET_BOTTOM_RIGHT)
-	_mini.offset_left = -(MINI + 24.0)
-	_mini.offset_right = -24.0
-	_mini.offset_top = -(MINI + 226.0)
-	_mini.offset_bottom = -226.0
+	_mini.offset_left = -(MINI + HudZones.MINIMAP_RIGHT)
+	_mini.offset_right = -HudZones.MINIMAP_RIGHT
+	_mini.offset_top = -(MINI + HudZones.MINIMAP_BOTTOM)
+	_mini.offset_bottom = -HudZones.MINIMAP_BOTTOM
 	_mini.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_mini.clip_contents = true
 	_mini.draw.connect(_draw_mini)
 	add_child(_mini)
+	HudZones.register(_mini)
 
 	_big = Control.new()
 	_big.name = "Big"
@@ -397,6 +401,7 @@ func set_big_open(on: bool) -> void:
 	_big_open = on
 	_big.visible = on
 	_mini.visible = mini_enabled and not on
+	HudZones.cover(get_tree(), COVER_KEY, on)      # the full-screen map replaces the ride HUD
 	_sample()
 	_big.queue_redraw()
 	big_toggled.emit(on)

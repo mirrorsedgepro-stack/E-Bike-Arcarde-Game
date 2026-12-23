@@ -28,5 +28,9 @@ if [[ ! -f "${ROOT}/game/.godot/extension_list.cfg" ]]; then
     echo "res://ebike.gdextension" > "${ROOT}/game/.godot/extension_list.cfg"
 fi
 
+# The import needs nothing from the player's folders and must not leave engine
+# logs in the game's user:// folder.
+# shellcheck source=scripts/lib/safe_env.sh
+source "${ROOT}/scripts/lib/safe_env.sh"
 echo "==> import game/ with ${GODOT}"
 timeout 300 "${GODOT}" --headless --path "${ROOT}/game" --import >/dev/null

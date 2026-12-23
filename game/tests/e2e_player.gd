@@ -329,7 +329,7 @@ const CONTROLS := {
 	"accept": [KEY_ENTER, JOY_BUTTON_A], "back": [KEY_ESCAPE, JOY_BUTTON_B], "pause": [KEY_ESCAPE, JOY_BUTTON_START],
 	"tab_next": [KEY_E, JOY_BUTTON_RIGHT_SHOULDER], "tab_prev": [KEY_Q, JOY_BUTTON_LEFT_SHOULDER],
 	"reset": [KEY_R, JOY_BUTTON_BACK], "garage": [KEY_G, JOY_BUTTON_MISC1], "next_bike": [KEY_N, JOY_BUTTON_LEFT_STICK],
-	"builder": [KEY_B, JOY_BUTTON_X], "camera": [KEY_C, JOY_BUTTON_Y], "map": [KEY_M, -1],
+	"builder": [KEY_B, JOY_BUTTON_X], "builder_done": [KEY_B, JOY_BUTTON_B], "camera": [KEY_C, JOY_BUTTON_Y], "map": [KEY_M, -1],
 }
 
 func _press(what: String) -> void:
@@ -1209,7 +1209,7 @@ func _step_builder_jump() -> void:
 	await _seconds(0.4)
 	await _shot("builder_placed")
 	var pieces1 := _builder_pieces(builder)
-	await _press("builder")
+	await _press("builder_done")               # what the prompt row shows as "Done": B on the keyboard, B on a pad
 	await _seconds(0.5)
 	var closed := rc.mode == RideControls.RIDE
 	if not closed:
@@ -1895,7 +1895,11 @@ func _step_next_bike() -> void:
 	await _shot("next_bike")
 	var d0 := _dist
 	await _ride(4.0, func(dt: float) -> void: _cruise(dt, 8.0))
-	_step("switch_bike", after != before and _dist - d0 > 5.0, "%s -> %s with the next-bike control, rode %.0f m on it (hud '%s')" % [before, after, _dist - d0, name0])
+	# The HUD line is read again AFTER the switch (it used to report the name from before it).
+	var name1 := str(_session.hud.get(&"bike_name")) if _session.hud != null and _session.hud.get(&"bike_name") != null else ""
+	var want := str(garage.catalog.bike(after).get("name", ""))
+	_step("switch_bike", after != before and _dist - d0 > 5.0 and (want.is_empty() or name1 == want),
+			"%s -> %s with the next-bike control, rode %.0f m on it (hud '%s' -> '%s')" % [before, after, _dist - d0, name0, name1])
 	_metrics["active_bike"] = String(after)
 
 
@@ -1903,12 +1907,31 @@ func _step_pause_and_map() -> void:
 	if _gameplay == null:
 		return
 	var rc := _gameplay.ride_controls
+	var ride_map: Variant = _gameplay.get_meta(&"ride_map") if _gameplay.has_meta(&"ride_map") else null
 	if device != "pad":
 		await _press("map")
 		await _seconds(0.5)
 		await _shot("big_map")
+		if ride_map != null:
+			_step("big_map", bool(ride_map.call(&"is_big_open")) and HudZones.is_covered(get_tree()), "M opens the map; the ride HUD is hidden under it")
 		await _press("map")
 		await _seconds(0.3)
+	else:
+		# Controller: R3 + X opens the map, B closes it.
+		_button(JOY_BUTTON_RIGHT_STICK, true)
+		await _frames(3)
+		await _tap_button(JOY_BUTTON_X)
+		_button(JOY_BUTTON_RIGHT_STICK, false)
+		await _seconds(0.5)
+		await _shot("big_map")
+		if ride_map != null:
+			_step("big_map", bool(ride_map.call(&"is_big_open")) and rc.mode == RideControls.RIDE and HudZones.is_covered(get_tree()),
+					"R3 + X opens the map (not the Spot Builder); the ride HUD is hidden under it")
+		await _tap_button(JOY_BUTTON_B)
+		await _seconds(0.3)
+		if ride_map != null and bool(ride_map.call(&"is_big_open")):
+			_note("big map (pad): B did not close the map")
+			ride_map.call(&"set_big_open", false)
 	await _press("camera")
 	await _seconds(0.4)
 	await _shot("camera_2")

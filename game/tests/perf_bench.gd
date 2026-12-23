@@ -147,6 +147,13 @@ func _ready() -> void:
 			if kv.size() == 2:
 				limits[kv[0]] = kv[1].to_float()
 	_headless = DisplayServer.get_name() == "headless"
+	# Not inside _ready(): while the root is "busy setting up children" a deferred add_child to it
+	# fails, and the blocking chunk load below flushes the deferred calls (the ragdoll prewarm of
+	# the rider is one: it was lost and the load printed an engine error).
+	_start.call_deferred()
+
+
+func _start() -> void:
 	_load0 = _loadavg()
 	if not _headless:
 		DisplayServer.window_set_vsync_mode(DisplayServer.VSYNC_DISABLED)
@@ -631,6 +638,24 @@ func _finish() -> void:
 				"max_op_ms": st.get("max_op_ms", 0.0), "max_op_kind": st.get("max_op_kind", -1),
 				"job_ms_max": st.get("job_ms_max", 0.0), "jobs_done": st.get("jobs_done", 0), "bodies": st.get("bodies", 0),
 				"borders": _borders, "frames_without_ground": _no_ground}
+		# Display changes of the anchor changes (ChunkStreamer._evict): how many, and the most in one frame.
+		var per_frame := {}
+		var changes := 0
+		if (streamer as ChunkStreamer).op_trace != null:
+			for e: Array in ((streamer as ChunkStreamer).op_trace as Array):
+				if int(e[1]) >= ChunkStreamer.EV_SHOW_FULL:
+					changes += 1
+					per_frame[e[0]] = int(per_frame.get(e[0], 0)) + 1
+		var most := 0
+		for k: Variant in per_frame:
+			most = maxi(most, int(per_frame[k]))
+		out["streamer"]["display_changes"] = changes
+		out["streamer"]["display_changes_max_per_frame"] = most
+		out["streamer"]["anchor_changes"] = st.get("anchor_changes", 0)
+		for loader_name: String in ["ChunkDressingLoader", "ChunkRailLoader"]:
+			var loader := _session.world.get_node_or_null(loader_name)
+			if loader != null:
+				out["streamer"][loader_name.to_snake_case() + "_max_frame_ms"] = snappedf(float((loader.get(&"stats") as Dictionary).get("max_frame_ms", 0.0)), 0.001)
 	var failed := PackedStringArray()
 	var fm: Dictionary = out["frame_ms"]
 	if limits.has("p99") and float(fm["p99"]) > float(limits["p99"]):

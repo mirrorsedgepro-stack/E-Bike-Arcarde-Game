@@ -54,7 +54,8 @@ const DEFAULTS := {
 	# sanity checks
 	"max_speed": 120.0,              # m/s
 	"max_accel": 400.0,              # m/s^2 between consecutive snapshots
-	"teleport_slack_m": 6.0,
+	"teleport_slack_m": 6.0,         # metres a bike may move beyond 1.5 x what its speed allows without BF_TELEPORT (clients flag from 1 m: NetProtocol.TELEPORT_FLAG_SLACK_M)
+	"teleport_burst": 3.0,           # flagged teleports a player may send in quick succession; the bucket refills at one per second
 	"strike_limit": 240,             # violations per 10 s before a kick
 	# stunt combos and progression (docs/NETWORK.md 12c, 12d)
 	"combo_purse_cap": 5000,         # most cash one `time_trial` entry of a banked combo may add (venue purses are paid by the client)
@@ -196,6 +197,7 @@ func _clamp() -> void:
 	values["map"] = NetReader.sanitize(str(values["map"]).strip_edges().to_lower(), NetProtocol.MAX_MAP_ID_BYTES)
 	values["rail_map"] = NetReader.sanitize(str(values["rail_map"]).strip_edges().to_lower(), NetProtocol.MAX_MAP_ID_BYTES)
 	values["lobby_grace_s"] = clampf(values["lobby_grace_s"], 0.0, 86400.0)
+	values["teleport_burst"] = clampf(values["teleport_burst"], 1.0, 10.0)
 	values["combo_purse_cap"] = clampi(values["combo_purse_cap"], 0, 1000000)
 	values["progression_max_players"] = clampi(values["progression_max_players"], 0, 100000)
 	values["rail_dir"] = resolve_map_data_dir(str(values["rail_dir"]).strip_edges())

@@ -155,7 +155,7 @@ func _main() -> void:
 		"flicker_in_wheelie", "trick_completed", "trick_bail", "rider_bail_signal",
 		"slides", "near_miss", "twelve_oclock", "leg_tricks", "grinds", "combo_finisher",
 		"style_stances", "combo_variety_and_staleness", "bank_cash", "crash_forfeits",
-		"phase3_hooks", "stats_persist", "hud_smoke",
+		"phase3_hooks", "stats_persist", "hud_smoke", "placement_voids",
 	]:
 		_fresh()
 		_case_ok = true
@@ -198,7 +198,9 @@ func _fresh() -> void:
 	if _rider != null:
 		_rider.free()
 		_rider = null
-	_step(2)
+	# (the jump to a new place voids stunts until the bike has rolled for
+	# StuntScorer.VOID_SETTLE seconds: ride that out before the case starts)
+	_step(2 + ceili(StuntScorer.VOID_SETTLE / DT))
 	_ended.clear()
 	_scored.clear()
 	_rejected.clear()
@@ -269,6 +271,53 @@ func _clear_events() -> void:
 func _lip(vy: float, speed: float, seconds: float = 0.2) -> void:
 	_bike.linear_velocity = Vector3(0.0, vy, -speed)
 	_seconds(seconds)
+
+
+## KNOWN_ISSUES W6: a bike that is put somewhere, frozen or held is not doing
+## a stunt, however long it hangs there with its wheels off the ground.
+func _case_placement_voids() -> void:
+	var t := _bike.telemetry
+	# 1. held a few centimetres above the ground for 4 s, then let go
+	t.front_grounded = false
+	t.rear_grounded = false
+	_bike.linear_velocity = Vector3.ZERO
+	_seconds(4.0)
+	_check(_scorer.is_voided(), "a bike hanging still in the air is not voided")
+	_bike.cruise(10.0)
+	_seconds(4.0)
+	_check(_scored.is_empty() and _banked.is_empty() and _ended.is_empty(),
+			"held in the air, then released: scored %s banked %s" % [_scored, _banked])
+	# 2. teleported while in a real flight: the flight does not count
+	_lip(4.0, 12.0)
+	t.front_grounded = false
+	t.rear_grounded = false
+	for i in 60:
+		_bike.linear_velocity.y -= G * DT
+		_step()
+	_bike.position += Vector3(3.0, 0.0, 0.0)             # 3 m sideways in one tick
+	for i in 60:
+		_bike.linear_velocity.y -= G * DT
+		_step()
+	_bike.cruise(12.0)
+	_seconds(4.0)
+	_check(_scored.is_empty() and _banked.is_empty(), "teleported mid-flight: scored %s banked %s" % [_scored, _banked])
+	# 3. put into the air by a reset and falling for 2 s onto the ground: no air stunt
+	_bike.position += Vector3(0.0, 0.0, -50.0)
+	_bike.linear_velocity = Vector3(0.0, 0.0, -10.0)
+	t.front_grounded = false
+	t.rear_grounded = false
+	for i in 240:
+		_bike.linear_velocity.y -= G * DT
+		_step()
+	_bike.cruise(10.0)
+	_seconds(4.0)
+	_check(_scored.is_empty() and _banked.is_empty(), "dropped in by a respawn: scored %s banked %s" % [_scored, _banked])
+	# 4. the scorer still works afterwards: a real jump pays
+	_fly(1.0, 12.0)
+	_seconds(4.0)
+	_check(not _scored.is_empty(), "a real jump after all that did not score")
+	# 5. the pot earned before a reset is kept, the stunt in progress is not
+	_check(not _banked.is_empty(), "the jump's combo was not banked")
 
 
 ## Sets what the bike's grind controller reports (get_grind_state()).
@@ -1631,8 +1680,13 @@ func _case_hud_smoke() -> void:
 	# Layout: nothing in the top-right corner (leaderboard) or over the speed readout.
 	hud._process(0.1)
 	var vp := hud.get_viewport_rect().size
-	var block: Control = hud._cash_label.get_parent()
-	_check(block.offset_top >= 300.0, "HUD block reaches into the top-right corner (top %d px)" % block.offset_top)
+	# The HUD fills the viewport (it was 0 x 0 once, which put everything at the
+	# left edge); the block is on the right, above the minimap, below the corner.
+	_check(hud.size.is_equal_approx(vp), "stunt HUD does not fill the viewport: %s vs %s" % [hud.size, vp])
+	var block := hud.block_rect()
+	_check(block.position.x >= vp.x * 0.5 and block.end.x <= vp.x - 16.0, "HUD block is not at the right edge: %s" % block)
+	_check(block.position.y >= hud.top_limit() - 0.5, "HUD block reaches into the top-right corner (top %d px)" % block.position.y)
+	_check(block.end.y <= vp.y - HudZones.MINIMAP_BOTTOM - HudZones.MINIMAP_SIZE, "HUD block runs under the minimap (bottom %d px)" % block.end.y)
 	# Centre-anchored labels: the speed readout starts 170 px above the bottom edge.
 	_check(vp.y * 0.5 + hud._popup_sub_label.offset_bottom <= vp.y - 170.0, "popup overlaps the speed readout")
 	_check(hud._toast_label.offset_top >= 110.0 - vp.y * 0.5 and hud._toast_sub_label.offset_bottom <= -160.0, "toast overlaps the heat HUD / HUD message")

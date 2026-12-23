@@ -59,6 +59,7 @@ const DEFAULTS := {
 	"first_run_done": false,
 	"tutorial_done": false,     # the riding tutorial was finished or skipped once
 	"player_name": "",          # LAN name typed in the main menu's server browser
+	"default_handling": "",     # HandlingMode id chosen on the first-run screen: what a slot without its own choice rides in
 }
 
 ## False (headless): window mode and v-sync are left alone.
@@ -80,6 +81,7 @@ func _ready() -> void:
 	var save := _save()
 	if save != null:
 		save.connect(&"loaded", _on_slot_loaded)
+		_seed_slot_handling()                # the active slot was read before this autoload was ready
 	get_tree().node_added.connect(_on_node_added)
 	apply_all()
 
@@ -123,6 +125,8 @@ static func clean_value(key: String, value: Variant) -> Variant:
 	match key:
 		"quality":
 			return str(value) if QUALITY_IDS.has(str(value)) else d
+		"default_handling":
+			return str(value) if HandlingMode.IDS.has(str(value)) else d
 		"upscaler":
 			return str(value) if UPSCALERS.has(str(value)) else d
 		"render_scale":
@@ -141,7 +145,7 @@ static func clean_value(key: String, value: Variant) -> Variant:
 
 func reset_to_defaults() -> void:
 	for key: String in DEFAULTS:
-		if key != "first_run_done" and key != "tutorial_done" and key != "player_name":
+		if key != "first_run_done" and key != "tutorial_done" and key != "player_name" and key != "default_handling":
 			set_value(key, DEFAULTS[key])
 
 
@@ -163,6 +167,37 @@ func set_handling(mode: int) -> void:
 	changed.emit("handling")
 
 
+## The first-run choice. It is the player's default: the active slot rides in
+## it from now on, and so does every slot that has no handling choice of its
+## own yet (see _seed_slot_handling). A slot that was never ridden is not
+## written to disk for it.
+func set_default_handling(mode: int) -> void:
+	if not HandlingMode.is_valid(mode):
+		return
+	set_value("default_handling", HandlingMode.IDS[mode])
+	var save := _save()
+	var in_use: bool = save != null and save.has_method(&"slot_exists") and bool(save.call(&"slot_exists", int(save.get(&"slot"))))
+	if in_use or _handling_control() != null:
+		set_handling(mode)
+		return
+	if save != null and save.has_method(&"get_section"):
+		(save.call(&"get_section", HandlingMode.SAVE_SECTION) as Dictionary)[HandlingMode.SAVE_KEY] = HandlingMode.IDS[mode]
+	changed.emit("handling")
+
+
+## A slot without a handling choice of its own takes the first-run choice
+## (it used to fall back to Realistic whatever the player had picked). Held in
+## memory; it reaches the disk with the slot's first real save.
+func _seed_slot_handling() -> void:
+	var id := str(get_value("default_handling"))
+	var save := _save()
+	if id.is_empty() or save == null or not save.has_method(&"get_section"):
+		return
+	var section: Dictionary = save.call(&"get_section", HandlingMode.SAVE_SECTION)
+	if str(section.get(HandlingMode.SAVE_KEY, "")).is_empty():
+		section[HandlingMode.SAVE_KEY] = id
+
+
 func rail_highlight() -> String:
 	return GrindSettings.rail_highlight()
 
@@ -178,6 +213,7 @@ func _handling_control() -> HandlingControl:
 
 func _on_slot_loaded() -> void:
 	GrindSettings.reload()                   # its cached choice belongs to the previous slot
+	_seed_slot_handling()
 
 
 # ------------------------------------------------------------------ apply ---

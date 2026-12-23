@@ -20,6 +20,17 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 GODOT="${GODOT:-${ROOT}/tools/godot}"
 OUT_DIR="${ROOT}/build/perf"
+# No rumble, private saves / config / compositor (scripts/lib/safe_env.sh). The private home is
+# build/perf/home and is KEPT between runs: it holds the engine's shader and pipeline caches and the
+# car paint cache (user://cache/paint), which a benchmark wants warm. The first run after it was
+# deleted is a cold start; perf_bench.sh warms it with one unmeasured run per map.
+# shellcheck source=scripts/lib/safe_env.sh
+source "${ROOT}/scripts/lib/safe_env.sh"
+# The allocator settings of the player-facing launchers (scripts/package.sh, scripts/desktop-shortcut.sh):
+# measure what the player runs. PERF_RAW_MALLOC=1 runs without them (A/B).
+if [[ "${PERF_RAW_MALLOC:-0}" != "1" ]]; then
+    export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}" MALLOC_MMAP_THRESHOLD_="${MALLOC_MMAP_THRESHOLD_:-262144}"
+fi
 RUNS=3; SECONDS_ARG=20; CI=0; LEGACY=0; QUALITY=""; SCALE=""; SIM_THREAD=""; RES="1920x1080"; OUT=""
 SCENARIOS=()
 while [[ $# -gt 0 ]]; do
@@ -41,6 +52,13 @@ while [[ $# -gt 0 ]]; do
 done
 [[ ${#SCENARIOS[@]} -gt 0 ]] || SCENARIOS=(tokyo_day tokyo_dusk_pursuit oran_town oran_flight)
 mkdir -p "${OUT_DIR}/runs"
+COLD=0
+if [[ ${CI} -eq 0 ]]; then
+    PERF_HOME="${OUT_DIR}/home"
+    [[ -d "${PERF_HOME}/data" ]] || COLD=1
+    ebike_safe_cleanup                  # drop the throw-away home the helper made: rendered runs keep their own
+    ebike_use_home "${PERF_HOME}" || exit 2
+fi
 [[ -n "${OUT}" ]] || OUT="${OUT_DIR}/$([[ ${CI} -eq 1 ]] && echo ci || echo latest).json"
 
 USER_ARGS=(--seconds="${SECONDS_ARG}")
@@ -55,8 +73,7 @@ if awk -v l="${LOAD}" 'BEGIN { exit !(l > 2.0) }'; then
     echo "perf_bench: WARNING the machine is busy (load ${LOAD}); frame times will be inflated and noisy" >&2
 fi
 
-KPID=""
-cleanup() { [[ -n "${KPID}" ]] && kill "${KPID}" 2>/dev/null; return 0; }
+cleanup() { ebike_safe_cleanup; return 0; }
 trap cleanup EXIT
 
 if [[ ${CI} -eq 1 ]]; then
@@ -64,19 +81,25 @@ if [[ ${CI} -eq 1 ]]; then
     USER_ARGS+=(--warm=4 --max-avg=12 --max-p99=40 --max-sim-main=8)
     RUN=("${GODOT}" --headless --audio-driver Dummy --path "${ROOT}/game")
 else
-    command -v kwin_wayland >/dev/null || { echo "perf_bench: kwin_wayland not found (rendered runs need it); use --ci for the headless variant" >&2; exit 2; }
-    export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
-    SOCKET="ebike-perf-$$"
-    kwin_wayland --virtual --no-lockscreen --socket "${SOCKET}" --width "${RES%x*}" --height "${RES#*x}" >/dev/null 2>&1 &
-    KPID=$!
-    for _ in $(seq 50); do [[ -S "${XDG_RUNTIME_DIR}/${SOCKET}" ]] && break; sleep 0.1; done
-    [[ -S "${XDG_RUNTIME_DIR}/${SOCKET}" ]] || { echo "perf_bench: the virtual compositor did not start" >&2; exit 2; }
-    export WAYLAND_DISPLAY="${SOCKET}"; unset DISPLAY
+    # Never the desktop session, whatever EBIKE_USE_SESSION says.
+    EBIKE_USE_SESSION=0 ebike_start_kwin "perf" "${RES}" "${OUT_DIR}/kwin.log" \
+        || { echo "perf_bench: no virtual compositor (rendered runs need kwin_wayland); use --ci for the headless variant" >&2; exit 2; }
     RUN=("${GODOT}" --path "${ROOT}/game" --display-driver wayland --audio-driver Dummy --resolution "${RES}" --disable-vsync)
 fi
 
 FAIL=0
 FILES=()
+if [[ ${COLD} -eq 1 && ${CI} -eq 0 ]]; then
+    # Fresh private home: compile the pipelines and bake the car paints once, unmeasured.
+    declare -A WARMED=()
+    for sc in "${SCENARIOS[@]}"; do
+        map="${sc%%_*}"
+        [[ -n "${WARMED[${map}]:-}" ]] && continue
+        WARMED[${map}]=1
+        echo "perf_bench: warming the caches of the private home (${sc}, not measured)"
+        timeout 150 "${RUN[@]}" res://tests/perf_bench.tscn -- --scenario="${sc}" --seconds=6 >"${OUT_DIR}/runs/warm_${map}.log" 2>&1
+    done
+fi
 for sc in "${SCENARIOS[@]}"; do
     for run in $(seq "${RUNS}"); do
         f="${OUT_DIR}/runs/${sc}_$([[ ${CI} -eq 1 ]] && echo ci || echo gpu)_${run}.json"
@@ -104,7 +127,7 @@ for sc in "${SCENARIOS[@]}"; do
         FILES+=("${f}")
     done
 done
-cleanup; KPID=""
+ebike_stop_kwin
 
 [[ ${#FILES[@]} -gt 0 ]] || { echo "perf_bench: no results"; exit $(( FAIL ? 1 : 0 )); }
 python3 - "${OUT}" "${FILES[@]}" <<'PY'

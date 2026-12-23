@@ -117,6 +117,10 @@ var teleport_distance := 5.0            # m in one tick = reset, not a stunt
 var progress_interval := 0.1
 
 # ---------------------------------------------------------------- inputs ---
+## True while what the bike does must not count (it was just put somewhere,
+## it is frozen, it has not touched the ground since): every stunt in progress
+## is dropped without an event and none starts. Crashes are still reported.
+var suspended := false
 ## Rider brake inputs 0..1 (< 0 = unknown: the brake conditions are waived).
 var rear_brake := -1.0
 var front_brake := -1.0
@@ -308,6 +312,10 @@ func update(tel: Dictionary, basis: Basis, position: Vector3, velocity: Vector3,
 		_on_crash(int(tel.get("crash_reason", 0)))
 	if is_crashed or crash_edge:
 		_store_prev(basis, position, fwd_speed, tel)
+		return
+
+	if suspended:
+		reset()
 		return
 
 	var bottomed: bool = tel.get("front_bottomed", false) or tel.get("rear_bottomed", false)

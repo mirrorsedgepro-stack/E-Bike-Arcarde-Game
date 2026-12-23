@@ -442,7 +442,6 @@ func _tidy_hud(host: Node, keep_bike_hud := true) -> void:
 		(note as CanvasItem).visible = false
 	if _living != null and _living.overlay != null:
 		_living.overlay.visible = false
-	_fix_stunt_hud(host)
 
 
 func _under_hints(n: Node) -> bool:
@@ -452,17 +451,6 @@ func _under_hints(n: Node) -> bool:
 			return true
 		p = p.get_parent()
 	return false
-
-
-## The stunt HUD (cash, level, combo panel, landing stamp) is laid out against its own rect.
-## When that rect is empty (see the defect note in the reel's report: StuntHud._ready sets the
-## anchors of a Control under a CanvasLayer without the offsets) everything lands off-screen
-## to the left; the reel gives it the full screen so the combo text is in the picture.
-func _fix_stunt_hud(host: Node) -> void:
-	for n: Node in host.find_children("StuntHud*", "Control", true, false):
-		var c := n as Control
-		if c.size.x < 8.0:
-			c.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 
 
 func _hide_all_hud(host: Node) -> void:

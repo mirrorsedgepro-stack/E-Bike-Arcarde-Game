@@ -171,7 +171,7 @@ func _physics_process(delta: float) -> void:
 		print("   %s/%d t %.2f pos (%.1f %.2f %.1f) v %.1f vy %+.1f pitch %+.1f lean %+.1f drift %+.1f F%d R%d air %.2f thr %.2f fb %.2f rb %.2f" % [
 			_name, _step, _time - _t0, xf.origin.x, xf.origin.y, xf.origin.z, float(t.forward_speed), v.y, rad_to_deg(pitch),
 			rad_to_deg(t.lean_angle), rad_to_deg(t.drift_angle), int(t.front_grounded), int(t.rear_grounded), t.air_time,
-			_bike.throttle, _bike.front_brake, _bike.rear_brake], " steer %.2f leg %.2f" % [_bike.steer, _bike.leg_out])
+			_bike.throttle, _bike.front_brake, _bike.rear_brake], " steer %.2f leg %.2f rider z %+.3f" % [_bike.steer, _bike.leg_out, (t.rider_offset as Vector3).z])
 	if finished or _time - _t0 > SCENARIO_TIMEOUT:
 		if not finished:
 			_notes[_name] = "timed out in step %d" % _step
@@ -222,8 +222,12 @@ func _run_manual(t: Dictionary, xf: Transform3D, pitch: float, pitch_rate: float
 		2:
 			# Pop it up to the balance point with a short burst of throttle.
 			var u := 0.15 + 2.5 * (MANUAL_TARGET - pitch) - 0.9 * pitch_rate
-			_bike.set_input(0.0, 1.0 if pitch < deg_to_rad(15.0) else clampf(u, 0.0, 1.0), 0.0, clampf(-u * 0.8, 0.0, 1.0), 0.0, -1.0)
-			if pitch > MANUAL_TARGET - deg_to_rad(3.0) or dt > 3.0:
+			_bike.set_input(0.0, 1.0 if pitch < deg_to_rad(30.0) else clampf(u, 0.0, 1.0), 0.0, clampf(-u * 0.8, 0.0, 1.0), 0.0, -1.0)
+			# (a brisk lift and all the way past the target: the powered part
+			# has to stay under a fifth of the wheelie for it to be a manual,
+			# and with the throttle shut nothing brings up a bike that is
+			# short of the balance point)
+			if pitch > MANUAL_TARGET + deg_to_rad(0.5) or dt > 3.0:
 				_go(3)
 		3:
 			# Throttle shut. Just past the balance point the bike wants to go

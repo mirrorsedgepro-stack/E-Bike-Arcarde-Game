@@ -27,7 +27,6 @@
 # Environment: GODOT (default tools/godot, then PATH), TEST_TIMEOUT (seconds
 # per suite, default 900), EBIKE_CTEST_DIR, EBIKE_TEST_LOGS.
 set -uo pipefail
-export EBIKE_NO_HAPTICS=1      # automated runs never rumble a connected controller (game/feedback/haptics_gate.gd)
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 MANIFEST="${ROOT}/scripts/tests.manifest"
@@ -41,6 +40,10 @@ if [[ -z "${GODOT}" ]]; then
     if [[ -x "${ROOT}/tools/godot" ]]; then GODOT="${ROOT}/tools/godot"; else GODOT="godot"; fi
 fi
 export GODOT ROOT
+# No rumble; the runner itself (project import) gets a private home too. Every
+# suite gets its own below.
+# shellcheck source=scripts/lib/safe_env.sh
+source "${ROOT}/scripts/lib/safe_env.sh"
 
 cores="$(nproc 2>/dev/null || echo 4)"
 JOBS=$(( cores / 2 )); [[ ${JOBS} -lt 2 ]] && JOBS=2
@@ -149,7 +152,7 @@ fi
 
 mkdir -p "${LOGS}"
 RUN_DIR="$(mktemp -d "${LOGS}/run.XXXXXX")"
-trap 'rm -rf "${RUN_DIR}"' EXIT
+trap 'rm -rf "${RUN_DIR}"; ebike_safe_cleanup' EXIT
 
 needs_godot=0
 for i in "${!NAMES[@]}"; do
@@ -175,11 +178,10 @@ run_one() {   # $1 = index; writes ${RUN_DIR}/<i>.result = "<status> <seconds> <
     local log rc=0 t0 t1 status="PASS" note="" tmp
     log="${LOGS}/$(slug "${name}").log"
     tmp="${RUN_DIR}/tmp.${i}"
-    mkdir -p "${tmp}/data" "${tmp}/config" "${tmp}/cache"
     t0="$(date +%s.%N)"
     (
         cd "${ROOT}" || exit 97
-        export XDG_DATA_HOME="${tmp}/data" XDG_CONFIG_HOME="${tmp}/config" XDG_CACHE_HOME="${tmp}/cache"
+        ebike_use_home "${tmp}" || exit 97      # XDG_DATA_HOME, XDG_CONFIG_HOME, XDG_CACHE_HOME below it
         export TEST_TMP="${tmp}"
         if [[ "${cmd}" == godot:* ]]; then
             # shellcheck disable=SC2086   # the manifest's argument list is split on purpose

@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # lint.sh — shellcheck every shell script in the repository (tracked or new,
-# never git-ignored ones). Exit code 0 = clean.
+# never git-ignored ones), after scripts/check_safe_env.py (every script that
+# starts the game or a compositor goes through scripts/lib/safe_env.sh).
+# Exit code 0 = clean.
 #
 # scripts/** is held to "no warnings"; shell scripts elsewhere (game/tests,
 # tools, deploy: owned by other work streams) to "no errors".
@@ -28,6 +30,9 @@ if [[ "${1:-}" == "--list" ]]; then
     printf '%s\n' "${FILES[@]}"
     exit 0
 fi
+# No script may start the game or a virtual compositor outside
+# scripts/lib/safe_env.sh (the player's saves, desktop config and controller).
+python3 "${ROOT}/scripts/check_safe_env.py" || exit 1
 command -v shellcheck >/dev/null 2>&1 || { echo "lint: shellcheck is not installed" >&2; exit 3; }
 echo "shellcheck ${#FILES[@]} files ($(shellcheck --version | awk '/^version:/ {print $2}'))"
 STRICT=(); LOOSE=()

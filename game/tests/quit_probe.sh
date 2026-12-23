@@ -12,22 +12,14 @@ set -u
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "${HERE}/../.." && pwd)"
 GODOT="${GODOT:-${ROOT}/tools/godot}"
+# Private saves, config and compositor; no rumble (scripts/lib/safe_env.sh).
+# shellcheck source=scripts/lib/safe_env.sh
+source "${ROOT}/scripts/lib/safe_env.sh"
 RUNS="${1:-12}"; shift || true
 WAIT="${WAIT:-12}"
-OUT="${OUT:-${ROOT}/build/quit_probe}"
+OUT="$(ebike_abs "${OUT:-${ROOT}/build/quit_probe}")"
 mkdir -p "${OUT}/saves"
-KPID=""
-cleanup() { [[ -n "${KPID}" ]] && kill "${KPID}" 2>/dev/null; return 0; }
-trap cleanup EXIT
-if [[ "${EBIKE_USE_SESSION:-0}" != "1" ]]; then
-    command -v kwin_wayland >/dev/null || { echo "kwin_wayland is required (or EBIKE_USE_SESSION=1)" >&2; exit 2; }
-    export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
-    SOCKET="ebike-quit-$$"
-    kwin_wayland --virtual --no-lockscreen --socket "${SOCKET}" --width 1920 --height 1080 >/dev/null 2>&1 &
-    KPID=$!
-    for _ in $(seq 50); do [[ -S "${XDG_RUNTIME_DIR}/${SOCKET}" ]] && break; sleep 0.1; done
-    export WAYLAND_DISPLAY="${SOCKET}"; unset DISPLAY
-fi
+ebike_start_kwin "quit" 1920x1080 /dev/null || exit 2
 CMD=("${GODOT}" --path "${ROOT}/game" --display-driver wayland --audio-driver "${AUDIO:-Dummy}" --resolution 1920x1080
      -s res://tests/quit_probe.gd -- --save-dir="${OUT}/saves" --no-first-run --no-spots "$@")
 hung=0

@@ -151,6 +151,101 @@ func setup(p_data: SimMapData, p_seed: int = 1, p_world: NpcWorld = null, p_purs
 	return true
 
 
+## Takes the sim apart for good (WorldSimHost.stop(), i.e. map unload). The
+## parts reference each other in rings - every agent holds its director or the
+## traffic tables, which hold the agents; directors, units, coordinators, the
+## heat system and the NpcWorld hold each other - and RefCounted rings are
+## never freed: without this every map load kept its whole lane graph and
+## population (57 MiB per Oran Park load, docs/KNOWN_ISSUES.md W4). Not to be
+## called while a tick may be running; the sim is unusable afterwards.
+func dispose() -> void:
+	if ctx != null and ctx.event_reported.is_connected(_on_ctx_event):
+		ctx.event_reported.disconnect(_on_ctx_event)
+	var seen: Array = []
+	if world != null:
+		seen.append_array(world.agents.values())
+		seen.append_array(world.awake)
+		for pool: Variant in world._pool.values():
+			if pool is Array:
+				seen.append_array(pool)
+	if traffic != null and traffic.shared != null:
+		var sh := traffic.shared
+		seen.append_array(sh.car_agent)
+		sh.car_agent.clear()
+		sh.scratch.clear()
+		sh.ctx = null
+	if police != null:
+		seen.append_array(police.units)
+		for pool: Variant in police._pool.values():
+			if pool is Array:
+				seen.append_array(pool)
+		for c: PursuitCoordinator in police._coord_list:
+			_unlink(c)
+		for c: Variant in police.coordinators.values():
+			_unlink(c)
+		police.coordinators.clear()
+		police._coord_list.clear()
+		police._pool.clear()
+		police.units.clear()          # the same array as heat.units
+		_unlink(police)
+	if heat != null:
+		heat.units = []
+		_unlink(heat)
+	if peds != null:
+		if peds.events_connected and peds.ctx != null and peds.ctx.is_connected(&"event_reported", peds.on_world_event):
+			peds.ctx.disconnect(&"event_reported", peds.on_world_event)
+			peds.events_connected = false
+		peds.density_func = Callable()
+		peds.busy_func = Callable()
+		peds._near_buf.clear()
+		_unlink(peds)
+	for a: Variant in seen:
+		_unlink(a)
+	if world != null and owns_world:
+		world.agents.clear()
+		world.awake.clear()
+		world._pool.clear()
+		world._types.clear()          # the factories capture the traffic tables
+		world.ctx = null
+		world.pursuit = null
+	if ctx != null:
+		ctx.los_override = Callable()
+		ctx.agent_hash = SpatialHash.new(32.0)
+		ctx.events.clear()
+		ctx._pstate.clear()
+	_near_buf.clear()
+	_player_state.clear()
+	traffic = null
+	peds = null
+	police = null
+	heat = null
+	if owns_world:
+		world = null
+		pursuit = null
+	ctx = null
+	graph = null
+	data = null
+
+
+# Clears the references one sim part holds to the others (whatever it has).
+const _LINKS: Array[StringName] = [&"shared", &"director", &"heat", &"ctx", &"world", &"pursuit", &"coordinator", &"group", &"target_unit"]
+
+static func _unlink(o: Variant) -> void:
+	if o == null or not (o is Object) or not is_instance_valid(o):
+		return
+	var obj := o as Object
+	for key: StringName in [&"units", &"blocks", &"_cars"]:
+		var list: Variant = obj.get(key)
+		if list is Array:
+			for b: Variant in list:
+				if b is PursuitCoordinator.Block:
+					(b as PursuitCoordinator.Block).cars.clear()
+			(list as Array).clear()
+	for key: StringName in _LINKS:
+		if obj.get(key) is Object:
+			obj.set(key, null)
+
+
 # ---------------------------------------------------------------- players ---
 
 ## Adds or updates a rider. `state` is kept by reference (reuse one Dictionary

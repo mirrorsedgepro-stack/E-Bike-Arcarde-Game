@@ -25,10 +25,12 @@
 # report_<phase>.json and summary.txt in the out folder.
 # Exit 0 = both phases passed and the log has no engine errors.
 set -u
-export EBIKE_NO_HAPTICS=1      # automated runs never rumble a connected controller (game/feedback/haptics_gate.gd)
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "${HERE}/../.." && pwd)"
 GODOT="${GODOT:-${ROOT}/tools/godot}"
+# Private saves, config and compositor; no rumble (scripts/lib/safe_env.sh).
+# shellcheck source=scripts/lib/safe_env.sh
+source "${ROOT}/scripts/lib/safe_env.sh"
 RES="${RES:-1920x1080}"
 [[ $# -ge 3 ]] || { sed -n '2,26p' "${BASH_SOURCE[0]}"; exit 2; }
 MAP="$1"; DEVICE="$2"; HANDLING="$3"; shift 3
@@ -56,9 +58,9 @@ if [[ -n "${need}" && ! -f "${need}" ]]; then
     exit 0
 fi
 [[ -n "${OUT}" ]] || OUT="${ROOT}/build/e2e/${MAP}_${DEVICE}_${HANDLING}$([[ ${VETERAN} -eq 1 ]] && echo _veteran)"
-rm -rf "${OUT}"; mkdir -p "${OUT}/saves" "${OUT}/xdg"
-OUT="$(cd "${OUT}" && pwd)"      # the game resolves relative paths against its own folder
-export XDG_DATA_HOME="${OUT}/xdg"
+OUT="$(ebike_abs "${OUT}")"      # the game resolves relative paths against its own folder
+rm -rf "${OUT}"; mkdir -p "${OUT}/saves"
+ebike_use_home "${OUT}/xdg" || exit 2      # kept between the two phases
 
 if [[ ${VETERAN} -eq 1 ]]; then
     # A rider who has played for a while: money and experience, nothing bought yet.
@@ -67,10 +69,10 @@ if [[ ${VETERAN} -eq 1 ]]; then
 JSON
 fi
 
-KWIN_PID=""; GAME_PID=""
+GAME_PID=""
 cleanup() {
     [[ -n "${GAME_PID}" ]] && kill -0 "${GAME_PID}" 2>/dev/null && kill -KILL "${GAME_PID}" 2>/dev/null
-    [[ -n "${KWIN_PID}" ]] && kill "${KWIN_PID}" 2>/dev/null
+    ebike_safe_cleanup
     return 0
 }
 trap cleanup EXIT
@@ -78,14 +80,9 @@ trap cleanup EXIT
 if [[ ${HEADLESS} -eq 1 ]]; then
     RUN=("${GODOT}" --headless --audio-driver Dummy --fixed-fps 120 --path "${ROOT}/game")
 else
-    command -v kwin_wayland >/dev/null 2>&1 || { echo "e2e_play: kwin_wayland is required for the rendered run (or use --headless)" >&2; exit 2; }
-    export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
-    SOCKET="ebike-e2e-$$"
-    kwin_wayland --virtual --no-lockscreen --socket "${SOCKET}" --width "${RES%x*}" --height "${RES#*x}" > "${OUT}/kwin.log" 2>&1 &
-    KWIN_PID=$!
-    for _ in $(seq 50); do [[ -S "${XDG_RUNTIME_DIR}/${SOCKET}" ]] && break; sleep 0.1; done
-    [[ -S "${XDG_RUNTIME_DIR}/${SOCKET}" ]] || { echo "e2e_play: the virtual compositor did not start" >&2; cat "${OUT}/kwin.log" >&2; exit 2; }
-    export WAYLAND_DISPLAY="${SOCKET}"; unset DISPLAY
+    # Never the desktop session, whatever EBIKE_USE_SESSION says.
+    EBIKE_USE_SESSION=0 ebike_start_kwin "e2e" "${RES}" "${OUT}/kwin.log" \
+        || { echo "e2e_play: no virtual compositor for the rendered run (or use --headless)" >&2; exit 2; }
     RUN=("${GODOT}" --path "${ROOT}/game" --display-driver wayland --audio-driver Dummy --resolution "${RES}")
 fi
 

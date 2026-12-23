@@ -21,6 +21,9 @@ set -u
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 GODOT="${GODOT:-godot}"
+# Private saves and config; no rumble (scripts/lib/safe_env.sh).
+# shellcheck source=scripts/lib/safe_env.sh
+source "${ROOT}/scripts/lib/safe_env.sh"
 OUT="${NET_TEST_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/ebike-netns-test.XXXXXX")}"
 mkdir -p "${OUT}"
 

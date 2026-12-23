@@ -561,12 +561,29 @@ drops the snapshot (the previous valid one stays current) and adds a strike.
 | Rate | token bucket per message type (rate/s, burst) | bike state 80, 40; ping 8, 16; events 10, 20 (a `COMBO_BANKED` costs 4 tokens: 2.5 combos/s sustained, 5 in a burst); chat 1, 4; loadout 0.5, 3; rail spot results 2, 4; agent NPC batches 400, 200 |
 | Sequence | `seq` strictly newer (wrap-aware) | |
 | Speed | `|v| ≤ max_speed` | 120 m/s |
-| Position step | distance from last accepted ≤ `max(|v|, |v_prev|) · dt · 1.5 + slack` | slack 6 m |
+| Position step | distance from last accepted ≤ `max(|v|, |v_prev|) · dt · 1.5 + slack` | slack 6 m (`teleport_slack_m`; never applied below 2 m) |
 | Chunk consistency | chunk in packet matches the position; no jump of more than one chunk between snapshots | |
 | Acceleration | `|Δv| ≤ max_accel · max(dt, 50 ms)` (skipped while the crashed flag is set) | 400 m/s² |
-| Teleport flag | honoured at most once per second (respawn / reset) | |
+| Teleport flag | a flagged snapshot skips the position, chunk and acceleration checks but costs one token of a per-player bucket (`teleport_burst`, refilled at one per second); an empty bucket is `sanity_teleport_rate` | burst 3, 1/s |
 | Timestamp | stamp within +100 / −500 ms of the server clock, else replaced by the arrival time | |
 
+* **Deliberate repositions.** The reset key, back-to-spawn, a venue put-back,
+  an event start and every other `reset_bike()` move the bike in one step.
+  The client flags them itself: `NetBikeSource.is_reposition()` compares each
+  captured state with the previous one and sets the teleport flag when the
+  bike is more than `0.5 · max(|v|, |v_prev|) · dt + 1 m` off its ballistic
+  path (`NetProtocol.TELEPORT_FLAG_SLACK_M`) or its velocity changed by more
+  than 15 m/s in the step without the crashed flag
+  (`TELEPORT_FLAG_DV`). Both limits lie inside the server's (6 m, and
+  400 m/s² × 50 ms = 20 m/s), so every step the server would refuse is
+  flagged by an honest client, while plain riding never is (a bike that
+  stops dead from 60 m/s is 1 m off its path at 60 Hz). Before this the
+  client flagged only jumps above 8 m and every reset of 6 to 8 m was a
+  `sanity_teleport` violation. The anti-cheat meaning is unchanged: an
+  **unflagged** jump is a violation, and flagged ones are rationed by the
+  bucket above (three quick resets pass, a fourth within the second does
+  not). `net_server_logic_test.gd` sweeps speeds, send intervals and jump
+  sizes and checks that no unflagged step trips the server.
 * 30 consecutive rejections mean the client and server disagree durably
   (e.g. a hitch): the server then accepts the state as a **forced teleport**
   (flag set in the relayed record so observers snap) instead of freezing the
@@ -881,7 +898,7 @@ without an answer, counted (`stats.spot_rejected`, `violations`) and logged
 |---|---|---|
 | Rate | token bucket per client; over budget = dropped + strike | 2/s, burst 4 |
 | Role | players only (an agent's result is malformed) | |
-| Spot | id is in the `RailCatalog` of the **loaded** map; no map → every result refused | |
+| Spot | id is in the `RailCatalog` of the **loaded** map. A server with **no rail table** (no map and no `rail_map`, or an empty table) cannot judge the id: it logs `rail_table_missing` once when it starts, then ignores results quietly (`stats spot_ignored`, one `spot_result_ignored` info line for the first; not a violation, the client's map has the rail) | |
 | Distance | `min ≤ distance ≤ spot length × factor + slack` | 1 m; × 1.05 + 0.5 m |
 | Duration | `0 < duration ≤ max` and `duration ≥ distance / max_speed` | 60 s |
 | Speed | entry, peak and `distance / duration` ≤ `max_speed`; `distance / duration ≤ peak × 1.1 + 1` | 60 m/s |
@@ -1520,6 +1537,12 @@ default 96).
 Combo / progression keys (§12c, §12d): `combo_purse_cap` (0–1 000 000,
 default 5000), `progression` (default true), `progression_max_players`
 (0–100 000, default 4096).
+
+Sanity keys (§8): `max_speed` (m/s, default 120), `max_accel` (m/s², default
+400), `teleport_slack_m` (default 6; values below 2 are applied as 2, twice
+what clients flag by themselves), `teleport_burst` (1–10, default 3: flagged
+teleports in quick succession, refilled at one per second), `strike_limit`
+(default 240).
 
 Map keys: `map_select` (`first_player` | `fixed`), `map` (default
 highlighted map, or the fixed one), `lobby_grace_s` (0–86400, default 60).

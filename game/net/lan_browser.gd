@@ -125,7 +125,11 @@ func _ready() -> void:
 	_error.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	col.add_child(_error)
 	_hint = Label.new()
-	_hint.text = "D-pad / stick: move    A / Enter: select    B / Esc: back    LAN only (private addresses)"
+	_hint.text = ChoiceMenu.hint_text("back").replace("choose", "select") + "      LAN only (private addresses)"
+	var mgr := InputHub.manager()
+	if mgr != null:
+		mgr.connect(&"device_changed", func(_device: int) -> void:
+			_hint.text = ChoiceMenu.hint_text("back").replace("choose", "select") + "      LAN only (private addresses)")
 	_hint.add_theme_color_override("font_color", Color(1, 1, 1, 0.55))
 	col.add_child(_hint)
 

@@ -156,6 +156,8 @@ func stop() -> void:
 		_go.post()
 		_thread.wait_to_finish()
 		_thread = null
+	if sim != null:
+		sim.dispose()          # breaks the reference rings: a dropped WorldSim is not freed by itself
 	sim = null
 	_posted.clear()
 	_sigq.clear()

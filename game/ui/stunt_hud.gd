@@ -7,28 +7,33 @@ extends Control
 ##   right edge, mid-height   cash, rider level + XP bar + title badge, then
 ##                            the combo panel: live trick with its measurement,
 ##                            freshness, recent scores, unbanked XP x multiplier,
-##                            unbanked cash, grace-timer bar
+##                            unbanked cash, grace-timer bar. The block ends just
+##                            above the minimap and grows upwards (HudZones); when
+##                            the scoreboard above it is long it drops the title,
+##                            then feed lines, then the freshness line.
 ##   centre, below the middle landing stamp (STOMPED! 1.5x / SKETCHY 0.5x /
 ##                            BAILED!) and the banked / lost popup
 ##   centre, above the middle level-up, mastery and title toasts
 ##
 ## The top-right corner (online leaderboard), the top centre (heat HUD) and
-## the bottom edge (speed, info, bars) are left alone.
+## the bottom edge (speed, info, bars, minimap) are left alone.
 ##
 ## Add it under any CanvasLayer (or straight under a Node: it fills the
 ## viewport). It finds the `stunt_scorer` group by itself, or call set_scorer().
 ## Text refreshes at TEXT_HZ; only the timer bar and fades run every frame.
 
 const TEXT_HZ := 15.0
-const FEED_LINES := 4
+const FEED_LINES := 3
 const FEED_SECONDS := 3.5
 const POPUP_SECONDS := 2.6
 const STAMP_SECONDS := 1.8
 const TOAST_SECONDS := 3.2
 const CASH_FLASH_SECONDS := 1.6
-## Top of the right-hand block, px below the top edge (clear of the leaderboard).
-const BLOCK_TOP := 380
-const BLOCK_WIDTH := 420
+const BLOCK_WIDTH := int(HudZones.STUNT_BLOCK_WIDTH)
+## Gap kept between the scoreboard (or the top-right readout) and the block.
+const BLOCK_TOP_GAP := 10.0
+## Top limit when no scoreboard is shown (the frame-time readout ends there).
+const BLOCK_TOP_MIN := 96.0
 
 const COLOR_TEXT := Color(1, 1, 1)
 const COLOR_DIM := Color(0.78, 0.82, 0.88)
@@ -70,13 +75,23 @@ var _toast_sub_label: Label
 var _feed_text: PackedStringArray = []
 var _feed_age: PackedFloat32Array = []
 var _live_text := ""
+var _block: VBoxContainer
+var _feed_cap := FEED_LINES        # feed lines that fit under the scoreboard right now
+var _fresh_fits := true
+var _title_fits := true
+var _fit_dirty := true
+var _fit_limit := -1.0
+var _scoreboard: Node
 
 
 func _ready() -> void:
-	set_anchors_preset(Control.PRESET_FULL_RECT)
+	# Anchors and offsets: anchors alone leave a Control under a CanvasLayer 0 x 0,
+	# and everything anchored to its right edge or centre lands at the left edge.
+	set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	mouse_filter = Control.MOUSE_FILTER_IGNORE
 	focus_mode = Control.FOCUS_NONE
 	_build()
+	HudZones.register(self)
 	_wallet = get_node_or_null(^"/root/Wallet")
 	if _wallet != null:
 		_wallet.cash_changed.connect(_on_cash_changed)
@@ -181,10 +196,13 @@ func _process(delta: float) -> void:
 		else:
 			i += 1
 	if feed_changed:
-		_feed_label.text = "\n".join(_feed_text)
+		_show_feed()
 
-	_panel.visible = combo_active or not active.is_empty() or not _feed_text.is_empty()
-	if not _panel.visible:
+	var panel_on := combo_active or not active.is_empty() or not _feed_text.is_empty()
+	if panel_on != _panel.visible:
+		_panel.visible = panel_on
+		_fit_dirty = true
+	if not panel_on:
 		return
 
 	var live := ""
@@ -197,10 +215,14 @@ func _process(delta: float) -> void:
 		_live_text = live
 		_live_label.text = live
 		_live_label.visible = not live.is_empty()
+		_fit_dirty = true
 
 	# Freshness of the trick in progress (or of the last one scored).
 	var fresh: float = state.get("freshness", 1.0)
-	_fresh_label.visible = combo_active or not active.is_empty()
+	var fresh_on := combo_active or not active.is_empty()
+	if fresh_on != (_fresh_label.visible or not _fresh_fits):
+		_fit_dirty = true
+	_fresh_label.visible = fresh_on and _fresh_fits
 	if fresh >= 0.999:
 		_fresh_label.text = "FRESH  x1.0"
 		_fresh_label.add_theme_color_override(&"font_color", COLOR_GOOD)
@@ -213,9 +235,62 @@ func _process(delta: float) -> void:
 		_pending_label.text = "+%s XP  $%s unbanked  %s" % [
 			_thousands(state.get("pending_xp", state.combo_score)), _thousands(state.get("pending_cash", 0)),
 			state.get("mode_tag", "")]
+	if combo_active != _score_label.visible:
+		_fit_dirty = true
 	_score_label.visible = combo_active
 	_pending_label.visible = combo_active
 	_timer_bar.visible = combo_active
+	var limit := top_limit()
+	if _fit_dirty or not is_equal_approx(limit, _fit_limit):
+		_fit(limit, fresh_on)
+
+
+## Lowest y the block may start at: under the scoreboard when one is shown.
+func top_limit() -> float:
+	if not is_instance_valid(_scoreboard):
+		_scoreboard = get_tree().get_first_node_in_group(ScoreboardHud.GROUP) if is_inside_tree() else null
+	if _scoreboard is ScoreboardHud and (_scoreboard as ScoreboardHud).is_visible_in_tree():
+		return (_scoreboard as ScoreboardHud).panel_bottom() + BLOCK_TOP_GAP
+	return BLOCK_TOP_MIN
+
+
+## The block's rectangle on screen (for tests and the layout check).
+func block_rect() -> Rect2:
+	return _block.get_global_rect()
+
+
+## Drops optional lines until the block fits between `limit` and its bottom
+## edge: the title badge first, then feed lines, then the freshness line.
+func _fit(limit: float, fresh_on: bool) -> void:
+	_fit_dirty = false
+	_fit_limit = limit
+	var avail := size.y - HudZones.STUNT_BLOCK_BOTTOM - limit
+	var has_title := _progression != null and _progression.active_title != ""
+	_title_fits = true
+	_fresh_fits = true
+	_feed_cap = FEED_LINES
+	for step in FEED_LINES + 3:
+		_title_label.visible = has_title and _title_fits
+		_fresh_label.visible = fresh_on and _fresh_fits
+		_show_feed()
+		if _block.get_combined_minimum_size().y <= avail:
+			break
+		if _title_fits and has_title:
+			_title_fits = false
+		elif _feed_cap > 0:
+			_feed_cap -= 1
+		elif _fresh_fits:
+			_fresh_fits = false
+		else:
+			break
+
+
+func _show_feed() -> void:
+	var from := maxi(_feed_text.size() - _feed_cap, 0)
+	var text := "\n".join(_feed_text.slice(from))
+	if _feed_label.text != text:
+		_feed_label.text = text
+	_feed_label.visible = not text.is_empty()
 
 
 # ---------------------------------------------------------------- signals ---
@@ -295,7 +370,8 @@ func _refresh_progression() -> void:
 				_thousands(_progression.xp_in_level), _thousands(_progression.xp_for_next())]
 	_xp_bar.value = _progression.level_progress()
 	_title_label.text = _progression.active_title
-	_title_label.visible = _progression.active_title != ""
+	_title_label.visible = _progression.active_title != "" and _title_fits
+	_fit_dirty = true
 
 
 # ---------------------------------------------------------------- helpers ---
@@ -335,7 +411,8 @@ func _push_feed(line: String) -> void:
 	while _feed_text.size() > FEED_LINES:
 		_feed_text.remove_at(0)
 		_feed_age.remove_at(0)
-	_feed_label.text = "\n".join(_feed_text)
+	_show_feed()
+	_fit_dirty = true
 	_text_timer = 0.0
 
 
@@ -372,19 +449,32 @@ static func _thousands(value: int) -> String:
 
 func _build() -> void:
 	# Right-hand block: cash, level, XP bar, title, then the combo panel.
+	# Anchored to the bottom right, STUNT_BLOCK_BOTTOM above the bottom edge (just
+	# over the minimap), growing upwards as lines appear.
 	var block := VBoxContainer.new()
+	_block = block
 	block.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	block.set_anchors_preset(Control.PRESET_TOP_RIGHT)
+	block.set_anchors_preset(Control.PRESET_BOTTOM_RIGHT)
 	block.grow_horizontal = Control.GROW_DIRECTION_BEGIN
-	block.offset_left = -(BLOCK_WIDTH + 32)
-	block.offset_right = -32
-	block.offset_top = BLOCK_TOP
+	block.grow_vertical = Control.GROW_DIRECTION_BEGIN
+	block.offset_left = -(BLOCK_WIDTH + HudZones.RIGHT_MARGIN)
+	block.offset_right = -HudZones.RIGHT_MARGIN
+	block.offset_top = -HudZones.STUNT_BLOCK_BOTTOM
+	block.offset_bottom = -HudZones.STUNT_BLOCK_BOTTOM
+	block.alignment = BoxContainer.ALIGNMENT_END
 	block.add_theme_constant_override(&"separation", 2)
 	add_child(block)
 
-	_cash_label = _label(block, 36, HORIZONTAL_ALIGNMENT_RIGHT, COLOR_ACCENT)
-	_cash_delta_label = _label(block, 22, HORIZONTAL_ALIGNMENT_RIGHT, COLOR_GOOD)
+	# Cash, with the last change to its left on the same line.
+	var cash_row := HBoxContainer.new()
+	cash_row.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	cash_row.alignment = BoxContainer.ALIGNMENT_END
+	cash_row.add_theme_constant_override(&"separation", 14)
+	block.add_child(cash_row)
+	_cash_delta_label = _label(cash_row, 22, HORIZONTAL_ALIGNMENT_RIGHT, COLOR_GOOD)
+	_cash_delta_label.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	_cash_delta_label.modulate.a = 0.0
+	_cash_label = _label(cash_row, 36, HORIZONTAL_ALIGNMENT_RIGHT, COLOR_ACCENT)
 	_level_label = _label(block, 20, HORIZONTAL_ALIGNMENT_RIGHT, COLOR_XP)
 	_xp_bar = _bar(block, COLOR_XP, 6)
 	_title_label = _label(block, 20, HORIZONTAL_ALIGNMENT_RIGHT, COLOR_ACCENT)
@@ -395,7 +485,7 @@ func _build() -> void:
 	var style := StyleBoxFlat.new()
 	style.bg_color = Color(0.04, 0.05, 0.07, 0.62)
 	style.set_corner_radius_all(10)
-	style.set_content_margin_all(14)
+	style.set_content_margin_all(10)
 	_panel.add_theme_stylebox_override(&"panel", style)
 	_panel.visible = false
 	block.add_child(_panel)
@@ -408,8 +498,9 @@ func _build() -> void:
 	_live_label = _label(box, 28, HORIZONTAL_ALIGNMENT_RIGHT, COLOR_TEXT)
 	_live_label.visible = false
 	_fresh_label = _label(box, 18, HORIZONTAL_ALIGNMENT_RIGHT, COLOR_GOOD)
-	_feed_label = _label(box, 20, HORIZONTAL_ALIGNMENT_RIGHT, COLOR_DIM)
-	_score_label = _label(box, 40, HORIZONTAL_ALIGNMENT_RIGHT, COLOR_ACCENT)
+	_feed_label = _label(box, 18, HORIZONTAL_ALIGNMENT_RIGHT, COLOR_DIM)
+	_feed_label.visible = false
+	_score_label = _label(box, 34, HORIZONTAL_ALIGNMENT_RIGHT, COLOR_ACCENT)
 	_pending_label = _label(box, 20, HORIZONTAL_ALIGNMENT_RIGHT, COLOR_GOOD)
 	_timer_bar = _bar(box, COLOR_ACCENT, 10)
 

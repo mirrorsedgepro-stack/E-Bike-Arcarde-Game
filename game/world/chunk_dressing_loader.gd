@@ -70,6 +70,10 @@ var chunk_report := {}
 var _chunks := {}                  # Vector2i -> entry Dictionary
 var _pending: Array[Vector2i] = []
 var _orphans: Array = []
+## Roots of unloaded chunks, freed a few nodes per frame (see _free_garbage()).
+var _garbage: Array[Node] = []
+## Main-thread time per frame for freeing the nodes of unloaded chunks.
+@export var free_budget_ms := 0.3
 
 
 ## Creates the loader under `parent` and attaches it to `streamer`.
@@ -162,6 +166,7 @@ func _exit_tree() -> void:
 	for coord: Vector2i in _chunks.keys():
 		unload_chunk(coord)
 	_orphans.clear()
+	_garbage.clear()                     # children of this node: freed with it
 
 
 func attach(streamer: Node) -> void:
@@ -258,7 +263,11 @@ func unload_chunk(coord: Vector2i) -> void:
 	var root: Node3D = entry["root"]
 	if root != null and is_instance_valid(root):
 		stats["nodes"] -= root.get_child_count()
-		root.queue_free()
+		# Not queue_free(): a chunk is 100 - 250 MultiMesh nodes, and when the streamer's anchor moves
+		# three to five chunks unload in the same frame. They are 2 km away and outside every
+		# visibility range; _process frees them a few per frame.
+		_garbage.append(root)
+		set_process(true)
 	stats["instances"] -= int(entry["count"])
 	if int(entry["task"]) >= 0:
 		_orphans.append(entry)               # let the worker finish; _process drops the result
@@ -277,6 +286,7 @@ func finish_blocking() -> void:
 			e["task"] = -1
 			_collect(e)
 	_run(1.0e12)
+	_free_garbage(1.0e12)
 
 
 # ------------------------------------------------------------------ worker ---
@@ -449,11 +459,30 @@ func _process(_delta: float) -> void:
 			e["task"] = -1
 			_collect(e)
 	_run(budget_ms * 1000.0)
+	_free_garbage(free_budget_ms * 1000.0)
 	var ms := (Time.get_ticks_usec() - t0) / 1000.0
 	if ms > stats["max_frame_ms"]:
 		stats["max_frame_ms"] = ms
-	if _pending.is_empty() and _orphans.is_empty():
+	if _pending.is_empty() and _orphans.is_empty() and _garbage.is_empty():
 		set_process(false)
+
+
+## Frees the nodes of unloaded chunks one at a time within the budget (at least one per call).
+func _free_garbage(budget_us: float) -> void:
+	var t0 := Time.get_ticks_usec()
+	var n := 0
+	while not _garbage.is_empty() and (n == 0 or float(Time.get_ticks_usec() - t0) < budget_us):
+		var root: Node = _garbage[_garbage.size() - 1]
+		if not is_instance_valid(root):
+			_garbage.pop_back()
+			continue
+		var k := root.get_child_count()
+		if k == 0:
+			_garbage.pop_back()
+			root.free()
+		else:
+			root.get_child(k - 1).free()
+		n += 1
 
 
 func _collect(e: Dictionary) -> void:

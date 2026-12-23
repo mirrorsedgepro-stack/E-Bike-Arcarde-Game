@@ -62,6 +62,21 @@ const PAD_BUTTON_GLYPH := {
 @export var mouse_switch_window_s := 0.25
 @export_range(0.1, 1.0, 0.01) var pad_switch_axis := 0.5
 
+## Controller inputs that are a combination or a long press, not one InputMap
+## event: hold `hold` and press `press`, or keep `long` down for LONG_PRESS_S.
+## glyph() / label() name them ("R3 + X", "Hold View"); the handlers are
+## HandlingControl (handling), LivingWorld (LAN menu) and RideControls (map,
+## garage, back to spawn). The ride's own buttons are untouched: R3 alone is
+## still look back, View alone the bike reset.
+const PAD_COMBOS := {
+	&"toggle_handling": {"hold": JOY_BUTTON_RIGHT_STICK, "press": JOY_BUTTON_Y},
+	&"toggle_map": {"hold": JOY_BUTTON_RIGHT_STICK, "press": JOY_BUTTON_X},
+	&"open_garage": {"hold": JOY_BUTTON_RIGHT_STICK, "press": JOY_BUTTON_B},
+	&"net_menu": {"hold": JOY_BUTTON_RIGHT_STICK, "press": JOY_BUTTON_START},
+	&"reset_to_spawn": {"long": JOY_BUTTON_BACK},
+}
+const LONG_PRESS_S := 0.8
+
 var device := KBM
 ## Joypad id of the last pad that was used (-1: none yet).
 var pad_device := -1
@@ -269,6 +284,8 @@ func glyph(action: StringName, for_device := -1) -> Dictionary:
 			return {"kind": "none", "text": "-", "shape": "", "shapes_pad": false}
 		return {"kind": "key", "text": InputBindings.spec_label(spec), "shape": "", "shapes_pad": false}
 	var shapes := dev == PAD_SHAPES
+	if PAD_COMBOS.has(action):
+		return {"kind": "key", "text": pad_combo_text(action, shapes), "shape": "", "shapes_pad": shapes}
 	if InputMap.has_action(action):
 		for ev: InputEvent in InputMap.action_get_events(action):
 			if ev is InputEventJoypadButton:
@@ -295,6 +312,17 @@ func glyph(action: StringName, for_device := -1) -> Dictionary:
 	return {"kind": "none", "text": "-", "shape": "", "shapes_pad": shapes}
 
 
-## Plain-text name of the binding ("Space", "LB", "L1", "R stick up").
+## "R3 + X" / "Hold View" for an action in PAD_COMBOS ("" for any other).
+static func pad_combo_text(action: StringName, shapes := false) -> String:
+	var combo: Dictionary = PAD_COMBOS.get(action, {})
+	var names: Dictionary = PAD_BUTTON_SHAPES if shapes else PAD_BUTTON_LETTERS
+	if combo.has("long"):
+		return "Hold %s" % str(names.get(combo.long, "?"))
+	if combo.has("hold"):
+		return "%s + %s" % [str(names.get(combo.hold, "?")), str(names.get(combo.press, "?"))]
+	return ""
+
+
+## Plain-text name of the binding ("Space", "LB", "L1", "R stick up", "R3 + X").
 func label(action: StringName, for_device := -1) -> String:
 	return str(glyph(action, for_device).text)

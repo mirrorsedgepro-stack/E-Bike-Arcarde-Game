@@ -43,6 +43,7 @@ template <class S, class V>
 void visit_assist(S &s, V &v) {
     F(balance); F(low_speed_stability); F(max_lean_deg); F(wheelie_assist); F(air_control);
     F(grip_lean_margin); F(wheelie_control); F(air_stability); F(air_spin);
+    F(hop_assist); F(manual_assist);
 }
 
 #undef F
@@ -57,7 +58,7 @@ EBIKE_SPEC_SLOTS(WheelSpec, 11);        // 10 doubles + TireType
 EBIKE_SPEC_SLOTS(GeometrySpec, 14);
 EBIKE_SPEC_SLOTS(PowertrainSpec, 19);   // DriveType + 18 doubles
 EBIKE_SPEC_SLOTS(RiderSpec, 6);
-EBIKE_SPEC_SLOTS(AssistSpec, 9);
+EBIKE_SPEC_SLOTS(AssistSpec, 11);
 #undef EBIKE_SPEC_SLOTS
 
 struct Writer {

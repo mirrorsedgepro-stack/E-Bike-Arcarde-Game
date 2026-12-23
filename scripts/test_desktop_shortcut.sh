@@ -19,9 +19,11 @@
 #
 # Prints "DESKTOP SHORTCUT TEST: PASS" and exits 0, or the failed checks and 1.
 set -uo pipefail
-export EBIKE_NO_HAPTICS=1      # automated runs never rumble a connected controller (game/feedback/haptics_gate.gd)
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+# No rumble, private saves and config (scripts/lib/safe_env.sh).
+# shellcheck source=scripts/lib/safe_env.sh
+source "${ROOT}/scripts/lib/safe_env.sh"
 SHORTCUT_SH="${ROOT}/scripts/desktop-shortcut.sh"
 INSTALL_SH="${ROOT}/scripts/install-desktop.sh"
 
@@ -64,7 +66,7 @@ cleanup() {
     [[ -n "${T}" && -d "${T}" && "$(basename "${T}")" == ebike-shortcut-test.* ]] && rm -rf -- "${T}"
     return 0
 }
-trap cleanup EXIT
+trap 'cleanup; ebike_safe_cleanup' EXIT
 
 # Spaces on purpose: Exec= / Path= quoting has to cope with them.
 FAKE="${T}/home dir"
@@ -74,6 +76,8 @@ mkdir -p "${FAKE}/.config" "${FAKE}/.local/share" "${FAKE}/.cache" "${STUB_DIST}
 
 unset EBIKE_DESKTOP_DIR EBIKE_BUILDS_DIR EBIKE_DIST_DIR XDG_DESKTOP_DIR DISPLAY WAYLAND_DISPLAY
 export HOME="${FAKE}"
+# A whole fake home in the usual layout (the shortcut scripts are tested against
+# it), in place of the private folders of safe_env.sh; ${T} is absolute.
 export XDG_DATA_HOME="${FAKE}/.local/share" XDG_CONFIG_HOME="${FAKE}/.config" XDG_CACHE_HOME="${FAKE}/.cache"
 # shellcheck disable=SC2016  # $HOME is expanded by xdg-user-dir, not here
 echo 'XDG_DESKTOP_DIR="$HOME/Desktop"' >"${FAKE}/.config/user-dirs.dirs"

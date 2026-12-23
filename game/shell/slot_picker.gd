@@ -111,7 +111,8 @@ static func summary_text(s: Dictionary) -> String:
 	lines.append("Cash %s" % ShellTheme.money(int(s.get("cash", 0))))
 	var bikes := int(s.get("bikes", 1))
 	lines.append("%d bike%s" % [bikes, "" if bikes == 1 else "s"])
-	lines.append("Ridden %s" % ShellTheme.play_time_text(int(s.get("play_time_s", 0))))
+	var ridden := int(s.get("play_time_s", 0))
+	lines.append("Ridden %s" % ShellTheme.play_time_text(ridden) if ridden > 0 else "Not ridden yet")
 	var last := str(s.get("last_map", ""))
 	if not last.is_empty():
 		var def := MapRegistry.get_map(StringName(last))

@@ -61,6 +61,19 @@ static func preload_all(material_dir: String) -> void:
 		set_texture_limit(keep_limit)
 
 
+## Drops the shared set (the last ChunkStreamer left the tree: map unload). The
+## materials hold about 310 MiB of textures in video memory, which stayed
+## loaded in the main menu and on every other map after one visit to Oran
+## Park. The next preload_all() loads them again; `texture_limit` is kept.
+static func release() -> void:
+	_slots.clear()
+	_surface.clear()
+	_source.clear()
+	_reduced.clear()
+	fallback_slots.clear()
+	_dir = ""
+
+
 ## The "1k texture set" of the quality ladder, without a second data set:
 ## `px` = largest edge of the shared world textures (0 = as imported, 2048).
 ## A larger texture is replaced by a copy made of its own mip levels from the

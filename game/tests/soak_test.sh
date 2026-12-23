@@ -14,37 +14,41 @@
 # A run passes when the game prints "SOAK TEST: PASS" and its log has no engine error line.
 # The player's saves are not touched (private XDG_DATA_HOME, scratch save folder).
 set -u
-export EBIKE_NO_HAPTICS=1      # automated runs never rumble a connected controller (game/feedback/haptics_gate.gd)
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "${HERE}/../.." && pwd)"
 GODOT="${GODOT:-${ROOT}/tools/godot}"
+# No rumble, private saves / config / compositor (scripts/lib/safe_env.sh); every run below gets a
+# home of its own under the out folder.
+# shellcheck source=scripts/lib/safe_env.sh
+source "${ROOT}/scripts/lib/safe_env.sh"
+# The allocator settings the player-facing launchers use (scripts/package.sh, scripts/desktop-shortcut.sh;
+# docs/KNOWN_ISSUES.md W4): without them glibc keeps one arena per worker thread and RSS climbs by
+# 40 - 50 MiB per map load for a long time although nothing is held. SOAK_RAW_MALLOC=1 runs without.
+if [[ "${SOAK_RAW_MALLOC:-0}" != "1" ]]; then
+    export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}" MALLOC_MMAP_THRESHOLD_="${MALLOC_MMAP_THRESHOLD_:-262144}"
+fi
 OUT="${SOAK_OUT:-${ROOT}/build/soak}"
 RES="${RES:-1920x1080}"
 GPU=0; ARGS=()
 for a in "$@"; do if [[ "${a}" == "--gpu" ]]; then GPU=1; else ARGS+=("${a}"); fi; done
 set -- "${ARGS[@]}"
 [[ $# -ge 1 ]] || { sed -n '2,15p' "${BASH_SOURCE[0]}"; exit 2; }
+OUT="$(ebike_abs "${OUT}")"        # the game resolves relative paths against its own folder
 mkdir -p "${OUT}"
-OUT="$(cd "${OUT}" && pwd)"        # the game resolves relative paths against its own folder
 
-KWIN_PID=""; GAME_PID=""
+GAME_PID=""
 cleanup() {
     [[ -n "${GAME_PID}" ]] && kill -0 "${GAME_PID}" 2>/dev/null && kill -KILL "${GAME_PID}" 2>/dev/null
-    [[ -n "${KWIN_PID}" ]] && kill "${KWIN_PID}" 2>/dev/null
+    ebike_safe_cleanup
     return 0
 }
 trap cleanup EXIT
 
 start_compositor() {
-    [[ -n "${KWIN_PID}" ]] && return 0
-    command -v kwin_wayland >/dev/null 2>&1 || { echo "soak_test: kwin_wayland is required for --gpu" >&2; exit 2; }
-    export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
-    SOCKET="ebike-soak-$$"
-    kwin_wayland --virtual --no-lockscreen --socket "${SOCKET}" --width "${RES%x*}" --height "${RES#*x}" > "${OUT}/kwin.log" 2>&1 &
-    KWIN_PID=$!
-    for _ in $(seq 50); do [[ -S "${XDG_RUNTIME_DIR}/${SOCKET}" ]] && break; sleep 0.1; done
-    [[ -S "${XDG_RUNTIME_DIR}/${SOCKET}" ]] || { echo "soak_test: the virtual compositor did not start" >&2; exit 2; }
-    export WAYLAND_DISPLAY="${SOCKET}"; unset DISPLAY
+    [[ -n "${EBIKE_KWIN_PID}" ]] && return 0
+    # Never the desktop session, whatever EBIKE_USE_SESSION says.
+    EBIKE_USE_SESSION=0 ebike_start_kwin "soak" "${RES}" "${OUT}/kwin.log" \
+        || { echo "soak_test: no virtual compositor for --gpu" >&2; exit 2; }
 }
 
 FAIL=0
@@ -60,7 +64,7 @@ one() {
     else
         run=("${GODOT}" --headless --audio-driver Dummy --path "${ROOT}/game")
     fi
-    XDG_DATA_HOME="${OUT}/xdg_${name}" "${run[@]}" -s res://tests/soak_test.gd -- --no-first-run --no-spots \
+    ebike_run_in_home "${OUT}/xdg_${name}" "${run[@]}" -s res://tests/soak_test.gd -- --no-first-run --no-spots \
         --save-dir="${OUT}/xdg_${name}/saves" --soak-out="${json}" "$@" > "${log}" 2>&1 &
     GAME_PID=$!
     local t0=${SECONDS} verdict_at=0 code=124
@@ -90,7 +94,7 @@ sfx="$([[ ${GPU} -eq 1 ]] && echo _gpu || echo _headless)"
 case "$1" in
     --ci)
         # Short and asset-free: the testbed and a procedural venue.
-        OUT="${SOAK_OUT:-${TEST_TMP:-${ROOT}/build/soak}/soak_ci}"; mkdir -p "${OUT}"; OUT="$(cd "${OUT}" && pwd)"; : > "${OUT}/summary.txt"
+        OUT="$(ebike_abs "${SOAK_OUT:-${TEST_TMP:-${ROOT}/build/soak}/soak_ci}")"; mkdir -p "${OUT}"; : > "${OUT}/summary.txt"
         one ci_ride 240 --soak=ride --soak-map=testbed --soak-seconds=45 --soak-sample=5
         one ci_switch 300 --soak=switch --soak-maps=testbed,testbed --soak-loops=6 --soak-dwell=3
         one ci_menu 300 --soak=menu --soak-map=testbed --soak-loops=6 --soak-dwell=3

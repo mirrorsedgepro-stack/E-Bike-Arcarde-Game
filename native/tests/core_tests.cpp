@@ -2129,13 +2129,278 @@ void test_force_crash() {
     }
 }
 
+// ---- rider moves: bunny hop, manual pull, wheelies every tier can do ----------
+const BikePreset kTier[4] = {BikePreset::DiyHub1000W, BikePreset::LightEmoto6kW, BikePreset::Emoto20kW, BikePreset::Apex60kW};
+
+// The Arcade preset of game/settings/handling_mode.gd.
+void arcade_assists(BikeSpec& s) {
+    s.assist.balance = 1.6; s.assist.low_speed_stability = 2.0; s.assist.max_lean_deg = 42; s.assist.wheelie_assist = 1;
+    s.assist.air_control = 1.8; s.assist.grip_lean_margin = 0.72; s.assist.wheelie_control = 1; s.assist.air_stability = 1;
+    s.assist.air_spin = 1; s.assist.hop_assist = 1; s.assist.manual_assist = 1;
+}
+
+struct HopResult { double clear = 0, air = 0, pitch_lo = 0, pitch_hi = 0; bool crashed = false; int hops = 0; };
+
+// Crouch for `hold` s, let go, watch 3 s. `keyboard`: the crouch input ramps
+// like the keyboard's virtual analog (6 1/s) instead of stepping. `fore` is
+// held from the start (weight back = -1), with the throttle shut.
+HopResult run_hop(int tier, bool arcade, double kmh, double hold, bool keyboard, double fore = 0.0) {
+    BikeSpec s = make_preset(kTier[tier]);
+    if (arcade) arcade_assists(s);
+    Rig r(s);
+    r.place(kmh / 3.6);
+    BikeInput in;
+    in.power_map = PowerMap::Full;
+    for (int i = 0; i < 480; ++i) { in.throttle = cruise_throttle(r.sim.telemetry(), kmh / 3.6); r.step(in); }
+    HopResult h;
+    const int hops0 = r.sim.telemetry().hop_count;
+    double c = 0;
+    for (int i = 0; i < 240 * 3; ++i) {
+        const bool held = i * DT < hold;
+        if (keyboard) { if (i % 4 == 0) c += ((held ? 1.0 : 0.0) - c) * 0.1; } else c = held ? 1.0 : 0.0;
+        in.crouch = c;
+        in.body_fore = fore;
+        in.throttle = fore != 0 ? 0.0 : cruise_throttle(r.sim.telemetry(), kmh / 3.6);
+        const BikeTelemetry& t = r.step(in);
+        if (t.airborne) h.air = std::max(h.air, t.air_time);
+        h.clear = std::max(h.clear, std::min(t.wheel[0].center.y - s.wheel[0].radius, t.wheel[1].center.y - s.wheel[1].radius));
+        h.pitch_lo = std::min(h.pitch_lo, t.pitch_angle);
+        h.pitch_hi = std::max(h.pitch_hi, t.pitch_angle);
+        h.crashed |= t.crashed;
+    }
+    h.hops = r.sim.telemetry().hop_count - hops0;
+    return h;
+}
+
+void test_hop() {
+    std::printf("\n[u] bunny hop: crouch = preload, release = pop (flat ground, 25 km/h)\n");
+    // wheel clearance (m) of a well-timed hop (0.35 s preload, pad), per tier
+    const double lo_r[4] = {0.30, 0.15, 0.07, 0.035}, hi_r[4] = {0.58, 0.36, 0.20, 0.12};
+    const double lo_a[4] = {0.45, 0.30, 0.18, 0.13}, hi_a[4] = {0.85, 0.62, 0.42, 0.34};
+    double prev = 1e9;
+    for (int tier = 0; tier < 4; ++tier) {
+        const HopResult pr = run_hop(tier, false, 25, 0.35, false), pa = run_hop(tier, true, 25, 0.35, false);
+        const HopResult kr = run_hop(tier, false, 25, 0.60, true), ka = run_hop(tier, true, 25, 0.60, true);
+        const HopResult tap = run_hop(tier, false, 25, 0.04, false), late = run_hop(tier, false, 25, 1.6, false);
+        std::printf("    tier %d  Realistic: pad %.2f m / %.2f s air, keyboard %.2f m, late (1.6 s) %.2f m, tap %.2f m (pitch %+.0f..%+.0f deg)   Arcade: pad %.2f m / %.2f s, keyboard %.2f m\n",
+                    tier + 1, pr.clear, pr.air, kr.clear, late.clear, tap.clear, pr.pitch_lo / kDeg, pr.pitch_hi / kDeg, pa.clear, pa.air, ka.clear);
+        CHECK(pr.hops == 1 && pa.hops == 1, "tier %d: one release = one hop (%d, %d)", tier + 1, pr.hops, pa.hops);
+        CHECK(pr.clear > lo_r[tier] && pr.clear < hi_r[tier], "tier %d Realistic hop %.2f m, want %.2f..%.2f", tier + 1, pr.clear, lo_r[tier], hi_r[tier]);
+        CHECK(pa.clear > lo_a[tier] && pa.clear < hi_a[tier], "tier %d Arcade hop %.2f m, want %.2f..%.2f", tier + 1, pa.clear, lo_a[tier], hi_a[tier]);
+        CHECK(pa.clear > pr.clear * 1.2, "tier %d: Arcade should hop higher (%.2f vs %.2f)", tier + 1, pa.clear, pr.clear);
+        CHECK(pr.clear < prev, "tier %d: a heavier bike should hop lower (%.2f after %.2f)", tier + 1, pr.clear, prev);
+        prev = pr.clear;
+        CHECK(kr.clear > 0.6 * pr.clear && ka.clear > 0.6 * pa.clear, "tier %d: the keyboard hop is too weak (%.2f / %.2f)", tier + 1, kr.clear, ka.clear);
+        CHECK(tap.clear < 0.5 * pr.clear, "tier %d: a tap should not be a full hop (%.2f)", tier + 1, tap.clear);
+        CHECK(late.clear < pr.clear && late.clear > 0.5 * pr.clear, "tier %d: a late release should cost some height (%.2f vs %.2f)", tier + 1, late.clear, pr.clear);
+        for (const HopResult* h : {&pr, &pa, &kr, &ka, &tap, &late}) {
+            CHECK(!h->crashed, "tier %d: a hop off the flat crashed", tier + 1);
+            CHECK(h->pitch_lo > -15 * kDeg && h->pitch_hi < 22 * kDeg, "tier %d: hop pitch %+.0f..%+.0f deg", tier + 1, h->pitch_lo / kDeg, h->pitch_hi / kDeg);
+        }
+        if (tier == 0) {
+            CHECK(pr.air > 0.40 && pr.air < 0.75, "tier 1 hop air time %.2f s", pr.air);
+            for (double kmh : {0.0, 10.0, 45.0}) {
+                const HopResult h = run_hop(0, false, kmh, 0.35, false);
+                CHECK(!h.crashed && std::fabs(h.clear - pr.clear) < 0.12, "tier 1 hop at %.0f km/h: %.2f m (%.2f at 25)%s", kmh, h.clear, pr.clear, h.crashed ? " crashed" : "");
+            }
+        }
+        // weight held back through the hop: no flip, in either mode
+        for (int arcade = 0; arcade < 2; ++arcade) {
+            const HopResult b = run_hop(tier, arcade != 0, 25, 0.45, false, -1.0);
+            CHECK(!b.crashed && b.pitch_hi < 35 * kDeg, "tier %d %s: hop with the weight back: pitch up to %.0f deg%s", tier + 1, arcade ? "Arcade" : "Realistic",
+                  b.pitch_hi / kDeg, b.crashed ? ", crashed" : "");
+        }
+    }
+    // no release, no hop; no crouch, no hop; feet off, no hop
+    {
+        Rig r(make_preset(BikePreset::DiyHub1000W));
+        r.place(25 / 3.6);
+        BikeInput in;
+        double clear = 0;
+        for (int i = 0; i < 240 * 4; ++i) {
+            in.throttle = cruise_throttle(r.sim.telemetry(), 25 / 3.6);
+            in.crouch = i > 240 ? 1.0 : 0.0;
+            const BikeTelemetry& t = r.step(in);
+            clear = std::max(clear, std::min(t.wheel[0].center.y, t.wheel[1].center.y) - r.spec.wheel[0].radius);
+        }
+        std::printf("    crouch held for 3 s and never released: %d hops, clearance %.3f m\n", r.sim.telemetry().hop_count, clear);
+        CHECK(r.sim.telemetry().hop_count == 0 && clear < 0.02, "a held crouch must not hop");
+    }
+}
+
+struct LiftResult { double pmax = 0, front_up = 0, crash_t = -1, p_end = 0; };
+
+// Cruise at `kmh`, then throttle (ramping in over `ramp` s, keyboard-like) and
+// the weight moving to `fore` (6 1/s), for `secs`.
+LiftResult run_lift(int tier, bool arcade, PowerMap map, double kmh, double fore, double throttle, double secs) {
+    BikeSpec s = make_preset(kTier[tier]);
+    if (arcade) arcade_assists(s);
+    Rig r(s);
+    r.place(kmh / 3.6);
+    BikeInput in;
+    in.power_map = map;
+    for (int i = 0; i < 720; ++i) { in.throttle = cruise_throttle(r.sim.telemetry(), kmh / 3.6); r.step(in); }
+    LiftResult w;
+    double thr = 0, bf = 0;
+    const double ramp = arcade ? 0.08 : 0.18;
+    for (int i = 0; i < int(secs * 240); ++i) {
+        if (i % 4 == 0) { thr = std::min(throttle, thr + (1.0 / 60) / ramp); bf += (fore - bf) * 0.1; }
+        in.throttle = thr;
+        in.body_fore = bf;
+        const BikeTelemetry& t = r.step(in);
+        w.pmax = std::max(w.pmax, t.pitch_angle);
+        if (!t.wheel[0].grounded && t.wheel[1].grounded && t.pitch_angle > 8 * kDeg) w.front_up += DT;
+        if (t.crashed) { w.crash_t = (i + 1) * DT; break; }
+        w.p_end = t.pitch_angle;
+    }
+    return w;
+}
+
+void test_lift() {
+    std::printf("\n[v] front wheel up on every tier: weight back + throttle (Full map on tier 1, Street on the others)\n");
+    for (int tier = 0; tier < 4; ++tier) {
+        const PowerMap map = tier == 0 ? PowerMap::Full : PowerMap::Street;
+        const double kmh = 13;
+        const LiftResult r = run_lift(tier, false, map, kmh, -1, 1, 3.0), a = run_lift(tier, true, map, kmh, -1, 1, 3.0);
+        const LiftResult n = run_lift(tier, false, map, kmh, 0, 1, 3.0);
+        std::printf("    tier %d from %.0f km/h  Realistic: peak %.0f deg, front up %.2f s, end %.0f deg%s   neutral weight: peak %.0f deg   Arcade: peak %.0f deg, front up %.2f s, end %.0f deg%s\n",
+                    tier + 1, kmh, r.pmax / kDeg, r.front_up, r.p_end / kDeg, r.crash_t >= 0 ? " (crashed)" : "", n.pmax / kDeg,
+                    a.pmax / kDeg, a.front_up, a.p_end / kDeg, a.crash_t >= 0 ? " (crashed)" : "");
+        CHECK(r.pmax > 25 * kDeg && r.front_up > 1.5 && r.crash_t < 0, "tier %d Realistic: weight back + throttle should wheelie (peak %.0f deg, %.2f s)%s", tier + 1,
+              r.pmax / kDeg, r.front_up, r.crash_t >= 0 ? ", crashed" : "");
+        CHECK(a.pmax > 25 * kDeg && a.pmax < 42 * kDeg && a.front_up > 2.0 && a.crash_t < 0 && a.p_end > 24 * kDeg,
+              "tier %d Arcade: wheelie should be held near 30 deg (peak %.0f, end %.0f, %.2f s)%s", tier + 1, a.pmax / kDeg, a.p_end / kDeg, a.front_up, a.crash_t >= 0 ? ", crashed" : "");
+        if (tier < 2) CHECK(n.pmax < 8 * kDeg, "tier %d: no power wheelie without the weight back (peak %.0f deg)", tier + 1, n.pmax / kDeg);
+        // Arcade holds it from any speed
+        for (double v : {4.0, 22.0, 35.0}) {
+            const LiftResult av = run_lift(tier, true, map, v, -1, 1, 3.0);
+            CHECK(av.pmax > 25 * kDeg && av.pmax < 42 * kDeg && av.crash_t < 0, "tier %d Arcade from %.0f km/h: peak %.0f deg%s", tier + 1, v, av.pmax / kDeg, av.crash_t >= 0 ? ", crashed" : "");
+        }
+    }
+    // ... and holdable in Realistic with two keys: throttle on below the hold
+    // angle and off above it (ramping like the keyboard), a dab of rear brake
+    // when the front goes 6 deg past it
+    for (int tier = 0; tier < 2; ++tier) {
+        Rig r(make_preset(kTier[tier]));
+        r.place(13 / 3.6);
+        BikeInput in;
+        in.power_map = PowerMap::Full;
+        for (int i = 0; i < 720; ++i) { in.throttle = cruise_throttle(r.sim.telemetry(), 13 / 3.6); r.step(in); }
+        double bf = 0, thr = 0, lo = 1e9, hi = -1e9, in_band = 0, p_prev = 0, rate = 0;
+        bool crashed = false;
+        const double hold = 30 * kDeg, brk = 6 * kDeg;
+        for (int i = 0; i < 240 * 8; ++i) {
+            const BikeTelemetry& t0 = r.sim.telemetry();
+            if (i % 4 == 0) {
+                bf += (-1.0 - bf) * 0.1;
+                rate = (t0.pitch_angle - p_prev) * 60; p_prev = t0.pitch_angle;   // what the eye sees
+                const bool key = t0.pitch_angle + 0.12 * rate < hold;
+                thr = clampd(thr + (key ? 1.0 : -1.0) * (1.0 / 60) / 0.10, 0.0, 1.0);
+            }
+            in.body_fore = bf;
+            in.throttle = thr;
+            in.rear_brake = t0.pitch_angle + 0.12 * rate > hold + brk ? 1.0 : 0.0;
+            const BikeTelemetry& t = r.step(in);
+            crashed |= t.crashed;
+            if (i > 240 * 2) { lo = std::min(lo, t.pitch_angle); hi = std::max(hi, t.pitch_angle); }
+            if (t.pitch_angle > 25 * kDeg && t.pitch_angle < 60 * kDeg && !t.wheel[0].grounded) in_band += DT;
+        }
+        std::printf("    tier %d Realistic, Full map, weight back, on/off throttle around 30 deg + rear brake dabs for 8 s: %.1f s between 25 and 60 deg, pitch %.0f..%.0f deg after 2 s, %.0f km/h%s\n",
+                    tier + 1, in_band, lo / kDeg, hi / kDeg, r.sim.telemetry().forward_speed * 3.6, crashed ? " (crashed)" : "");
+        CHECK(!crashed && in_band > 5.0, "tier %d: a throttle-and-brake wheelie should hold (%.1f s in the band)%s", tier + 1, in_band, crashed ? ", crashed" : "");
+    }
+    // a manual (no throttle): the front comes up and comes back down
+    {
+        Rig r(make_preset(BikePreset::DiyHub1000W));
+        r.place(25 / 3.6);
+        BikeInput in;
+        for (int i = 0; i < 480; ++i) { in.throttle = cruise_throttle(r.sim.telemetry(), 25 / 3.6); r.step(in); }
+        in.throttle = 0; in.body_fore = -1;
+        double pm = 0, up = 0;
+        for (int i = 0; i < 240 * 3; ++i) { const BikeTelemetry& t = r.step(in); pm = std::max(pm, t.pitch_angle); if (!t.wheel[0].grounded && t.wheel[1].grounded) up += DT; }
+        std::printf("    tier 1 manual pull, no throttle, 25 km/h: peak %.1f deg, front up %.2f s, crashed %d\n", pm / kDeg, up, r.sim.telemetry().crashed);
+        CHECK(pm > 4 * kDeg && pm < 25 * kDeg && up > 0.25 && !r.sim.telemetry().crashed, "manual pull: peak %.1f deg, %.2f s", pm / kDeg, up);
+    }
+    // the flagship on Full still loops if you pin it: about as fast as before
+    {
+        const LiftResult n = run_lift(3, false, PowerMap::Full, 20, 0, 1, 4.0), b = run_lift(3, false, PowerMap::Full, 20, -1, 1, 4.0);
+        const LiftResult h = run_lift(3, false, PowerMap::Full, 20, 0, 0.45, 4.0);
+        std::printf("    tier 4 Realistic, Full map from 20 km/h: pinned loops out after %.2f s (weight back: %.2f s); 45 %% throttle: peak %.0f deg%s\n", n.crash_t, b.crash_t,
+                    h.pmax / kDeg, h.crash_t >= 0 ? " (crashed)" : "");
+        CHECK(n.crash_t > 0.55 && n.crash_t < 1.2, "tier 4 pinned on Full should loop out in about 0.7 s (%.2f)", n.crash_t);
+        CHECK(b.crash_t > 0.45 && b.crash_t <= n.crash_t + 0.02, "weight back should loop no later (%.2f vs %.2f)", b.crash_t, n.crash_t);
+    }
+}
+
+// ---- a steering key held down (keyboard): full lock for seconds, then the other way ----
+void test_key_steer() {
+    std::printf("\n[w] steering key held for 3 s / 1.5 s each way (keyboard filter: 9 1/s in, 18 1/s across), Realistic\n");
+    for (int tier : {0, 1, 3}) for (double kmh : {12.0, 25.0, 45.0}) for (int pattern = 0; pattern < 2; ++pattern) {
+        Rig r(make_preset(kTier[tier]));
+        r.place(kmh / 3.6);
+        BikeInput in;
+        in.power_map = PowerMap::Full;
+        double st = 0, max_lean = 0, crash_t = -1;
+        for (int i = 0; i < 240 * 9; ++i) {
+            const double t = i * DT;
+            const BikeTelemetry& t0 = r.sim.telemetry();
+            double dir = 0;
+            if (pattern == 0) dir = t > 2 && t < 5 ? 1 : 0;
+            else dir = t > 2 && t < 3.5 ? 1 : (t >= 3.5 && t < 5 ? -1 : 0);
+            // KBVirtualAnalog: authority 1 below 6 m/s falling to 0.38 at 32 m/s
+            double k = clampd((std::fabs(t0.forward_speed) - 6.0) / 26.0, 0.0, 1.0);
+            k = k * k * (3.0 - 2.0 * k);
+            const double authority = 1.0 + (0.38 - 1.0) * k;
+            const double rate = dir == 0 ? 14.0 : (st * dir < -0.02 ? 18.0 : 9.0);
+            st += (dir * authority - st) * (1 - std::exp(-rate * DT));
+            in.steer = st;
+            in.throttle = cruise_throttle(t0, kmh / 3.6);
+            const BikeTelemetry& tt = r.step(in);
+            max_lean = std::max(max_lean, std::fabs(tt.lean_angle));
+            if (tt.crashed) { crash_t = t; break; }
+        }
+        std::printf("    tier %d, %2.0f km/h, %s: lean up to %.0f deg%s\n", tier + 1, kmh, pattern == 0 ? "held 3 s" : "1.5 s right then 1.5 s left", max_lean / kDeg,
+                    crash_t >= 0 ? " - CRASHED" : "");
+        CHECK(crash_t < 0, "tier %d at %.0f km/h: a held steering key crashed the bike after %.2f s (lean %.0f deg)", tier + 1, kmh, crash_t - 2.0, max_lean / kDeg);
+        CHECK(max_lean < 56 * kDeg, "tier %d at %.0f km/h: lean %.0f deg", tier + 1, kmh, max_lean / kDeg);
+    }
+    // The same key with the throttle key held as well (W + D out of a junction):
+    // the rider settling back under drive is not a manual pull, and must not
+    // lighten the front tyre.
+    std::printf("    ... with the throttle pinned, a foot dabbed, no weight-back input:\n");
+    for (int tier : {0, 1, 3}) for (double kmh : {8.0, 14.0, 20.0}) {
+        Rig r(make_preset(kTier[tier]));
+        r.place(kmh / 3.6);
+        BikeInput in;
+        in.power_map = PowerMap::Street;
+        double st = 0, max_pull = 0, crash_t = -1;
+        for (int i = 0; i < 240 * 6; ++i) {
+            const double t = i * DT;
+            const BikeTelemetry& t0 = r.sim.telemetry();
+            const double dir = t > 1 && t < 4 ? 1 : 0;
+            st += (dir - st) * (1 - std::exp(-(dir == 0 ? 14.0 : 9.0) * DT));
+            in.steer = st;
+            in.throttle = t > 1 && t < 4 ? 1.0 : cruise_throttle(t0, kmh / 3.6);
+            in.leg_out = t > 2 && t < 3 ? -1.0 : 0.0;          // a foot dabbed on the inside and brought back
+            in.front_brake = t > 4.5 && t < 5.0 ? 0.5 : 0.0;   // and a squeeze of the brake that is let go again
+            const BikeTelemetry& tt = r.step(in);
+            max_pull = std::max(max_pull, std::fabs(tt.manual_pull));
+            if (tt.crashed) { crash_t = t; break; }
+        }
+        std::printf("    tier %d from %2.0f km/h: manual pull up to %.1f N m%s\n", tier + 1, kmh, max_pull, crash_t >= 0 ? " - CRASHED" : "");
+        CHECK(max_pull == 0, "tier %d from %.0f km/h: %.1f N m of manual pull with no weight-back input", tier + 1, kmh, max_pull);
+        if (tier == 0) CHECK(crash_t < 0, "tier 1 from %.0f km/h: throttle and steering keys held crashed the bike after %.2f s", kmh, crash_t - 1.0);
+    }
+}
+
 struct TestEntry { char id; void (*fn)(); };
 const TestEntry kTests[] = {{'a', test_rest}, {'b', test_accel}, {'c', test_corner}, {'d', test_slalom},
                             {'e', test_brake}, {'f', test_wheelie}, {'g', test_surfaces}, {'h', test_unsprung},
                             {'i', test_jump}, {'j', test_powertrain}, {'k', test_determinism},
                             {'l', test_misc}, {'m', test_brake_stability}, {'n', test_flight_and_tricks},
                             {'o', test_leg_out}, {'p', test_regen_thermal},
-                            {'q', test_air_control}, {'r', test_launch_control}, {'s', test_kerb}, {'t', test_force_crash}};
+                            {'q', test_air_control}, {'r', test_launch_control}, {'s', test_kerb}, {'t', test_force_crash},
+                            {'u', test_hop}, {'v', test_lift}, {'w', test_key_steer}};
 
 }  // namespace
 

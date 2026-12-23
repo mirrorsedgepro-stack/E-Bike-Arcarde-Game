@@ -71,6 +71,10 @@ make_copy() {   # $1 = destination dir, $2 = commit
 # (A build from before the main menu existed opens its default map instead.)
 game_args=("\$@")
 [[ \${#game_args[@]} -eq 0 ]] && game_args=(--menu)
+# glibc gives every worker thread its own malloc arena and never shrinks one:
+# without these two the game's memory climbs by 40 - 50 MiB per map load for a
+# long time although nothing is held (docs/KNOWN_ISSUES.md W4). Yours win.
+export MALLOC_ARENA_MAX="\${MALLOC_ARENA_MAX:-2}" MALLOC_MMAP_THRESHOLD_="\${MALLOC_MMAP_THRESHOLD_:-262144}"
 exec "${GODOT}" --path "${dest}/game" res://maps/map_launcher.tscn -- "\${game_args[@]}"
 PLAY_EOF
     chmod +x "${dest}/play.sh"

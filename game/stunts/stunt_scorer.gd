@@ -39,6 +39,13 @@ const GROUP := &"stunt_scorer"
 const STATS_SECTION := "stats"
 const WET_ASPHALT := 1                 # ebike::Surface::WetAsphalt
 const WET_MEMORY := 0.5                # s a stunt may start after leaving the wet
+# Nothing counts from the moment the bike is put somewhere (reset, respawn,
+# map or event start, a frozen or held body, the scorer itself switched off
+# for a while) until it has stood or rolled on the ground for VOID_SETTLE s (or is on a rail).
+const VOID_SETTLE := 0.35
+const VOID_JUMP_SLACK := 1.0           # m off the ballistic path in one tick = it was moved
+const VOID_STALL_SPEED := 0.3          # m/s: "in the air" but slower than this ...
+const VOID_STALL_TICKS := 6            # ... for this many ticks = held, not flying (an apex takes 4)
 
 ## Write the save file whenever a combo is banked.
 @export var autosave_on_bank := true
@@ -71,7 +78,14 @@ var _bike_has_velocity := false
 var _bike_has_throttle := false
 var _bike_has_brakes := false
 var _prev_pos := Vector3.ZERO
+var _prev_vel := Vector3.ZERO
 var _has_prev_pos := false
+var _bike_has_freeze := false
+var _bike_has_resets := false
+var _bike_resets := -1
+var _last_tick := -1                   # Engine physics frame of the last _physics_process
+var _stall_ticks := 0
+var _void_left := VOID_SETTLE          # > 0: nothing counts (see VOID_SETTLE)
 var _no_trick := {}
 var _no_save_stats := {}
 var _no_grind := {}
@@ -141,21 +155,23 @@ func _physics_process(delta: float) -> void:
 			vel = _bike.linear_velocity
 		else:
 			vel = (xf.origin - _prev_pos) / delta if _has_prev_pos else Vector3.ZERO
+		var front: bool = tel.get("front_grounded", true)
+		var rear: bool = tel.get("rear_grounded", true)
+		_is_crashed = tel.get("crashed", false)
+		detector.grind = _read_grind()
+		_watch_for_placement(xf.origin, vel, front, rear, delta)
 		_prev_pos = xf.origin
+		_prev_vel = vel
 		_has_prev_pos = true
 		var trick: Dictionary = _rider.get_trick_state() if _rider != null else _no_trick
 		var throttle: float = _bike.throttle if _bike_has_throttle else -1.0
 		if _bike_has_brakes:
 			detector.rear_brake = _bike.rear_brake
 			detector.front_brake = _bike.front_brake
-		var front: bool = tel.get("front_grounded", true)
-		var rear: bool = tel.get("rear_grounded", true)
-		_is_crashed = tel.get("crashed", false)
 		_stable = not _is_crashed and front and rear
 		if (rear and int(tel.get("rear_surface", 0)) == WET_ASPHALT) \
 				or (front and not rear and int(tel.get("front_surface", 0)) == WET_ASPHALT):
 			_last_wet_time = detector.time
-		detector.grind = _read_grind()
 		detector.update(tel, xf.basis, xf.origin, vel, trick, delta, throttle)
 	detector.get_active(_active)
 	if _rider_has_stance or _style_bonus > 0.0:
@@ -286,6 +302,57 @@ func forfeit(reason: StringName = &"forfeit") -> int:
 	return lost
 
 
+## The bike was just put somewhere (or is being held): whatever it is doing
+## is not a stunt. Drops every stunt in progress and every air stunt waiting
+## for its landing, without events, and keeps the detector off until the bike
+## has been on the ground for VOID_SETTLE seconds. The pot already earned is
+## kept. The scorer calls this itself for reset_bike(), teleports, a frozen
+## body and its own pauses; call it for anything it cannot see.
+func void_stunts() -> void:
+	_void_left = VOID_SETTLE
+	_stall_ticks = 0
+	_flight.clear()
+	detector.suspended = true
+	detector.reset()
+
+
+## True while nothing the bike does counts (see void_stunts()).
+func is_voided() -> bool:
+	return _void_left > 0.0
+
+
+func _watch_for_placement(pos: Vector3, vel: Vector3, front: bool, rear: bool, delta: float) -> void:
+	var tick := Engine.get_physics_frames()
+	# (after a pause the bike is where it was; after the scorer alone was
+	# switched off it is not)
+	var gap := _last_tick >= 0 and tick - _last_tick > 1
+	_last_tick = tick
+	var moved := gap and _has_prev_pos and pos.distance_to(_prev_pos) > VOID_JUMP_SLACK
+	var frozen: bool = _bike_has_freeze and _bike.freeze
+	if _bike_has_resets:
+		var n: int = _bike.get_reset_count()
+		if n != _bike_resets:
+			_bike_resets = n
+			moved = true
+	if _has_prev_pos and not moved and not gap:
+		var s := maxf(_prev_vel.length(), vel.length())
+		moved = pos.distance_to(_prev_pos + _prev_vel * delta) > 0.5 * s * delta + VOID_JUMP_SLACK
+	# "In the air" without moving: held in place (a real flight is this slow
+	# only at the top, for a few ticks).
+	var grinding: bool = not detector.grind.is_empty() and detector.grind.get("grinding", false)
+	if not front and not rear and not grinding and not _is_crashed and vel.length_squared() < VOID_STALL_SPEED * VOID_STALL_SPEED:
+		_stall_ticks += 1
+	else:
+		_stall_ticks = 0
+	if moved or frozen or _stall_ticks >= VOID_STALL_TICKS:
+		void_stunts()
+	elif _void_left > 0.0 and (front or rear or grinding):
+		# (pegs on a rail are no phantom: a grind counts from its first tick)
+		_void_left = 0.0 if grinding else _void_left - delta
+		if _void_left <= 0.0:
+			detector.suspended = false
+
+
 ## Foam pit hook: the bike was caught in the air. With `pay` the flight is
 ## closed like a landing graded `grade` (StuntDetector.soft_catch(): its air,
 ## flips and spins go into the pot at that landing multiplier); without it the
@@ -387,6 +454,10 @@ func _bind_nodes() -> void:
 			_bike_has_throttle = &"throttle" in node
 			_bike_has_brakes = &"rear_brake" in node and &"front_brake" in node
 			_has_prev_pos = false
+			_bike_has_freeze = &"freeze" in node
+			_bike_has_resets = node.has_method(&"get_reset_count")
+			_bike_resets = -1
+			void_stunts()
 			detector.rear_brake = -1.0
 			detector.front_brake = -1.0
 			detector.reset()

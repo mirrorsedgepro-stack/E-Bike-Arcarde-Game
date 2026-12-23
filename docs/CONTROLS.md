@@ -29,7 +29,7 @@ in `docs/SHELL.md`.
 
 Single source: `InputBindings.ACTIONS`. `game/tools/gen_input_map.gd` writes them
 (with the controller defaults) into `project.godot`; the autoload applies the
-player's remaps on top. Controller bindings are fixed.
+player's remaps on top. Controller bindings are fixed (table below).
 
 | Action | Default | Notes |
 |---|---|---|
@@ -55,6 +55,42 @@ player's remaps on top. Controller bindings are fixed.
 | Garage / next bike | G / N | |
 | Handling toggle, LAN browser, debug overlay | H, F2, F3 | |
 | Pause | Esc | also frees the pointer at once |
+
+## Default controller bindings
+
+Fixed (not remappable). Letters are for a pad with A / B / X / Y; on a pad with
+shapes the prompts say Cross / Circle / Square / Triangle, L1 / R1, Create / Options.
+
+| Action | Controller | Notes |
+|---|---|---|
+| Throttle / front brake | RT / LT | |
+| Steer / lean | left stick | |
+| Rear brake | LB | |
+| Rider weight (back = wheelie pull) | right stick | |
+| Jump / bunny hop / rail pop-off | A | |
+| Stunt modifier (hold) | RB | with it: A / X / B / Y and the right stick are the air tricks and wheelie stances |
+| Power map up / down, regen up / down | D-pad up / down, right / left | |
+| Cycle camera | Y | |
+| Look back / free look | R3 (hold) | hold it and point the right stick to look around |
+| Photo / drone camera | B | |
+| Spot Builder | X | inside it X deletes; **B or Start leaves it** |
+| Reset bike | View (tap), touchpad click | |
+| Back to spawn | **hold View** for 0.8 s | during an event holding View ends the event instead |
+| Map | **R3 + X** | B or Start closes it; also the pause menu's Map row |
+| Garage | **R3 + B** | also the Share button on pads that have one, and the pause menu's Garage row |
+| Handling: Realistic / Arcade | **R3 + Y** | also the pause menu and Settings |
+| LAN servers | **R3 + Start** | on maps with the living world; from the main menu: Multiplayer |
+| Next bike | L3 | |
+| Pause | Start | |
+
+The combinations and the long press are `InputDeviceManager.PAD_COMBOS`; `glyph()` /
+`label()` name them ("R3 + X", "Hold View"), so the first-run primer, the help pages,
+the hints and the map's own prompt show them on a controller. They are handled by
+`RideControls` (map, garage, back to spawn: sent on as the keyboard's action),
+`HandlingControl` (handling) and `LivingWorld` (LAN menu). R3 alone is still look
+back and View alone still the reset: no ride control was moved. While R3 is held the
+face buttons do nothing else (B does not start the drone camera, X does not open the
+builder). A is not used in a combination because it would also load the hop.
 
 Differences from the module spec, and why:
 
@@ -182,7 +218,9 @@ on that bike at 50 km/h (about 7° of dive), so there is no stoppie to balance.
   Stunt, Power map, Camera, Pause. The help pages, the riding hints and the tutorial
   panel draw their buttons through `InputGlyph` too, so they change with the device
   and with rebinding (`bindings_changed`). Combinations that exist only on a
-  controller are written out there: handling toggle R3 + Y, LAN menu R3 + Start.
+  controller are drawn as one keycap ("R3 + Y", "R3 + X", "Hold View"; see the
+  controller table). The garage's footer and the LAN / map pickers' hint line
+  name the buttons of the device in use as well.
 * Settings and remaps: Pause → Controls. File `user://input_bindings.json`
   (`version`, `settings`, `bindings`); unknown entries are ignored, an unreadable
   file means defaults. `--input-defaults` on the command line skips the file.
@@ -212,6 +250,7 @@ Quarter-pipe, Landing ramp, Box / ledge, Flat rail, Down rail, Kinked rail.
 |---|---|---|
 | Aim | pointer ray onto the ground | centre of the screen |
 | Place / delete | left click / right click | A / X |
+| Done (leave the builder) | B | B or Start (X is delete while the builder is open, so it cannot also close it; the prompt row shows B) |
 | Rotate | wheel or Z / X, 15° steps; Shift = 3° smooth | LB / RB |
 | Slope align | G | Y |
 | Next / previous piece | Tab / ` or click the list | D-pad → / ← |

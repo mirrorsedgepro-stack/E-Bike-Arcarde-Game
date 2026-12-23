@@ -285,7 +285,11 @@ func _run() -> void:
 
 	# 4. unload / leaks / damaged file
 	streamer.chunk_unloaded.emit(coord)
-	await _frames(3)
+	# The loader frees an unloaded chunk node by node under free_budget_ms per frame.
+	for _i: int in 240:
+		await _frames(1)
+		if loader.get_child_count() == 0:
+			break
 	_check(loader.get_child_count() == 0 and loader.loaded_count() == 0, "unload must free the chunk root")
 	_check(int(loader.stats["nodes"]) == 0 and int(loader.stats["instances"]) == 0, "node / instance counters back to 0: %s" % loader.stats)
 	for i in 6:                                   # leave before the worker is done, again and again

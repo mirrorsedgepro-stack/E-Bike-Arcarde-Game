@@ -72,6 +72,7 @@ func _ensure_built() -> void:
 	mouse_filter = Control.MOUSE_FILTER_IGNORE
 	focus_mode = Control.FOCUS_NONE
 	_build()
+	HudZones.register(self)
 
 
 func set_client(client: Node) -> void:

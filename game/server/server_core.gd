@@ -79,6 +79,8 @@ class Session:
 	var record := PackedByteArray()    ## relay record [id][age][body]
 	var record_tick := -1
 	var last_teleport_ms := -100000
+	var teleport_tokens := -1.0                ## flagged teleports left in the bucket (< 0: not filled yet)
+	var teleport_refill_ms := 0
 	var sim_state: Dictionary = {}     ## WorldSim player state (speed, wheelie, airborne, crashed ...)
 	# interest
 	var observer: InterestManager.Observer
@@ -178,6 +180,8 @@ var stat_packets_in := 0
 var stat_spot_results := 0             ## accepted SPOT_RESULT messages
 var stat_spot_rejected := 0            ## implausible ones (also counted in stat_violations)
 var stat_spot_records := 0             ## record changes broadcast
+var stat_spot_ignored := 0             ## SPOT_RESULT messages dropped because this server has no rail table
+var _rail_warned: Dictionary = {}      ## map id -> true: rail_table_missing was logged
 var stat_spot_xp_dropped := 0          ## SPOT_RESULT XP claims without a validated combo behind them
 var stat_combo_accepted := 0           ## COMBO_BANKED that passed ComboBankValidator
 var stat_combo_rejected := 0           ## implausible ones (also counted in stat_violations)
@@ -791,14 +795,28 @@ func _on_bike_state(s: Session, data: PackedByteArray) -> void:
 	elif s.has_state:
 		var dt := maxf(NetCodec.time_diff(t, s.state_ms) * 0.001, 1.0 / 240.0)
 		if teleport:
-			if now_ms - s.last_teleport_ms < 1000:
+			# Flagged repositions (reset key, back-to-spawn, put-backs, event
+			# starts) are legitimate but rationed: a bucket of `teleport_burst`
+			# refilled at one per second, so two quick resets pass and a
+			# client cannot hop around the map with the flag.
+			var burst := maxf(cfg.f("teleport_burst"), 1.0)
+			if s.teleport_tokens < 0.0:
+				s.teleport_tokens = burst
+			else:
+				s.teleport_tokens = minf(burst, s.teleport_tokens + maxf(float(now_ms - s.teleport_refill_ms), 0.0) * 0.001)
+			s.teleport_refill_ms = now_ms
+			if s.teleport_tokens < 1.0:
 				why = "teleport_rate"
+			else:
+				s.teleport_tokens -= 1.0
 		else:
 			var dx := gx - s.gx
 			var dy := gy - s.gy
 			var dz := gz - s.gz
 			var dist := sqrt(dx * dx + dy * dy + dz * dz)
-			if dist > maxf(speed, s.speed) * dt * 1.5 + cfg.f("teleport_slack_m"):
+			# Never tighter than twice what an honest client flags by itself
+			# (NetBikeSource.is_reposition), whatever the config says.
+			if dist > maxf(speed, s.speed) * dt * 1.5 + maxf(cfg.f("teleport_slack_m"), 2.0 * P.TELEPORT_FLAG_SLACK_M):
 				why = "teleport"
 			elif InterestManager.chunk_distance(s.chunk, snap.chunk) > 1:
 				why = "chunk_jump"
@@ -1153,12 +1171,31 @@ func _load_rails() -> void:
 			ServerLog.info("spot_pieces_loaded", {"map": id, "pieces": restored, "per_player": pieces.per_player,
 					"per_map": pieces.per_map, "file": pieces.path_of(id) if not pieces.dir.is_empty() else "memory"})
 	if id.is_empty():
+		_warn_no_rail_table("", "no map is loaded and `rail_map` is not set")
 		return
 	var t0 := Time.get_ticks_usec()
 	rails = RailCatalog.for_map(id, cfg.s("rail_dir"))
 	rail_map_id = id
 	ServerLog.info("rails_loaded", {"map": id, "spots": rails.spots.size(), "dir": cfg.s("rail_dir"),
 			"ms": (Time.get_ticks_usec() - t0) / 1000.0})
+	if rails.spots.is_empty():
+		_warn_no_rail_table(id, "no rail spots found under `rail_dir`")
+
+
+# Said once per map when the server runs without a rail spot table: grinds on
+# named rails are then ignored (not recorded, not a violation), because the
+# clients have the table and the server cannot tell a real spot from a made-up one.
+func _warn_no_rail_table(id: String, why: String) -> void:
+	if _rail_warned.has(id):
+		return
+	_rail_warned[id] = true
+	ServerLog.warn("rail_table_missing", {"map": id, "dir": cfg.s("rail_dir"), "why": why,
+			"effect": "rail spot records are off: SPOT_RESULT is ignored",
+			"hint": "a server without a loaded map takes its table from rail_map=<map id>"})
+
+
+func _has_rail_table() -> bool:
+	return rails != null and not rails.spots.is_empty()
 
 
 # The streamed map (oran_park) brings height fields and
@@ -1211,7 +1248,16 @@ func _on_spot_result(s: Session, data: PackedByteArray) -> void:
 		_malformed(s, "spot_result")
 		return
 	var spot: String = d.spot
-	var info: Dictionary = rails.spot_info(StringName(spot)) if rails != null else {}
+	if not _has_rail_table():
+		# This server has no rail table (said once at start: rail_table_missing).
+		# The client is not misbehaving: its map has the rail. Well-formed and
+		# rate-limited above, so it is only counted.
+		stat_spot_ignored += 1
+		if stat_spot_ignored == 1:
+			ServerLog.info("spot_result_ignored", {"id": s.player_id, "name": s.name, "spot": spot,
+					"why": "no rail table on this server; further ones are only counted"})
+		return
+	var info: Dictionary = rails.spot_info(StringName(spot))
 	var why := boards.spots.validate(info, d, s.has_state, Vector3(s.gx, s.gy, s.gz))
 	# The XP board only takes what the combo validator has passed: the claim
 	# must not exceed this player's last validated combo, which must be recent

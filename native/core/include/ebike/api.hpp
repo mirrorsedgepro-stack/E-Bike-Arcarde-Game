@@ -178,6 +178,16 @@ struct AssistSpec {
     // conserving. 0 = off (raw sim: only what the lip gave, the wheels'
     // angular momentum and the rider's body english rotate the bike).
     double air_spin = 0.0;
+    // (addition, v4, arcade handling) 0..1 stronger bunny hop: the rider's pop
+    // (see BikeInput::crouch) drives harder, more so on a heavy bike, and a
+    // long-held preload does not tire the legs. 0 = the rider's own strength.
+    double hop_assist = 0.0;
+    // (addition, v4, arcade handling) 0..1 wheelie lift / hold: while the
+    // rider leans back with the throttle open and the rear wheel on the
+    // ground, a pitch servo (NOT physics) brings the front up to the hold
+    // angle the wheelie limiter works around and keeps it there. Closing the
+    // throttle or sitting back up lets the front come down. 0 = off.
+    double manual_assist = 0.0;
 };
 struct BikeSpec {
     const char*    name = "unnamed";
@@ -207,7 +217,7 @@ struct BikeInput {
     double   rear_brake = 0;     //  0..1  L1 / LB (analog if available)
     double   body_lat = 0;       // -1..1  right stick X (+ = right)
     double   body_fore = 0;      // -1..1  right stick Y (+ = forward, - = back)
-    double   crouch = 0;         //  0..1  preload (compress legs)
+    double   crouch = 0;         //  0..1  preload (compress legs); letting go pops (bunny hop, v4 notes below)
     PowerMap power_map = PowerMap::Street;
     int      regen_level = 1;    //  0..3
     // (additions, v2: tricks) how much of the rider is NOT holding the bike.
@@ -327,6 +337,14 @@ struct BikeTelemetry {
     double kerb_strike_speed = 0;
     int    kerb_strike_side = 0;
     bool   kerb_contact = false; // a sidewall is against a kerb face this tick
+    // (additions, v4) bunny hop: +1 each time the rider pops (crouch released
+    // with a wheel on the ground), and how hard that pop was (0..1: depth of
+    // the preload reached x timing).
+    int    hop_count = 0;
+    double hop_strength = 0;
+    // Nose-up torque (N m) the rider's pull on the bars is adding right now
+    // (weight thrown back with the rear wheel on the ground; see v4 notes).
+    double manual_pull = 0;
 };
 
 // --------------------------------------------------------------------- sim --
@@ -413,5 +431,24 @@ private:
 //   Street 75 % torque, 60 % power, lift window  6..20 deg (lean back: 24..52 deg)
 //   Race   90 % torque, 85 % power, lift window 26..54 deg (lean back: off)
 //   Full  100 %,        100 %,      no lift control: a pinned throttle loops the bike
+//
+// Rider moves (v4). v4 keys: hop_count (int), hop_strength, manual_pull.
+//  * Bunny hop. `crouch` held = preload: the rider sinks (the suspension
+//    loads). Letting go (the input falling below three quarters of what it was held at)
+//    with a wheel on the ground is the pop: the legs drive the rider up
+//    against the pegs (the bike is pressed into its suspension and tyres, the
+//    ground pushes back), then the rider pulls the bike up after them and
+//    tucks it under the body until it lands. Everything goes through the
+//    rider's vertical DOF, so momentum is what the ground gave: a light bike
+//    goes higher than a heavy one, a soft long-travel bike loses part of the
+//    push in its suspension. Strength = depth of the crouch reached (about
+//    0.35 s to get all the way down) x timing (held longer than about 0.8 s
+//    the stretch is gone: down to 80 % by 1.6 s). Feet off the pegs: no hop.
+//  * Manual / wheelie pull. Throwing the weight back (body_fore going
+//    negative) with the rear wheel on the ground pulls on the bars: a nose-up
+//    angular impulse proportional to how far the rider moved, fading out
+//    towards the balance point for the present weight shift (it cannot loop
+//    the bike). With a throttle (or pedal) kick it lifts the front of the
+//    light bikes; alone it is a manual on the lightest.
 
 }  // namespace ebike

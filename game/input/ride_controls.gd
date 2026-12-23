@@ -38,6 +38,9 @@ const BUILDER_PROMPTS := [
 	[&"builder_place", "Place"], [&"builder_delete", "Delete"], [&"builder_rotate_right", "Rotate"],
 	[&"builder_slope_align", "Slope align"], [&"builder_next_piece", "Next piece"], [&"spot_builder", "Done"],
 ]
+## On a controller the builder's own button (X) is "delete" while it is open,
+## so it is left with B (or Start) and the prompt says so.
+const BUILDER_CLOSE_PAD := JOY_BUTTON_B
 const DRONE_PROMPTS := [
 	[&"throttle", "Fly"], [&"body_right", "Up"], [&"body_left", "Down"], [&"body_back", "Fast"], [&"drone_cam", "Back to the bike"],
 ]
@@ -63,6 +66,8 @@ var _prompt_t := 0.0
 var _we_paused := false
 var _input_was_enabled := true
 var _drone_capture := 0
+var _long_dev := -1                # pad whose View button is being held (back to spawn)
+var _long_t := 0.0
 
 
 func _init() -> void:
@@ -87,6 +92,7 @@ func setup(p_bike: Node3D, p_input: RiderInput, p_camera: ChaseCamera, world: No
 	prompts.offset_left = 28
 	prompts.offset_top = 22
 	layer.add_child(prompts)
+	HudZones.register(prompts)
 	_toast = Label.new()
 	_toast.set_anchors_preset(Control.PRESET_CENTER_TOP)
 	_toast.offset_left = -500
@@ -180,7 +186,7 @@ func _show_prompts() -> void:
 		return
 	match mode:
 		BUILDER:
-			prompts.set_prompts(BUILDER_PROMPTS)
+			prompts.set_prompts(builder_prompts())
 		DRONE:
 			prompts.set_prompts(DRONE_PROMPTS)
 		_:
@@ -190,6 +196,18 @@ func _show_prompts() -> void:
 	prompts.modulate.a = 1.0
 
 
+## The builder's prompt row for the device in use: on a controller "Done" is B.
+func builder_prompts() -> Array:
+	var mgr := InputHub.manager()
+	if mgr == null or mgr.is_kbm():
+		return BUILDER_PROMPTS
+	var list := BUILDER_PROMPTS.duplicate()
+	var shapes: bool = mgr.device == mgr.PAD_SHAPES
+	var names: Dictionary = mgr.PAD_BUTTON_SHAPES if shapes else mgr.PAD_BUTTON_LETTERS
+	list[list.size() - 1] = [{"kind": "pad", "text": str(names[BUILDER_CLOSE_PAD]), "shape": str(mgr.PAD_BUTTON_GLYPH[BUILDER_CLOSE_PAD]), "shapes_pad": shapes}, "Done"]
+	return list
+
+
 func _process(delta: float) -> void:
 	if _toast_t > 0.0:
 		_toast_t -= delta
@@ -197,9 +215,11 @@ func _process(delta: float) -> void:
 			_toast.text = ""
 	if mode == RIDE and prompts != null and prompts.visible:
 		_prompt_t -= delta
-		prompts.modulate.a = clampf(_prompt_t, 0.0, 1.0)
+		# Hidden under the garage and the full-screen map like the rest of the ride HUD.
+		prompts.modulate.a = 0.0 if HudZones.is_covered(get_tree()) else clampf(_prompt_t, 0.0, 1.0)
 		if _prompt_t <= 0.0:
 			prompts.visible = false
+	_poll_long_press(delta)
 	if pause_menu != null and pause_menu.is_open() and handling != null:
 		pause_menu.handling_text = "Handling: %s" % HandlingMode.title(handling.mode)
 
@@ -329,10 +349,18 @@ func _input(event: InputEvent) -> void:
 	if pause_menu == null or not event.is_pressed() or event.is_echo():
 		return
 	if mode == RIDE:
-		if event.is_action(&"pause") and not _pad_combo(event) and not _foreign_menu_open() and not get_tree().paused:
+		if _pad_ride_combo(event):
+			get_viewport().set_input_as_handled()
+		elif event.is_action(&"pause") and not _pad_combo(event) and not _foreign_menu_open() and not get_tree().paused:
 			get_viewport().set_input_as_handled()
 			open_pause()
 		return
+	if mode == BUILDER and event is InputEventJoypadButton:
+		var button := (event as InputEventJoypadButton).button_index
+		if button == BUILDER_CLOSE_PAD and not Input.is_action_pressed(&"stunt_modifier"):
+			get_viewport().set_input_as_handled()
+			toggle_builder()
+			return
 	# Not riding: gameplay keys must not reach the scene underneath.
 	for action in BLOCKED:
 		if InputMap.has_action(action) and event.is_action(action):
@@ -357,8 +385,59 @@ func _unhandled_input(event: InputEvent) -> void:
 		get_viewport().set_input_as_handled()
 		toggle_drone()
 	elif event.is_action(&"spot_builder") and mode != DRONE:
+		if mode == BUILDER and event is InputEventJoypadButton:
+			return                               # the pad's X deletes while the builder is open; B / Start close it
 		get_viewport().set_input_as_handled()
 		toggle_builder()
+
+
+## Controller combinations while riding (InputDeviceManager.PAD_COMBOS): R3 + X
+## opens the map, R3 + B the garage. Each is sent on as the action the keyboard
+## uses, so whoever owns the action (RideMap, MapGameplay) handles it as usual.
+func _pad_ride_combo(event: InputEvent) -> bool:
+	if not (event is InputEventJoypadButton):
+		return false
+	var e := event as InputEventJoypadButton
+	if e.button_index == JOY_BUTTON_BACK and not Input.is_joy_button_pressed(e.device, JOY_BUTTON_RIGHT_STICK):
+		_long_dev = e.device                     # a long press is "back to spawn" (_poll_long_press)
+		_long_t = 0.0
+		return false                             # the press itself stays the bike reset
+	if not Input.is_joy_button_pressed(e.device, JOY_BUTTON_RIGHT_STICK) or get_tree().paused:
+		return false
+	for action: StringName in [&"toggle_map", &"open_garage"]:
+		var combo: Dictionary = InputHub.manager().PAD_COMBOS[action] if InputHub.manager() != null else {}
+		if int(combo.get("press", -1)) == e.button_index and InputMap.has_action(action):
+			if action == &"open_garage" and _foreign_menu_open():
+				return true
+			_send_action(action)
+			return true
+	return false
+
+
+func _send_action(action: StringName) -> void:
+	for pressed: bool in [true, false]:
+		var a := InputEventAction.new()
+		a.action = action
+		a.pressed = pressed
+		Input.parse_input_event(a)
+
+
+## View held for LONG_PRESS_S: back to the spawn point (the keyboard's
+## Backspace). Not during an event, where holding View ends the event.
+func _poll_long_press(delta: float) -> void:
+	if _long_dev < 0:
+		return
+	var director := EventDirector.find(get_tree())
+	if mode != RIDE or get_tree().paused or not Input.is_joy_button_pressed(_long_dev, JOY_BUTTON_BACK) \
+			or (director != null and director.is_active()):
+		_long_dev = -1
+		return
+	_long_t += delta
+	var mgr := InputHub.manager()
+	if _long_t >= (mgr.LONG_PRESS_S if mgr != null else 0.8):
+		_long_dev = -1
+		if InputMap.has_action(&"reset_to_spawn"):
+			_send_action(&"reset_to_spawn")
 
 
 # Pad face buttons mean something else while R1 / RB (tricks) or R3 (combos) is held.

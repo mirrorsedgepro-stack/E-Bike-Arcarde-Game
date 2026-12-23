@@ -418,6 +418,14 @@ func _run() -> void:
 	_verdict()
 
 
+static func _median_slope(samples: Array, key: String) -> float:
+	var slopes: Array = []
+	for i: int in samples.size():
+		for j: int in range(i + 1, samples.size()):
+			slopes.append((float(samples[j][key]) - float(samples[i][key])) / float(j - i))
+	return _median(slopes)
+
+
 static func _median(values: Array) -> float:
 	if values.is_empty():
 		return 0.0
@@ -438,6 +446,11 @@ func _verdict() -> void:
 		# leaving out the first (caches fill once).
 		var same: Array = []
 		var step := maxi(1, maps.size()) if mode == "switch" else 1
+		var distinct := {}
+		for m: String in maps:
+			distinct[m] = true
+		if distinct.size() == 1:
+			step = 1                      # the same map every time: every sample compares
 		var i := _loop_samples.size() - 1
 		while i >= 1:
 			same.push_front(_loop_samples[i])
@@ -449,15 +462,46 @@ func _verdict() -> void:
 			var per := {}
 			for key: String in ["rss_mib", "static_mib", "video_mib", "objects", "resources", "nodes", "orphans"]:
 				per[key] = snappedf((float(last[key]) - float(first[key])) / cycles, 0.01)
+			# Node and object counts of a living map move by +/- 100 with the NPCs in sight at
+			# the moment of the sample (10,377 - 10,577 nodes over seven loads of Oran Park, no
+			# trend): first-to-last of two or three samples is noise. Their growth is the
+			# median slope over all pairs of samples (Theil-Sen) instead.
+			for key: String in ["objects", "nodes", "orphans"]:
+				per[key] = snappedf(_median_slope(same, key), 0.01)
 			report["per_cycle"] = per
 			report["cycles_compared"] = int(cycles)
 			notes.append("per %s (same map, %d compared): rss %+.1f MiB, static %+.1f MiB, video %+.1f MiB, objects %+.0f, nodes %+.0f, orphans %+.0f; load %.1f s first, %.1f s last" % [
 					"round trip" if step > 1 else "loop", int(cycles), float(per.rss_mib), float(per.static_mib), float(per.video_mib), float(per.objects), float(per.nodes), float(per.orphans),
 					float(_loads[0]) if not _loads.is_empty() else 0.0, float(_loads[_loads.size() - 1]) if not _loads.is_empty() else 0.0])
+			# RSS is judged on the heaviest map of a switch run. The allocator keeps freed
+			# memory (glibc arenas do not shrink below their high-water mark), so after a
+			# big map the RSS of a small one creeps up to the big one's level without
+			# anything being held: Tokyo after Oran Park read +27 MiB per round trip while
+			# engine memory was flat and Oran Park's own samples grew by 8. Engine memory
+			# (exact) is compared on the last map as before and is checked first.
+			var rss_per := float(per.rss_mib)
+			if step > 1:
+				var heavy_mean := -1.0
+				for off: int in step:
+					var part: Array = []
+					var k := _loop_samples.size() - 1 - off
+					while k >= 1:
+						part.push_front(_loop_samples[k])
+						k -= step
+					if part.size() < 3:
+						continue
+					var mean := 0.0
+					for smp: Dictionary in part:
+						mean += float(smp.rss_mib) / part.size()
+					if mean > heavy_mean:
+						heavy_mean = mean
+						rss_per = (float(part[part.size() - 1].rss_mib) - float(part[0].rss_mib)) / float(part.size() - 1)
+				report["rss_mib_per_cycle_heaviest_map"] = snappedf(rss_per, 0.01)
+				notes.append("rss on the heaviest map %+.1f MiB per round trip" % rss_per)
 			if float(per.static_mib) > 8.0:
 				_failures.append("engine memory grows %.1f MiB per %s (RSS %+.1f MiB)" % [float(per.static_mib), "map round trip" if step > 1 else "loop", float(per.rss_mib)])
-			elif float(per.rss_mib) > 25.0:
-				_failures.append("RSS grows %.1f MiB per loop" % float(per.rss_mib))
+			elif rss_per > 25.0:
+				_failures.append("RSS grows %.1f MiB per loop" % rss_per)
 			if float(per.nodes) > 20.0:
 				_failures.append("node count grows %.0f per loop" % float(per.nodes))
 			if float(per.orphans) > 5.0:

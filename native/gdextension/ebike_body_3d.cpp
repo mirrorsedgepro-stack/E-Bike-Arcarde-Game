@@ -105,12 +105,15 @@ void visit_telemetry(const ebike::BikeTelemetry &t, F &f) {
     f("kerb_strike_speed", t.kerb_strike_speed);
     f("kerb_strike_side", t.kerb_strike_side);
     f("kerb_contact", t.kerb_contact);
+    f("hop_count", t.hop_count);
+    f("hop_strength", t.hop_strength);
+    f("manual_pull", t.manual_pull);
 }
 
 // Tripwire: a field added to the telemetry structs in api.hpp changes their
 // size and fails here until it is added to the visitors above (then update
 // the expected size). Keeps the Dictionary contract complete.
-static_assert(sizeof(ebike::WheelTelemetry) == 216 && sizeof(ebike::BikeTelemetry) == 776,
+static_assert(sizeof(ebike::WheelTelemetry) == 216 && sizeof(ebike::BikeTelemetry) == 800,
         "telemetry structs changed in api.hpp: update visit_wheel()/visit_telemetry() in ebike_body_3d.cpp");
 
 struct KeyCollector {
@@ -226,6 +229,7 @@ void EBikeBody3D::_integrate_forces(PhysicsDirectBodyState3D *p_state) {
         needs_reset_ = false;
         sim_->reset(chassis);
         events_primed_ = false;
+        ++reset_count_;
     }
 
     const double step = p_state->get_step();
@@ -596,6 +600,7 @@ void EBikeBody3D::_bind_methods() {
     ClassDB::bind_method(D_METHOD("is_crashed"), &EBikeBody3D::is_crashed);
     ClassDB::bind_method(D_METHOD("reset_bike", "transform"), &EBikeBody3D::reset_bike);
     ClassDB::bind_method(D_METHOD("clear_crash"), &EBikeBody3D::clear_crash);
+    ClassDB::bind_method(D_METHOD("get_reset_count"), &EBikeBody3D::get_reset_count);
     ClassDB::bind_method(D_METHOD("force_crash", "reason"), &EBikeBody3D::force_crash, DEFVAL(CRASH_FORCED));
     ClassDB::bind_method(D_METHOD("set_stance_offset", "offset"), &EBikeBody3D::set_stance_offset);
     ClassDB::bind_method(D_METHOD("get_stance_offset"), &EBikeBody3D::get_stance_offset);

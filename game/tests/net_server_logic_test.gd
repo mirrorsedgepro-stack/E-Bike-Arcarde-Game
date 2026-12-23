@@ -507,12 +507,75 @@ func _test_sanity() -> void:
 	t.eq(core.stat_violations, v0, "reset_bike teleport with the flag is fine")
 	t.near(s.gx, 5000.0, 0.02, "accepted")
 	now += 100
+	_state(1, 5007.0, 5000.0, Vector3.ZERO, P.BF_TELEPORT)
+	now += 100
+	_state(1, 5000.0, 5000.0, Vector3.ZERO, P.BF_TELEPORT)
+	t.eq(core.stat_violations, v0, "two more quick resets (R twice, an event restart) pass: bucket of 3")
+	now += 100
 	_state(1, -5000.0, -5000.0, Vector3.ZERO, P.BF_TELEPORT)
-	t.eq(core.stat_violations, v0 + 1, "a second teleport 100 ms later is not")
+	t.eq(core.stat_violations, v0 + 1, "the fourth flagged teleport inside a second is a violation (teleport_rate)")
+	t.eq(int(core.stat_violation_rules.get("sanity_teleport_rate", 0)), 1, "counted as sanity_teleport_rate")
+	t.near(s.gx, 5000.0, 0.02, "and it is dropped")
+	now += 100
+	_state(1, 5007.0, 5000.0)
+	t.eq(core.stat_violations, v0 + 2, "a 7 m reset WITHOUT the flag is still a violation")
+	now += 100
+	_state(1, 5004.0, 5000.0)
+	t.eq(core.stat_violations, v0 + 2, "4 m at rest is inside the slack")
+	_state(1, 5000.0, 5000.0)
 	now += 1100
 	_state(1, 5000.5, 5000.0, Vector3(1, 0, 0), P.BF_CRASHED)
 	_state(1, 5000.6, 5000.0, Vector3(1, 30, 0), P.BF_CRASHED)
-	t.eq(core.stat_violations, v0 + 1, "crash impulses are exempt from the acceleration bound")
+	t.eq(core.stat_violations, v0 + 2, "crash impulses are exempt from the acceleration bound")
+
+	t.begin("sanity: an honest client flags every step the server would object to")
+	# NetBikeSource.is_reposition against the server's two rules, over a sweep
+	# of speeds, send intervals and jump sizes (docs/NETWORK.md 6).
+	var slack := core.cfg.f("teleport_slack_m")
+	var max_accel := core.cfg.f("max_accel")
+	t.check(slack >= 2.0 * P.TELEPORT_FLAG_SLACK_M, "server slack %.1f m >= 2 x client slack %.1f m" % [slack, P.TELEPORT_FLAG_SLACK_M])
+	t.check(P.TELEPORT_FLAG_DV < max_accel * 0.05, "client flags a velocity step below the server's acceleration bound")
+	var missed := 0
+	var false_flags := 0
+	var cases := 0
+	for dt: float in [1.0 / 240.0, 1.0 / 60.0, 1.0 / 30.0, 0.05, 0.1, 0.25]:
+		for sp: float in [0.0, 1.0, 8.0, 20.0, 45.0, 90.0]:
+			for sp2: float in [0.0, 1.0, 8.0, 20.0, 45.0, 90.0]:
+				for jump: float in [0.0, 0.5, 1.9, 2.5, 5.9, 6.1, 7.9, 8.1, 30.0, 400.0]:
+					for dirn: Vector3 in [Vector3.RIGHT, Vector3.LEFT, Vector3.BACK, Vector3.UP]:
+						var pv := Vector3(sp, 0, 0)
+						var nv := Vector3(sp2, 0, 0)
+						var pos := pv * dt + dirn * jump       # ballistic step plus a jump
+						var dist := pos.length()
+						var server_objects := dist > maxf(sp, sp2) * dt * 1.5 + slack \
+								or (nv - pv).length() > max_accel * maxf(dt, 0.05)
+						var flagged := NetBikeSource.is_reposition(Vector3.ZERO, pv, pos, nv, dt)
+						cases += 1
+						if server_objects and not flagged:
+							missed += 1
+						# Real motion: no jump, and a speed change a bike can make in dt.
+						if jump == 0.0 and absf(sp2 - sp) <= 12.0 * dt + 0.001 and flagged:
+							false_flags += 1
+	t.eq(missed, 0, "no unflagged step trips the server (%d cases)" % cases)
+	t.eq(false_flags, 0, "plain riding is never flagged")
+	t.check(NetBikeSource.is_reposition(Vector3.ZERO, Vector3.ZERO, Vector3(2.5, 0, 0), Vector3.ZERO, 1.0 / 60.0), "a 2.5 m put-back at rest is flagged (it was not below 8 m)")
+	t.check(NetBikeSource.is_reposition(Vector3.ZERO, Vector3(20, 0, 0), Vector3(0, 0, 0), Vector3.ZERO, 1.0 / 60.0), "a reset in place from 72 km/h is flagged (velocity step)")
+	t.check(not NetBikeSource.is_reposition(Vector3.ZERO, Vector3(30, 0, 0), Vector3(0.1, 0, 0), Vector3(2, 0, 0), 1.0 / 60.0, true), "a crash that stops the bike dead is not")
+	# A stock config cannot make the server stricter than the client's flagging.
+	_make(["--npc-mode=off", "--teleport-slack-m=0.5"])
+	_join(1, "192.168.1.10", "Ana")
+	_state(1, 500.0, 500.0)
+	now += 16
+	v0 = core.stat_violations
+	_state(1, 501.9, 500.0)
+	t.eq(core.stat_violations, v0, "teleport_slack_m below 2 m is applied as 2 m")
+	_make(["--npc-mode=off"])
+	_join(1, "192.168.1.10", "Ana")
+	_join(2, "192.168.1.11", "Bo")
+	_state(1, 500.0, 500.0)
+	_state(2, 520.0, 500.0)
+	_tick(15)
+	s = core.session_of_player(1)
 
 	t.begin("sanity: a persistent offset is re-accepted as a teleport after 30 drops")
 	v0 = core.stat_violations

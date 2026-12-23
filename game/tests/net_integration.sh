@@ -15,6 +15,9 @@ set -u
 
 GAME_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 GODOT="${GODOT:-godot}"
+# Private saves and config; no rumble (scripts/lib/safe_env.sh).
+# shellcheck source=scripts/lib/safe_env.sh
+source "${GAME_DIR}/../scripts/lib/safe_env.sh"
 MODE="${1:-all}"
 OUT="${NET_TEST_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/ebike-net-test.XXXXXX")}"
 mkdir -p "${OUT}"
@@ -40,7 +43,7 @@ cleanup() {
         [[ -n "${p}" ]] && kill -0 "${p}" 2>/dev/null && kill -KILL "${p}" 2>/dev/null
     done
 }
-trap cleanup EXIT
+trap 'cleanup; ebike_safe_cleanup' EXIT
 trap 'echo "interrupted"; exit 130' INT TERM
 
 port_free() { ! ss -Hlnu 2>/dev/null | awk '{print $4}' | grep -q ":$1\$"; }

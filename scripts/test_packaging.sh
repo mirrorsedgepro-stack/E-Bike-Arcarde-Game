@@ -29,11 +29,13 @@
 # Prints "PACKAGING TEST: PASS" (exit 0) or the failed checks (exit 1). With
 # no package to test: "SKIP: ..." and exit 0.
 set -uo pipefail
-export EBIKE_NO_HAPTICS=1      # automated runs never rumble a connected controller (game/feedback/haptics_gate.gd)
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+# No rumble, private saves and config (scripts/lib/safe_env.sh).
+# shellcheck source=scripts/lib/safe_env.sh
+source "${ROOT}/scripts/lib/safe_env.sh"
 DIST="${EBIKE_DIST_DIR:-${ROOT}/build/dist}"
-WORK="${EBIKE_PACKAGE_TEST_DIR:-${ROOT}/build/package/test}"
+WORK="$(ebike_abs "${EBIKE_PACKAGE_TEST_DIR:-${ROOT}/build/package/test}")"
 FRAMES=300
 PACKAGES=()
 while [[ $# -gt 0 ]]; do
@@ -108,7 +110,7 @@ PY
 
 run_headless() {   # $1 = launcher folder, $2 = log, rest = game arguments
     local dir="$1" log="$2"; shift 2
-    XDG_DATA_HOME="${WORK}/xdg/data" XDG_CONFIG_HOME="${WORK}/xdg/config" XDG_CACHE_HOME="${WORK}/xdg/cache" \
+    ebike_run_in_home "${WORK}/xdg" \
         timeout 300 "${dir}/ebike-sim.sh" --headless --audio-driver Dummy --quit-after "${FRAMES}" -- \
         "$@" --no-first-run "--save-dir=${WORK}/saves" >"${log}" 2>&1
 }

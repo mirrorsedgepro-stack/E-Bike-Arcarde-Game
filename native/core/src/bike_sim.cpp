@@ -131,6 +131,45 @@ constexpr double kSpinRollAngle = 80.0 * kDeg; // lay-over at full side stick
 constexpr double kSpinRollK = 48.0, kSpinRollC = 11.0, kSpinRollAcc = 70.0;   // lay-over servo: 1/s^2, 1/s, rad/s^2 limit
 constexpr double kSpinGain = 9.0;              // 1/s rate servo
 constexpr double kSpinDeadzone = 0.25;         // stick below this commands nothing
+// bunny hop (rider's vertical DOF; see the rider body section)
+constexpr double kHopMinCrouch = 0.35;         // crouch input that arms a pop
+constexpr double kHopRelease = 0.75;           // x the held input: falling below this is letting go
+constexpr double kHopMinDepth = 0.12;          // share of the crouch range the body must have reached
+constexpr double kHopAccel = 34.0;             // m/s^2 the legs drive the rider up with at full strength
+constexpr double kHopSwitchY = 0.04;           // m above neutral where the push ends on a rigid bike ...
+constexpr double kHopReach = 0.14;             // ... plus up to this much as the bike sinks away into its suspension
+constexpr double kHopPull = 40.0;              // m/s^2 the rider then pulls the bike up with
+constexpr double kHopTuck = 0.55;              // share of the crouch range the bike is tucked up in flight
+constexpr double kHopLever = 0.0;              // share of the rider's fore / aft shift the pop acts at
+constexpr double kHopTrimP = 0.5, kHopTrimD = 0.25, kHopTrimMax = 0.18;   // m per rad, m per rad/s, m: hands / feet pressure trim
+constexpr double kHopEnglish = 0.35;           // share of the pitch body english left in a hop off the flat
+constexpr double kHopBigVy = 4.3, kHopBigTime = 0.9;   // m/s up at lift-off, s in the air: more than that is a real jump
+constexpr double kHopLevelP = 1.2, kHopLevelD = 0.20;   // rad per rad, rad per rad/s of that levelling
+constexpr double kHopPumpLo = 0.04, kHopPumpHi = 0.10;   // rad the ground falls away between the wheels (a crest) over which the pop turns into a pump
+constexpr double kHopTop = 0.30;               // m the rider's upper end stop is moved to during a hop
+constexpr double kHopFadeLo = 0.8, kHopFadeHi = 1.6, kHopFade = 0.20;   // s held: strength lost to a long static crouch
+constexpr double kHopArcade = 0.45;            // extra leg drive at hop_assist 1 ...
+constexpr double kHopArcadeMass = 110.0;       // ... and x (total mass / this) above it (heavy bikes hop too)
+// front tyre at its side-force limit: the rider eases the lean (see the balance controller)
+constexpr double kFrontEase = 0.85;            // share of mu x load in side force where that starts
+constexpr double kFrontEaseRate = 10.0;        // 1/s of lean limit given up per unit over it
+constexpr double kFrontEaseBack = 0.12;        // 1/s it comes back
+constexpr double kFrontEaseMin = 0.45;
+// manual / wheelie pull (rider's fore-aft throw; see the rider body section)
+constexpr double kPullGain = 4.4;              // N m s of nose-up impulse per kg m of rider thrown back
+constexpr double kSitUpThrottle = 0.25;        // throttle (smoothed) at which that is fully in (none with the throttle shut)
+constexpr double kSitUpRise = 0.08, kSitUpFall = 0.25;   // s: how fast that throttle memory follows the grip up / down
+constexpr double kSitUp = 1.0;                 // share of the aft shift the rider gives back between the two balance points
+constexpr double kPullAskLo = 0.05, kPullAskHi = 0.30;   // weight-back input over which the pull comes in
+constexpr double kPullFadeLo = 0.30, kPullFadeHi = 0.80;   // x the balance pitch (plus rate lead) over which the pull fades out
+constexpr double kPullRateLead = 0.35;         // s of pitch rate in that
+constexpr double kReflexUp = 2.5, kReflexDown = 1.0;   // 1/s pitch-rate damping of the rider in a wheelie (nose rising / dropping)
+constexpr double kReflexLo = 0.6, kReflexHi = 1.1;   // x the weight-back balance pitch: where that reflex comes in
+// arcade wheelie lift / hold (AssistSpec::manual_assist)
+constexpr double kHoldMinPitch = 33.0 * kDeg;  // the assisted wheelie is held at least this high (it has to pay)
+constexpr double kHoldBelow = 2.5 * kDeg;      // the servo's target sits this far under the limiter's point
+constexpr double kHoldK = 22.0, kHoldC = 7.5;  // 1/s^2, 1/s pitch servo
+constexpr double kHoldAccUp = 9.0, kHoldAccDown = 14.0;   // rad/s^2 limits
 // kerbs and other square steps (see the wheel loop)
 constexpr double kKerbMaxStep = 0.60;          // x wheel radius: taller than this is a wall
 constexpr double kKerbProbeH = 0.055;          // m above the tyre's lowest point the probes run at
@@ -267,6 +306,20 @@ struct BikeSim::Impl {
     double lift_cut = 0;             // telemetry: torque fraction cut by the map's lift control
     double downed_time = 0;          // s lying near the ground past the crash angles
     int kerb_strike_count = 0;       // monotonic
+    // bunny hop
+    double crouch_peak = 0;          // highest crouch input of the preload under way
+    double crouch_hold = 0;          // s it has been held
+    double crouch_depth = 0;         // deepest the body got during it, 0..1 of the crouch range
+    int hop_phase = 0;               // 0 none, 1 push, 2 pull, 3 flight (tucked)
+    double hop_time = 0;             // s since the pop
+    double hop_gain = 0;             // 0..1 strength of the hop under way
+    double hop_pull = 1.0;           // share of the pop left (over a crest it is a pump)
+    double lean_ease = 1.0;          // share of the lean limit the rider uses (front tyre at its limit: less)
+    double situp_thr = 0.0;          // throttle memory of the wheelie posture (see kSitUp)
+    bool hop_flew = false;           // both wheels have left the ground in this hop
+    bool hop_big = false;            // ... with more upward speed than a hop off the flat gives (a lip)
+    int hop_count = 0;               // monotonic
+    double pull_torque = 0;          // telemetry: the rider's manual pull, N m
     Vec3 acc_f;                      // low-passed chassis linear acceleration (world)
     PowertrainState pt;
     PowertrainOut pt_out;
@@ -362,6 +415,9 @@ void BikeSim::Impl::reset_state() {
     rider_off = rider_vel = acc_f = Vec3{};
     eng = eng_vel = Vec3{};
     tuck = 0; lift_cut = 0; downed_time = 0;
+    crouch_peak = crouch_hold = crouch_depth = 0;
+    hop_phase = 0; hop_time = 0; hop_gain = 0; hop_flew = false; hop_big = false; situp_thr = 0; lean_ease = 1.0; hop_pull = 1.0;
+    pull_torque = 0;
     pt = PowertrainState{};
     pt.motor_temp = pt.ctrl_temp = cfg.ambient_temp;
     pt.v_batt = pack_open_circuit_voltage(spec.power, pt.soc);
@@ -386,6 +442,7 @@ void BikeSim::Impl::reset_state() {
     tel.bottom_out_count = bottom_out_count;
     tel.crash_count = crash_count;
     tel.kerb_strike_count = kerb_strike_count;
+    tel.hop_count = hop_count;
     tel.battery_voltage = pt.v_batt;
     tel.motor_temp = tel.ctrl_temp = cfg.ambient_temp;
     for (int i = 0; i < 2; ++i) {
@@ -418,6 +475,40 @@ void BikeSim::Impl::substep(double dt, const BikeInput& in_raw, const IGroundQue
     if (!finite3(in.stance_offset)) in.stance_offset = Vec3{};
     if (crashed) in.throttle = 0;
 
+    // ---- bunny hop: preload bookkeeping and the pop -------------------------
+    // Holding the crouch is the preload; letting go of it with a wheel on the
+    // ground starts the pop (carried out in the rider body section below).
+    {
+        const double depth_now = clampd(-rider_off.y / std::max(s.rider.shift_vert, 1e-3), 0.0, 1.0);
+        if (in.crouch > 0.3) {
+            crouch_hold += dt;
+            crouch_peak = std::max(crouch_peak, in.crouch);
+            crouch_depth = std::max(crouch_depth, depth_now);
+        }
+        if (crouch_peak >= kHopMinCrouch && in.crouch < kHopRelease * crouch_peak) {
+            if (hop_phase == 0 && !crashed && (w[0].grounded || w[1].grounded) && crouch_depth >= kHopMinDepth &&
+                in.feet_off < 0.5) {
+                const double ha = clampd(s.assist.hop_assist, 0.0, 1.0);
+                const double tired = kHopFade * smoothstep(kHopFadeLo, kHopFadeHi, crouch_hold) * (1.0 - ha);
+                hop_gain = (0.3 + 0.7 * crouch_depth) * (1.0 - tired);
+                hop_phase = 1;
+                hop_time = 0;
+                hop_flew = false;
+                hop_big = false;
+                hop_pull = 1.0;
+                ++hop_count;
+                tel.hop_strength = hop_gain;
+            }
+            crouch_peak = crouch_hold = crouch_depth = 0;
+        } else if (in.crouch <= 0.3 && crouch_peak < kHopMinCrouch) {
+            crouch_peak = crouch_hold = crouch_depth = 0;
+        }
+        if (hop_phase != 0) {
+            hop_time += dt;
+            if (crashed) hop_phase = 0;
+        }
+    }
+
     // ---- frames -------------------------------------------------------------
     const Quat q = cs.rot;
     const Vec3 right = qrot(q, {1, 0, 0});
@@ -440,18 +531,24 @@ void BikeSim::Impl::substep(double dt, const BikeInput& in_raw, const IGroundQue
 
     Vec3 F = Y * (-d.M * grav);
     Vec3 T{};
+    Vec3 hop_leg{};                      // the rider's leg force on the bike while popping (along `up`)
 
     // ---- powertrain ---------------------------------------------------------
     double throttle = in.throttle;
     double assist_rear_brake = 0;
+    double hold_pitch = d.balance_pitch;      // where the assisted wheelie is held (limiter + hold servo)
     if (s.assist.wheelie_assist > 0 && w[1].grounded) {
         // optional wheelie limiter: fade torque towards the balance point...
         const double lead = pitch + 0.25 * pitch_rate;
         const double wa = clampd(s.assist.wheelie_assist, 0, 1);
         // With lift control on (arcade) the wheelie is asked for by leaning
         // back, which moves the real balance point down: hold it lower.
-        const double bp = d.balance_pitch
+        double bp = d.balance_pitch
                 - 0.34 * clampd(s.assist.wheelie_control, 0, 1) * clampd(-in.body_fore, 0.0, 1.0);
+        // (v4) with the lift / hold servo the wheelie is held where it pays,
+        // also on a short tall bike whose balance point is lower than that
+        if (s.assist.manual_assist > 0) bp = std::max(bp, lerp(bp, kHoldMinPitch, clampd(s.assist.manual_assist, 0, 1)));
+        hold_pitch = bp;
         throttle *= 1.0 - wa * smoothstep(bp - 0.40, bp + 0.05, lead);
         // ...and cover the rear brake past it (v2): closed-throttle regen used
         // to bring the front down, but a full pack gives no regen.
@@ -980,7 +1077,20 @@ void BikeSim::Impl::substep(double dt, const BikeInput& in_raw, const IGroundQue
         // leaning the bike that much the other way: straight-line riding stays
         // straight and leg-out cornering does not eat into the grip margin.
         const double leg_ang = std::atan2(s.rider.mass * kLegShiftLat * in.leg_out, d.M * std::max(geo.com_height, 0.2));
-        const double want = in.steer * std::min(max_lean, std::min(lean_grip, lean_speed)) - kLegLeanTrim * leg_ang;
+        // The front tyre is the one that must not let go: when it is asked for
+        // more side force than it has (a tight turn held at walking-to-town
+        // pace does that well inside the lean the grip estimate allows), the
+        // rider stands the bike up a little until it bites again. Not while
+        // the front brake is doing the asking, and not in a slide.
+        {
+            const WheelTelemetry& f = tel.wheel[0];
+            const bool sliding = std::fabs(in.leg_out) > 0.1 || rear_loose > 0.3;   // a drift is the rider's own doing
+            const double use = f.grounded && in.front_brake < 0.2 && !crashed && !sliding
+                                   ? std::fabs(f.lat_force) / std::max(mu_est * f.load, 1.0) : 0.0;
+            if (use > kFrontEase) lean_ease = std::max(kFrontEaseMin, lean_ease - kFrontEaseRate * (use - kFrontEase) * dt);
+            else lean_ease = std::min(1.0, lean_ease + kFrontEaseBack * dt);
+        }
+        const double want = in.steer * lean_ease * std::min(max_lean, std::min(lean_grip, lean_speed)) - kLegLeanTrim * leg_ang;
         const double slew = 2.2 * dt;                                   // rad/s target slew
         lean_target += clampd(want - lean_target, -slew, slew);
         const double blend = smoothstep(1.5, 4.0, av);
@@ -1169,6 +1279,11 @@ void BikeSim::Impl::substep(double dt, const BikeInput& in_raw, const IGroundQue
     tel.tail_scrape_speed = tail_contact ? tail_scrape : 0.0;
     tel.tail_surface = tail_surface;
 
+    // A hop that did not leave a lip: short, low flight (see the air controls).
+    if (hop_phase != 0 && !hop_flew && !w[0].grounded && !w[1].grounded && unloaded_time > kAirDebounce)
+        hop_big = v.y > kHopBigVy;
+    const bool hop_small = hop_phase == 3 && !hop_big && unloaded_time < kHopBigTime;
+
     // ---- rider body ---------------------------------------------------------
     // Lateral / fore-aft shift: prescribed 2nd-order servo towards the stick.
     // Vertical: the same servo, but the legs are compliant - the rider mass is
@@ -1187,7 +1302,26 @@ void BikeSim::Impl::substep(double dt, const BikeInput& in_raw, const IGroundQue
         // In the air the fore / aft stick is body english (pull the bike up /
         // push it down, below), not a weight shift: sliding back on a bike
         // that hangs in the air would only rotate it the wrong way.
-        if (unloaded_time > kAirDebounce && !crashed) target.z *= kAirShiftFore;
+        // (not in the short flight of a bunny hop: the rider stays where they
+        // were when they popped; sliding forward would tip the bike back)
+        if (unloaded_time > kAirDebounce && !crashed && hop_phase == 0) target.z *= kAirShiftFore;
+        // In a wheelie the rider balances with the body: hanging right off the
+        // back is how the front comes up, and as the bike rises from the
+        // balance point of that posture towards the one of the neutral
+        // posture the rider sits back up, so a held "weight back" does not
+        // by itself carry the bike over (enough power still does).
+        situp_thr += (in.throttle - situp_thr) * std::min(1.0, dt / (in.throttle > situp_thr ? kSitUpRise : kSitUpFall));
+        if (w[1].grounded && !w[0].grounded && target.z > 0 && !crashed) {
+            const Vec3& gn = tel.wheel[1].contact_normal;
+            const double slope = std::atan2(-dot(gn, head), std::max(gn.y, 0.2));
+            const double x0 = geo.wheelbase * (1.0 - clampd(geo.com_rear_bias, 0.05, 0.95));
+            const double y0 = std::max(geo.com_height - s.wheel[1].radius, 0.05);
+            const double bp_back = std::atan2(std::max(x0 - r.mass / d.M * r.shift_aft, 0.0), y0);
+            // (under power only, and for a moment after: with the throttle shut
+            // for good - a manual - the weight stays where the rider put it
+            // and the rear brake does the work)
+            target.z *= 1.0 - kSitUp * smoothstep(0.0, kSitUpThrottle, situp_thr) * smoothstep(bp_back, d.balance_pitch, pitch - slope + 0.10 * pitch_rate);
+        }
         target.y = -in.crouch * r.shift_vert * a_vert;
         // leg out: the leg's mass moves the CoM a little to the inside-front
         target.x += in.leg_out * kLegShiftLat;
@@ -1201,11 +1335,48 @@ void BikeSim::Impl::substep(double dt, const BikeInput& in_raw, const IGroundQue
         const double wy = kRiderLegFreq * wn;
         // legs off the pegs do not damp the landing: the rider bounces on the seat
         const double zeta_leg = zeta * (1.0 - kFeetOffLegDamp * in.feet_off);
+        // Bunny hop, flight phase: the rider has pulled the bike up under the
+        // body and keeps it tucked until it lands (legs then give again).
+        if (hop_phase == 3) target.y = std::min(target.y, -kHopTuck * hop_gain * r.shift_vert * a_vert);
         double sy = wy * wy * (target.y - rider_off.y) - 2.0 * zeta_leg * wy * rider_vel.y;
-        const double lo = -r.shift_vert - 0.01, hi = 0.3 * r.shift_vert + 0.01;
+        const double lo = -r.shift_vert - 0.01;
+        const double hi = hop_phase != 0 ? kHopTop : 0.3 * r.shift_vert + 0.01;
         const double ws_ = 30.0;
         if (rider_off.y < lo) sy += ws_ * ws_ * (lo - rider_off.y) - 2.0 * ws_ * std::min(rider_vel.y, 0.0);
         if (rider_off.y > hi) sy += ws_ * ws_ * (hi - rider_off.y) - 2.0 * ws_ * std::max(rider_vel.y, 0.0);
+        // Bunny hop, push and pull. `sy` is the acceleration the legs give the
+        // rider (beyond carrying the weight); the same force presses the bike
+        // down. Push: the legs drive the rider up until they are straight -
+        // the bike is pressed into its suspension and tyres and the ground
+        // pushes back (that impulse is the whole hop). Pull: the rider, now
+        // moving up, hauls the bike after them until the two move together.
+        if (hop_phase == 1) {
+            const double ha = clampd(s.assist.hop_assist, 0.0, 1.0);
+            const double boost = (1.0 + kHopArcade * ha) * lerp(1.0, std::max(1.0, d.M / kHopArcadeMass), ha);
+            // Going over a crest (the ground under the front wheel already
+            // falls away from the ground under the rear) the same move is a
+            // pump: the rider stands up into the back side and stays on the
+            // ground - no leg drive, no pull.
+            if (w[0].grounded && w[1].grounded) {
+                const Vec3 &gf = tel.wheel[0].contact_normal, &gr = tel.wheel[1].contact_normal;
+                const double crest = std::atan2(dot(gf, head), std::max(gf.y, 0.2)) - std::atan2(dot(gr, head), std::max(gr.y, 0.2));
+                hop_pull = std::min(hop_pull, 1.0 - smoothstep(kHopPumpLo, kHopPumpHi, crest));
+            }
+            sy = kHopAccel * hop_gain * boost * a_vert * hop_pull;
+            // the legs follow a bike that sinks into its travel under the push
+            double sink = 0;
+            for (int i = 0; i < 2; ++i)
+                sink += d.fz0[i] / std::max(d.fz0[0] + d.fz0[1], 1.0) * std::max(w[i].x - d.xs[i], 0.0) * -d.d_b[i].y;
+            if (rider_off.y >= kHopSwitchY + std::min(sink, kHopReach) || hop_time > 0.35) hop_phase = hop_pull < 0.05 ? 0 : 2;
+        } else if (hop_phase == 2) {
+            sy = -kHopPull * hop_pull;
+            if (rider_vel.y <= 0 || hop_time > 0.50) hop_phase = 3;
+        }
+        if (hop_phase != 0) {
+            const bool off_ground = !w[0].grounded && !w[1].grounded;
+            if (off_ground && unloaded_time > kAirDebounce) hop_flew = true;
+            if (hop_phase == 3 && ((hop_flew && !off_ground) || (!hop_flew && hop_time > 0.60))) hop_phase = 0;
+        }
         const double kc = kRiderLegCoupling;
         const double m_eff = std::max(d.M - kc * r.mass, 0.2 * d.M);
         const double g_term = kc * grav * (up.y - 1.0);
@@ -1224,8 +1395,21 @@ void BikeSim::Impl::substep(double dt, const BikeInput& in_raw, const IGroundQue
         // (b) reaction of accelerating the rider relative to the bike
         const Vec3 acc_w = right * rider_acc.x + up * rider_acc.y - fwd * rider_acc.z;
         const Vec3 Fr = acc_w * (-r.mass);
-        const Vec3 pos_b = d.rider_b + rider_off;
+        Vec3 pos_b = d.rider_b + rider_off;
+        // popping, the rider drives through both feet and both hands: the
+        // push goes through the middle of the bike (weight held back or
+        // forward still tips it: front or rear wheel first)
+        // ... and shifts the pressure between hands and feet to keep the
+        // bike from tipping while it leaves the ground.
+        if (hop_phase == 1 || hop_phase == 2) {
+            const double trim = clampd(kHopTrimP * pitch + kHopTrimD * pitch_rate, -kHopTrimMax, kHopTrimMax);
+            pos_b.z = kHopLever * rider_off.z + (hop_phase == 1 ? -trim : trim);
+        }
         const Vec3 pos_w = right * pos_b.x + up * pos_b.y - fwd * pos_b.z;
+        // (while popping, the rider's vertical load on the bike is this leg
+        // force and nothing else: what it does to the bike is kept out of the
+        // acceleration the off-centre weight term (a) works with)
+        if (hop_phase == 1 || hop_phase == 2) hop_leg = up * dot(Fr, up);
         F += Fr;
         T += cross(pos_w, Fr) * air_scale;
 
@@ -1242,6 +1426,11 @@ void BikeSim::Impl::substep(double dt, const BikeInput& in_raw, const IGroundQue
                 const double hold = (1.0 - kEngFeetOff * in.feet_off) * (1.0 - kEngHandsOff * in.hands_off);
                 tgt = {in.body_fore * kEngPitchMax * hold, in.steer * kEngYawMax * hold * (1.0 - in.hands_off),
                        in.body_lat * kEngRollMax * hold};
+                // a hop off the flat is too short to throw the bike about: the
+                // rider keeps it under them
+                // (and uses the same body english to bring it down level)
+                if (hop_small)
+                    tgt.x = clampd(tgt.x * kHopEnglish + kHopLevelP * pitch + kHopLevelD * pitch_rate, -kEngPitchMax, kEngPitchMax);
             }
             const double we = std::max(kEngFreq * wn, 0.5);
             const double den_e = 1.0 + dt * 2.0 * we + dt * dt * we * we;          // critically damped, implicit
@@ -1258,6 +1447,62 @@ void BikeSim::Impl::substep(double dt, const BikeInput& in_raw, const IGroundQue
             }
         }
     }
+    // ---- manual / wheelie pull, arcade lift / hold -------------------------
+    // The pull: a rider throwing the weight back hangs off the bars and drives
+    // the pegs forward; with the rear tyre on the ground that turns the bike
+    // about the rear contact. Lumped as a nose-up angular impulse
+    // proportional to the distance the rider's mass moved back, fading out
+    // before the balance point for the present weight shift (it brings the
+    // front up towards it, never past it).
+    pull_torque = 0;
+    if (w[1].grounded && !crashed) {
+        const Vec3& gn = tel.wheel[1].contact_normal;
+        const double slope = std::atan2(-dot(gn, head), std::max(gn.y, 0.2));
+        const double x_ahead = geo.wheelbase * (1.0 - clampd(geo.com_rear_bias, 0.05, 0.95)) - s.rider.mass / d.M * rider_off.z;
+        const double y_above = std::max(geo.com_height - s.wheel[1].radius, 0.05);
+        const double bp_now = std::atan2(std::max(x_ahead, 0.0), y_above);
+        if (rider_vel.z > 0) {
+            const double grip_ = (1.0 - kFeetOffFore * in.feet_off) * (1.0 - in.hands_off);
+            const double lead = pitch - slope + kPullRateLead * pitch_rate;
+            const double gate = 1.0 - smoothstep(kPullFadeLo * bp_now, kPullFadeHi * bp_now, lead);
+            // (only the throw the rider asked for: the body also settles back
+            // under drive, and that must not lighten the front tyre in a turn)
+            const double asked = smoothstep(kPullAskLo, kPullAskHi, -in.body_fore);
+            pull_torque = kPullGain * s.rider.mass * rider_vel.z * grip_ * gate * asked;
+            T += right * pull_torque;
+        }
+        // Wheelie reflex: with the front wheel up the rider works against the
+        // bike's rotation (arms and hips give as it comes up, brace as it
+        // drops): pitch-rate damping about the rear contact, stronger against
+        // going over than against coming down. It holds nothing - a pinned
+        // throttle still loops the bike - but the balance point is slow enough
+        // to be ridden. Scaled by `balance` like the roll hold.
+        if (!w[0].grounded) {
+            const double Ic = d.I.x + d.M * (x_ahead * x_ahead + y_above * y_above);
+            const double c = pitch_rate > 0 ? kReflexUp : kReflexDown;
+            // (getting the front up is not resisted: it comes in towards the
+            // balance point of the weight-back posture)
+            const double bp_back = std::atan2(std::max(x_ahead + s.rider.mass / d.M * (rider_off.z - s.rider.shift_aft), 0.0), y_above);
+            const double high = smoothstep(kReflexLo * bp_back, kReflexHi * bp_back, pitch - slope);
+            T += right * (-c * high * std::min(bal, 1.0) * (1.0 - 0.5 * in.hands_off) * Ic * pitch_rate);
+        }
+        // Arcade lift / hold (assist, NOT physics): a pitch servo towards the
+        // hold angle while the rider leans back with the throttle open.
+        if (s.assist.manual_assist > 0) {
+            const double ma = clampd(s.assist.manual_assist, 0.0, 1.0);
+            const double ask = smoothstep(0.25, 0.75, -in.body_fore);
+            const double target = hold_pitch - kHoldBelow;
+            const double alpha = clampd(kHoldK * (target - (pitch - slope)) - kHoldC * pitch_rate, -kHoldAccDown, kHoldAccUp);
+            // lifting needs the rider to ask for it; holding the bike back
+            // from going over is always there
+            const double on = alpha > 0 ? ma * ask * smoothstep(0.05, 0.35, in.throttle) * smoothstep(0.8, 2.5, std::fabs(vfwd))
+                                        : ma * smoothstep(target - 0.10, target, pitch - slope);
+            // about the rear contact: the inertia that torque has to turn
+            const double Ic = d.I.x + d.M * (x_ahead * x_ahead + y_above * y_above);
+            T += right * (Ic * alpha * on);
+        }
+    }
+
     // Arcade direct air rotation (assist layer, NOT momentum conserving): the
     // sticks command rotation rates / a lay-over angle.
     bool spin_cmd = false;
@@ -1265,7 +1510,8 @@ void BikeSim::Impl::substep(double dt, const BikeInput& in_raw, const IGroundQue
     if (s.assist.air_spin > 0 && !crashed && !w[0].grounded && !w[1].grounded && unloaded_time > kAirDebounce) {
         const double g_ = clampd(s.assist.air_spin, 0, 1);
         auto dz = [](double x) { return std::fabs(x) <= kSpinDeadzone ? 0.0 : sgn(x) * (std::fabs(x) - kSpinDeadzone) / (1.0 - kSpinDeadzone); };
-        const double cf = dz(in.body_fore), cy = dz(in.steer), cl = dz(in.body_lat);
+        // (no flips out of a hop off the flat: there is not the air for one)
+        const double cf = hop_small ? 0.0 : dz(in.body_fore), cy = dz(in.steer), cl = dz(in.body_lat);
         const Vec3 wb = qrot_inv(q, om);                     // body rates: x pitch(+up), y yaw(+left), z roll(+left)
         Vec3 alpha_b{};
         if (cf != 0) { alpha_b.x = clampd(kSpinGain * (-cf * kSpinPitchRate - wb.x), -45.0, 45.0); spin_cmd = spin_pitch = true; }
@@ -1293,7 +1539,7 @@ void BikeSim::Impl::substep(double dt, const BikeInput& in_raw, const IGroundQue
         // flight path, a touch nose-up so the rear wheel lands first, roll to
         // zero. Applied as an angular acceleration (T = I * alpha).
         const double hold = clampd(s.assist.air_stability, 0, 1)
-                * (1.0 - clampd(std::max(std::fabs(in.body_fore), std::fabs(in.body_lat)), 0.0, 1.0))
+                * (1.0 - clampd(std::max(hop_small ? 0.0 : std::fabs(in.body_fore), std::fabs(in.body_lat)), 0.0, 1.0))
                 * ((spin_pitch || spin_roll) ? 0.0 : 1.0);
         if (hold > 0) {
             const double vh = std::sqrt(v.x * v.x + v.z * v.z);
@@ -1317,7 +1563,7 @@ void BikeSim::Impl::substep(double dt, const BikeInput& in_raw, const IGroundQue
 
     // ---- integrate chassis --------------------------------------------------
     const Vec3 acc = F * (1.0 / d.M);
-    acc_f += (acc - acc_f) * std::min(1.0, dt / 0.02);
+    acc_f += ((F - hop_leg) * (1.0 / d.M) - acc_f) * std::min(1.0, dt / 0.02);
     cs.lin_vel = v + acc * dt;
     {
         const Vec3 wb = qrot_inv(q, om);
@@ -1412,6 +1658,8 @@ void BikeSim::Impl::substep(double dt, const BikeInput& in_raw, const IGroundQue
     tel.rider_english = eng;
     tel.tuck = tuck;
     tel.lift_control = lift_cut;
+    tel.hop_count = hop_count;
+    tel.manual_pull = pull_torque;
 }
 
 // ============================================================================

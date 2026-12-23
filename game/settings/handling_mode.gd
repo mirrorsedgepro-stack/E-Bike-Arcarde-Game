@@ -13,7 +13,9 @@ extends RefCounted
 ##              air, flight levelling, and direct air rotation (air_spin: body
 ##              stick back / forward flips, bars spin, side stick lays the bike
 ##              over - not momentum conserving); a lower lean cap and a wider
-##              grip margin.
+##              grip margin; a stronger, more forgiving bunny hop (hop_assist)
+##              and a wheelie that every bike can pull and that is held for
+##              you (manual_assist: lean back and give it throttle).
 ## In Realistic the air is physics only: what the lip gave, the wheels'
 ## angular momentum (throttle = nose up, brakes = nose down), the rider's body
 ## english (limited, momentum conserving) and the tuck (crouch).
@@ -52,6 +54,8 @@ const PRESETS: Array[Dictionary] = [
 		"wheelie_control": 0.0,
 		"air_stability": 0.0,
 		"air_spin": 0.0,
+		"hop_assist": 0.0,
+		"manual_assist": 0.0,
 	},
 	{   # Arcade
 		"balance": 1.6,
@@ -63,6 +67,8 @@ const PRESETS: Array[Dictionary] = [
 		"wheelie_control": 1.0,
 		"air_stability": 1.0,
 		"air_spin": 1.0,
+		"hop_assist": 1.0,
+		"manual_assist": 1.0,
 	},
 ]
 

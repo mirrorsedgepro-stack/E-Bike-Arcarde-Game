@@ -519,6 +519,14 @@ func _test_slots() -> void:
 	await _joy(JOY_BUTTON_A)
 	await _frames(2)
 	_check(_save.slot == 2 and not sp.is_open(), "A makes slot 2 the active slot and closes the picker")
+	# The first-run choice (Arcade, above) is the player's default: a slot without a
+	# choice of its own rides in it, whichever slot is picked after the first run.
+	_check(str(_gs.get_value("default_handling")) == "arcade", "the first-run choice is kept as the default ('%s')" % str(_gs.get_value("default_handling")))
+	_check(_gs.handling() == HandlingMode.ARCADE and HandlingMode.load_saved(_save) == HandlingMode.ARCADE,
+			"slot 2 rides in the first-run choice (mode %d)" % _gs.handling())
+	_check(str(_save.slot_summary(2).status) == "empty", "...without being written to disk for it (status '%s')" % str(_save.slot_summary(2).status))
+	var unridden := SlotPicker.summary_text({"status": "ok", "level": 1, "cash": 500, "bikes": 1, "play_time_s": 0, "handling": "arcade"})
+	_check(unridden.contains("Not ridden yet") and not unridden.contains("Ridden not"), "an unridden slot's card reads well ('%s')" % unridden.replace("\n", " | "))
 	_check((home.buttons["slots"] as Button).text == "Save slot 2" and home._slot_label.text.contains("SLOT 2"), "home shows slot 2 ('%s')" % home._slot_label.text)
 	_check(int(root.get_node(^"/root/Wallet").cash) == 500, "the wallet is the new rider's (%d)" % int(root.get_node(^"/root/Wallet").cash))
 	# Empty slot 1 from slot 2.
@@ -862,6 +870,195 @@ func _test_venue_keys() -> void:
 	await _frames(3)
 
 
+class FakeScorer extends Node:
+	## What StuntHud reads, frozen in the middle of a long combo.
+	signal stunt_scored(id: StringName, points: int, detail: Dictionary)
+	signal combo_banked(cash: int, score: int, multiplier: float)
+	signal combo_lost(score: int, reason: StringName)
+	var detector: StuntDetector = null
+
+	func get_state() -> Dictionary:
+		return {"combo_active": true, "combo_score": 12480, "multiplier": 3.5, "active": [StuntTable.WHEELIE],
+			"combo_time_left": 1.6, "combo_grace": 2.5, "freshness": 0.65, "pending_xp": 43680, "pending_cash": 1310, "mode_tag": "[SIM]"}
+
+
+func _joy_hold(button: JoyButton, down: bool) -> void:
+	var e := InputEventJoypadButton.new()
+	e.button_index = button
+	e.pressed = down
+	await _send(e)
+
+
+## Lowest alpha of the registered ride HUD parts (0 = hidden by HudZones.cover).
+func _hud_alpha() -> float:
+	var a := 1.0
+	var n := 0
+	for node: Node in get_nodes_in_group(HudZones.GROUP):
+		if node is CanvasItem and node != null:
+			n += 1
+			a = minf(a, (node as CanvasItem).modulate.a) if n > 1 else (node as CanvasItem).modulate.a
+	return a if n > 0 else -1.0
+
+
+func _no_overlap(a: Rect2, b: Rect2, what: String) -> void:
+	_check(not a.intersects(b), "%s overlap: %s and %s" % [what, a, b])
+
+
+## The ride HUD's zones (HudZones) at their fullest: a long combo under a full
+## scoreboard, the venue lap panel, the event prompt, then the garage and the
+## pad controls on top of the ride. Checks the rectangles and takes the shots.
+func _hud_zone_shots(gameplay: Node, session: MapSession, ride_controls: RideControls, ride_map: RideMap) -> void:
+	var vp := root.get_visible_rect().size
+	var stunt_hud: StuntHud = gameplay.get(&"stunt_hud")
+	var scoreboard: ScoreboardHud = gameplay.get(&"scoreboard")
+	_check(stunt_hud != null and stunt_hud.size.is_equal_approx(vp), "the stunt HUD fills the screen (%s of %s)" % [stunt_hud.size if stunt_hud != null else Vector2.ZERO, vp])
+	if stunt_hud == null or scoreboard == null:
+		return
+	var mini := Rect2(vp.x - HudZones.MINIMAP_RIGHT - HudZones.MINIMAP_SIZE, vp.y - HudZones.MINIMAP_BOTTOM - HudZones.MINIMAP_SIZE, HudZones.MINIMAP_SIZE, HudZones.MINIMAP_SIZE)
+	if ride_map != null:
+		_check(ride_map._mini.get_global_rect().is_equal_approx(mini), "the minimap is where HudZones says (%s)" % ride_map._mini.get_global_rect())
+	# A long combo: live trick, freshness, three feed lines, score, pot, timer.
+	var real_scorer: Node = stunt_hud._scorer
+	var fake := FakeScorer.new()
+	root.add_child(fake)
+	stunt_hud.set_scorer(fake)
+	for line: String in ["WHEELIE  +1,240 XP  risk x1.25", "MANUAL  +860 XP  stale x0.65", "50-50 GRIND  +2,310 XP  bike x1.10"]:
+		stunt_hud._push_feed(line)
+	var title_before := RiderProgression.instance().active_title
+	RiderProgression.instance().active_title = "Street Regular"
+	stunt_hud._refresh_progression()
+	await _frames(20)
+	var board := func() -> Rect2: return Rect2(vp.x - ScoreboardHud.RIGHT - ScoreboardHud.WIDTH, ScoreboardHud.TOP, ScoreboardHud.WIDTH, scoreboard.panel_bottom() - ScoreboardHud.TOP)
+	var block := stunt_hud.block_rect()
+	_check(stunt_hud._panel.visible and stunt_hud._feed_label.text.count("\n") == 2 and stunt_hud._title_label.visible, "solo: the combo panel shows everything (feed '%s')" % stunt_hud._feed_label.text.replace("\n", " | "))
+	_check(block.position.x > vp.x * 0.5 and block.end.x <= vp.x - 16.0, "the stunt block is at the right edge (%s)" % block)
+	_no_overlap(block, board.call(), "stunt block / scoreboard (solo)")
+	_no_overlap(block, mini, "stunt block / minimap (solo)")
+	await _shot("24_ride_%s_hud_combo_solo" % _ride_map)
+	# The same under a full online board (8 rows): the optional lines go, nothing overlaps.
+	var rows: Array = []
+	for i: int in 8:
+		rows.append({"id": i + 1, "name": "Rider %d" % (i + 1), "mode": i % 2, "best": 9000 - i * 700})
+	scoreboard.model.set_rows(rows, 3)
+	scoreboard._refresh()
+	await _frames(20)
+	block = stunt_hud.block_rect()
+	_check(scoreboard.panel_bottom() >= HudZones.SCOREBOARD_MAX_BOTTOM - 30.0 and scoreboard.panel_bottom() <= HudZones.SCOREBOARD_MAX_BOTTOM, "8 rows fill the scoreboard zone (bottom %d)" % scoreboard.panel_bottom())
+	_no_overlap(block, board.call(), "stunt block / scoreboard (8 rows)")
+	_no_overlap(block, mini, "stunt block / minimap (8 rows)")
+	_check(stunt_hud._score_label.visible and stunt_hud._live_label.visible, "the score and the live trick stay when lines are dropped")
+	await _shot("25_ride_%s_hud_combo_board8" % _ride_map)
+	# Venue lap panel and the event prompt at a start line (maps with venues).
+	if session.has_method(&"teleport_to") and bool(session.call(&"teleport_to", &"race")):
+		await create_timer(1.5).timeout
+		var venue_hud: Variant = session.get(&"venue_hud")
+		_check(venue_hud is VenueHud, "the circuit's lap panel is up at its start line")
+		var panel := VenueHud.panel_rect()
+		_no_overlap(panel, board.call(), "venue panel / scoreboard")
+		_no_overlap(panel, stunt_hud.block_rect(), "venue panel / stunt block")
+		_no_overlap(panel, mini, "venue panel / minimap")
+		_no_overlap(panel.grow_individual(0, 0, 0, 44), Rect2(0, vp.y - 250.0, 520, 250), "venue panel and its flash / bike info lines")
+		var director := EventDirector.find(self)
+		if director != null and director.hud != null:
+			await _wait_for(func() -> bool: return not str(director.hud.texts().prompt).is_empty(), 6.0, "the event prompt shows at the start line")
+			await _frames(4)
+			var prompt: Rect2 = director.hud._prompt.get_global_rect()
+			_check(prompt.end.y <= vp.y - HudZones.SPEED_TOP - HudZones.EVENT_PROMPT_GAP + 0.5 and prompt.size.y >= 60.0,
+					"the event prompt ends %d px above the speed readout (%s)" % [int(HudZones.EVENT_PROMPT_GAP), prompt])
+			_no_overlap(prompt, panel, "event prompt / venue panel")
+			_check(not str(director.hud.texts().prompt).contains("1:00.00"), "the prompt shows the event's own targets ('%s')" % str(director.hud.texts().prompt).replace("\n", " | "))
+		await _shot("26_ride_%s_venue_event_prompt" % _ride_map)
+		session.reset_bike(session.spawn_transform)
+	scoreboard.go_offline()
+	await _frames(4)
+	# The garage over the ride: the HUD is hidden, the footer names this device's buttons.
+	var garage_menu: GarageMenu = gameplay.get(&"garage_menu")
+	var mgr := root.get_node(^"/root/InputDeviceManager")
+	if garage_menu != null:
+		mgr.set_device(mgr.KBM)
+		ride_controls.garage_requested.emit()
+		await _frames(6)
+		_check(garage_menu.is_open() and HudZones.is_covered(self) and _hud_alpha() == 0.0, "the garage hides the ride HUD (alpha %.2f)" % _hud_alpha())
+		_check(garage_menu._hints.text.begins_with("Enter  ") and garage_menu._hints.text.contains("Esc  Close") and not garage_menu._hints.text.contains("LB"),
+				"keyboard: the garage footer shows keys ('%s')" % garage_menu._hints.text)
+		await _shot("27_ride_%s_garage_kbm" % _ride_map)
+		mgr.set_device(mgr.PAD_LETTERS)
+		await _frames(4)
+		_check(garage_menu._hints.text.begins_with("A  ") and garage_menu._hints.text.contains("LB  RB  Tab"), "controller: it shows the pad's buttons ('%s')" % garage_menu._hints.text)
+		await _shot("27b_ride_%s_garage_pad" % _ride_map)
+		mgr.set_device(mgr.KBM)
+		garage_menu.close()
+		await _frames(6)
+		_check(not HudZones.is_covered(self) and _hud_alpha() == 1.0 and not paused, "closing it brings the HUD back (alpha %.2f)" % _hud_alpha())
+	# Controller: R3 + B opens the garage too.
+	if garage_menu != null:
+		await _joy_hold(JOY_BUTTON_RIGHT_STICK, true)
+		await _joy(JOY_BUTTON_B)
+		await _joy_hold(JOY_BUTTON_RIGHT_STICK, false)
+		await _frames(4)
+		_check(garage_menu.is_open() and ride_controls.mode == RideControls.RIDE, "pad: R3 + B opens the garage (and not the drone camera)")
+		await _joy(JOY_BUTTON_B)
+		await _frames(4)
+		_check(not garage_menu.is_open() and not paused, "pad: B closes it")
+	# Controller: holding View is "back to spawn"; a tap stays the reset in place.
+	var spawn := session.spawn_transform.origin
+	var away := session.spawn_transform.translated(session.spawn_transform.basis * Vector3(0, 0, -12.0))
+	session.reset_bike(away)
+	await _frames(6)
+	await _joy(JOY_BUTTON_BACK)
+	await create_timer(0.3).timeout
+	_check(session.bike.global_position.distance_to(spawn) > 6.0, "pad: a tap on View resets in place (%.1f m from the spawn)" % session.bike.global_position.distance_to(spawn))
+	await _joy_hold(JOY_BUTTON_BACK, true)
+	await create_timer(mgr.LONG_PRESS_S + 0.5).timeout
+	await _joy_hold(JOY_BUTTON_BACK, false)
+	await _frames(6)
+	_check(session.bike.global_position.distance_to(spawn) < 4.0, "pad: holding View goes back to the spawn (%.1f m away)" % session.bike.global_position.distance_to(spawn))
+	# Controller in the Spot Builder: X deletes, B is "Done" and says so.
+	await _joy(JOY_BUTTON_X)
+	await _frames(4)
+	if ride_controls.mode == RideControls.BUILDER:
+		var last: InputGlyph = ride_controls.prompts.glyphs().back()
+		_check(last.caption == "Done" and str(last.get_glyph().text) == "B", "pad: the builder's Done prompt is B ('%s' %s)" % [last.caption, last.get_glyph()])
+		await _shot("28_ride_%s_builder_pad" % _ride_map)
+		await _joy(JOY_BUTTON_X)
+		await _frames(3)
+		_check(ride_controls.mode == RideControls.BUILDER, "pad: X in the builder is delete, it does not close it")
+		await _joy(JOY_BUTTON_B)
+		await _frames(4)
+		_check(ride_controls.mode == RideControls.RIDE, "pad: B leaves the builder")
+	else:
+		_check(false, "pad: X opens the Spot Builder (mode %d)" % ride_controls.mode)
+	mgr.set_device(mgr.KBM)
+	# Next bike: the HUD line follows.
+	var garage: Garage = gameplay.get(&"garage")
+	if garage != null and session.hud != null:
+		var wallet := root.get_node(^"/root/Wallet")
+		if garage.get_owned_bikes().size() < 2:
+			wallet.set(&"cash", 999999)
+			garage.buy_bike(&"yakka_1000")
+		var owned := garage.get_owned_bikes()
+		_check(owned.size() >= 2, "a second bike could be bought for the next-bike check (%s)" % [owned])
+		if owned.size() >= 2:
+			garage.set_active_bike(owned[0])
+			gameplay.call(&"_refit_bike")
+			await _frames(3)
+			var before := str(session.hud.get(&"bike_name"))
+			await _key(KEY_N)
+			await _frames(20)
+			var want := str(garage.catalog.bike(garage.get_active_bike_id()).get("name", ""))
+			_check(garage.get_active_bike_id() == owned[1] and str(session.hud.get(&"bike_name")) == want and session.hud._info_label.text.contains(want),
+					"next bike: the HUD line follows ('%s' -> '%s', want '%s', line '%s')" % [before, session.hud.get(&"bike_name"), want, session.hud._info_label.text.get_slice("\n", 0)])
+			await _shot("29_ride_%s_next_bike" % _ride_map)
+	stunt_hud.set_scorer(real_scorer)
+	fake.queue_free()
+	RiderProgression.instance().active_title = title_before
+	stunt_hud._feed_text.clear()
+	stunt_hud._feed_age.clear()
+	stunt_hud._show_feed()
+	stunt_hud._refresh_progression()
+	await _frames(3)
+
+
 # Rendered only: the in-ride screens on a real map.
 func _ride_shots(p_map: String) -> void:
 	_ride_map = p_map
@@ -892,6 +1089,7 @@ func _ride_shots(p_map: String) -> void:
 		await _frames(2)
 		_check(not hints.enabled and not hints._panel.visible, "Settings, Riding hints off hides and stops them")
 		_gs.set_value("hud_hints", true)
+	await _hud_zone_shots(gameplay, session, ride_controls, ride_map)
 	if ride_map != null:
 		# Roads: polylines in the model (Tokyo) or, on a streamed map, one mesh pair per chunk.
 		var chunks: Variant = ride_map.get(&"_chunk_meshes")
@@ -899,10 +1097,22 @@ func _ride_shots(p_map: String) -> void:
 		_check(ride_map.model.roads.size() > 0 or chunk_count > 0, "%s: roads on the map (%d polylines, %d chunk meshes)" % [_ride_map, ride_map.model.roads.size(), chunk_count])
 		await _key(KEY_M)
 		_check(ride_map.is_big_open(), "M opens the big map")
+		_check(HudZones.is_covered(self) and _hud_alpha() == 0.0, "the big map hides the ride HUD (alpha %.2f)" % _hud_alpha())
 		await create_timer(0.6).timeout
 		await _shot("21_ride_%s_big_map" % _ride_map)
 		await _key(KEY_ESCAPE)
 		_check(not ride_map.is_big_open() and ride_controls.mode == RideControls.RIDE, "Esc closes the map without pausing")
+		_check(not HudZones.is_covered(self) and _hud_alpha() == 1.0, "...and the ride HUD is back (alpha %.2f)" % _hud_alpha())
+		# Controller: R3 + X opens the map, B closes it.
+		await _joy_hold(JOY_BUTTON_RIGHT_STICK, true)
+		await _joy(JOY_BUTTON_X)
+		await _joy_hold(JOY_BUTTON_RIGHT_STICK, false)
+		await _frames(3)
+		_check(ride_map.is_big_open() and ride_controls.mode == RideControls.RIDE, "pad: R3 + X opens the big map (and not the Spot Builder)")
+		await _shot("21b_ride_%s_big_map_pad" % _ride_map)
+		await _joy(JOY_BUTTON_B)
+		_check(not ride_map.is_big_open(), "pad: B closes it")
+		root.get_node(^"/root/InputDeviceManager").set_device(0)
 	# The pointer: captured while riding, free on pause and without window focus.
 	var mgr := root.get_node(^"/root/InputDeviceManager")
 	var mouse: MouseCapture = mgr.mouse

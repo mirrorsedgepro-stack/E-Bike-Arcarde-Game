@@ -34,6 +34,7 @@ const FONT_HEAD := 32
 const FONT_ROW := 26
 const FONT_BODY := 23
 const FONT_SMALL := 20
+const COVER_KEY := &"garage"
 const TAB_BIKES := 0
 
 ## Leave null to use the node in group "garage".
@@ -61,6 +62,8 @@ var _detail_desc: Label
 var _detail_price: Label
 var _detail_reason: Label
 var _swatch: ColorRect
+var _tab_prev: Label
+var _tab_next: Label
 var _stats: StatBars
 var _message: Label
 var _hints: Label
@@ -81,6 +84,11 @@ func _ready() -> void:
 	_build()
 	_root.visible = false
 	MouseCapture.watch_menu(self, is_open)   # pointer free while the garage is open
+	var mgr := InputHub.manager()
+	if mgr != null:
+		mgr.connect(&"device_changed", func(_device: int) -> void:
+			if _is_open:
+				_queue_refresh())
 	var wallet := get_node_or_null(^"/root/Wallet")
 	if wallet != null:
 		wallet.connect(&"cash_changed", _on_cash_changed)
@@ -88,6 +96,11 @@ func _ready() -> void:
 
 func is_open() -> bool:
 	return _is_open
+
+
+func _exit_tree() -> void:
+	if _is_open:
+		HudZones.cover(get_tree(), COVER_KEY, false)      # never leave the next ride's HUD hidden
 
 
 func open(tab: int = TAB_BIKES) -> void:
@@ -101,6 +114,7 @@ func open(tab: int = TAB_BIKES) -> void:
 			sig.connect(_queue_refresh)
 	_is_open = true
 	_root.visible = true
+	HudZones.cover(get_tree(), COVER_KEY, true)      # the ride HUD would show through the see-through parts
 	_confirm.visible = false
 	_tab = clampi(tab, 0, PartData.CATEGORIES.size())
 	_focus_index = 0
@@ -115,6 +129,7 @@ func close() -> void:
 		return
 	_is_open = false
 	_root.visible = false
+	HudZones.cover(get_tree(), COVER_KEY, false)
 	_confirm.visible = false
 	var focus := get_viewport().gui_get_focus_owner()
 	if focus != null and _root.is_ancestor_of(focus):
@@ -162,6 +177,23 @@ func _input(event: InputEvent) -> void:
 		get_viewport().set_input_as_handled()
 
 
+## The name of a menu button on the device in use (keyboard, letter pad or
+## shape pad), so the footer and the detail panel never show a controller's
+## buttons to a keyboard player. `what`: accept, sell, tab, close, handling.
+static func button_name(what: String) -> String:
+	const NAMES := {
+		"accept": ["Enter", "A", "Cross"], "sell": ["Del", "X", "Square"], "tab": ["Q  E", "LB  RB", "L1  R1"],
+		"close": ["Esc", "B", "Circle"], "handling": ["H", "Y", "Triangle"],
+	}
+	var mgr := InputHub.manager()
+	var device: int = clampi(int(mgr.get(&"device")), 0, 2) if mgr != null else 0
+	return str((NAMES.get(what, ["", "", ""]) as Array)[device])
+
+
+static func _keys(text: String) -> String:
+	return text.replace("{A}", button_name("accept"))
+
+
 static func _is_tab_event(event: InputEvent, direction: int) -> bool:
 	# Stick motion is left to the focus system (it would repeat here).
 	if not (event is InputEventJoypadMotion) and event.is_action(&"ui_left" if direction < 0 else &"ui_right"):
@@ -193,7 +225,7 @@ static func _is_handling_event(event: InputEvent) -> bool:
 func _refresh_header() -> void:
 	var text := "IN THE STAND:  %s" % garage.catalog.bike(garage.get_active_bike_id()).get("name", "-")
 	if handling != null:
-		text += "        HANDLING:  %s  (H / Y)" % HandlingMode.title(handling.mode).to_upper()
+		text += "        HANDLING:  %s  (%s)" % [HandlingMode.title(handling.mode).to_upper(), button_name("handling")]
 	_bike_label.text = text
 
 
@@ -233,10 +265,13 @@ func _refresh() -> void:
 		_fill_bikes()
 	else:
 		_fill_parts(PartData.CATEGORIES[_tab - 1], active)
-	_hints.text = ("A  Buy / Ride      X  Sell      LB RB  Tab      B  Close" if _tab == TAB_BIKES
-			else "A  Buy / Fit / Remove      X  Sell      LB RB  Tab      B  Close")
+	var tab_keys := button_name("tab").split("  ", false)
+	_tab_prev.text = tab_keys[0]
+	_tab_next.text = tab_keys[1]
+	_hints.text = "%s  %s      %s  Sell      %s  Tab      %s  Close" % [button_name("accept"),
+			"Buy / Ride" if _tab == TAB_BIKES else "Buy / Fit / Remove", button_name("sell"), button_name("tab"), button_name("close")]
 	if handling != null:
-		_hints.text += "      Y / H  Handling"
+		_hints.text += "      %s  Handling" % button_name("handling")
 	if _rows.is_empty():
 		_show_empty_detail()
 		return
@@ -387,11 +422,11 @@ func _show_detail(index: int) -> void:
 			_swatch.visible = true
 			var stats := garage.get_stats(row.id)
 			if garage.owns_bike(row.id):
-				_detail_price.text = "RIDING" if row.id == active else "OWNED  -  A to ride"
+				_detail_price.text = _keys("RIDING" if row.id == active else "OWNED  -  {A} to ride")
 				if row.id != BikeData.STARTER_BIKE:
 					_detail_price.text += "      sells for $%s" % money(garage.bike_sell_value(row.id))
 			else:
-				_detail_price.text = "$%s  -  A to buy" % money(int(def.price))
+				_detail_price.text = _keys("$%s  -  {A} to buy" % money(int(def.price)))
 				var need := garage.required_level_for_bike(row.id)
 				if need > 1:
 					_detail_price.text += "      rider level %d" % need
@@ -414,7 +449,7 @@ func _show_detail(index: int) -> void:
 				_detail_price.text = "FITTED"
 				_stats.set_rows(_stat_rows(now, now))
 			else:
-				_detail_price.text = "A to refit"
+				_detail_price.text = _keys("{A} to refit")
 				var loadout := garage.get_loadout(active)
 				loadout.erase(row.slot)
 				var after := GarageStats.compute(garage.catalog.build_spec(active, loadout))
@@ -437,15 +472,15 @@ func _show_detail(index: int) -> void:
 			var state := garage.part_state(active, row.id)
 			match state:
 				&"equipped":
-					_detail_price.text = "FITTED  -  A to remove      sells for $%s" % money(garage.part_sell_value(row.id))
+					_detail_price.text = _keys("FITTED  -  {A} to remove      sells for $%s" % money(garage.part_sell_value(row.id)))
 					_stats.set_rows(_stat_rows(preview.after, preview.after))
 				&"owned":
-					_detail_price.text = "OWNED  -  A to fit      sells for $%s" % money(garage.part_sell_value(row.id))
+					_detail_price.text = _keys("OWNED  -  {A} to fit      sells for $%s" % money(garage.part_sell_value(row.id)))
 					_stats.set_rows(_stat_rows(preview.before, preview.after))
 					if not preview.ok:
 						_set_reason(preview.reason, COL_LOCK)
 				_:
-					_detail_price.text = "$%s  -  A to buy and fit" % money(int(p.price))
+					_detail_price.text = _keys("$%s  -  {A} to buy and fit" % money(int(p.price)))
 					var need := garage.required_level_for_part(row.id)
 					if need > 1:
 						_detail_price.text += "      rider level %d" % need
@@ -654,7 +689,8 @@ func _build() -> void:
 	var tabs := HBoxContainer.new()
 	tabs.add_theme_constant_override(&"separation", 6)
 	column.add_child(tabs)
-	tabs.add_child(_key_hint("LB"))
+	_tab_prev = _key_hint("LB")
+	tabs.add_child(_tab_prev)
 	var names: PackedStringArray = ["BIKES"]
 	for cat: Dictionary in PartData.CATEGORIES:
 		names.append(cat.name)
@@ -671,7 +707,8 @@ func _build() -> void:
 			_refresh())
 		tabs.add_child(tab)
 		_tab_buttons.append(tab)
-	tabs.add_child(_key_hint("RB"))
+	_tab_next = _key_hint("RB")
+	tabs.add_child(_tab_next)
 
 	# body
 	var body := HBoxContainer.new()

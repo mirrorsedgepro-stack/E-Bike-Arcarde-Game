@@ -14,11 +14,13 @@
 # the others stay headless. Default out: build/e2e/lan. Needs the map data
 # (prints SKIP and exits 0 without it). The player's saves are not touched.
 set -u
-export EBIKE_NO_HAPTICS=1      # automated runs never rumble a connected controller (game/feedback/haptics_gate.gd)
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "${HERE}/../.." && pwd)"
 GAME="${ROOT}/game"
 GODOT="${GODOT:-${ROOT}/tools/godot}"
+# Private saves, config and compositor; no rumble (scripts/lib/safe_env.sh).
+# shellcheck source=scripts/lib/safe_env.sh
+source "${ROOT}/scripts/lib/safe_env.sh"
 N=3; PICK="tokyo"; START="oran_park"; GPU=0; OUT="${ROOT}/build/e2e/lan"
 for a in "$@"; do
     case "${a}" in
@@ -33,14 +35,14 @@ done
 for f in "${GAME}/assets/models/maps/tokyo/tokyo_map.json" "${GAME}/assets/map_data/road_graph.bin"; do
     [[ -f "${f}" ]] || { echo "SKIP: map data not installed (${f})"; echo "E2E LAN: SKIPPED"; exit 0; }
 done
+OUT="$(ebike_abs "${OUT}")"
 rm -rf "${OUT}"; mkdir -p "${OUT}/state"
-OUT="$(cd "${OUT}" && pwd)"
 
-PIDS=(); KWIN_PID=""
+PIDS=()
 cleanup() {
     local p
     for p in "${PIDS[@]:-}"; do [[ -n "${p}" ]] && kill -0 "${p}" 2>/dev/null && kill -KILL "${p}" 2>/dev/null; done
-    [[ -n "${KWIN_PID}" ]] && kill "${KWIN_PID}" 2>/dev/null
+    ebike_safe_cleanup
     return 0
 }
 trap cleanup EXIT
@@ -71,18 +73,15 @@ CLIENT_PIDS=()
 UNTIL=$(( $(date +%s) + 70 + N * 8 ))
 for i in $(seq 0 $((N - 1))); do
     tag="c$((i + 1))_${NAMES[$i]}"
-    mkdir -p "${OUT}/${tag}/xdg" "${OUT}/${tag}/saves"
+    mkdir -p "${OUT}/${tag}/saves"
     if [[ ${GPU} -eq 1 && ${i} -eq 0 ]]; then
-        export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
-        SOCKET="ebike-lan-$$"
-        kwin_wayland --virtual --no-lockscreen --socket "${SOCKET}" --width 1920 --height 1080 > "${OUT}/kwin.log" 2>&1 &
-        KWIN_PID=$!
-        for _ in $(seq 50); do [[ -S "${XDG_RUNTIME_DIR}/${SOCKET}" ]] && break; sleep 0.1; done
-        run=(env -u DISPLAY WAYLAND_DISPLAY="${SOCKET}" "${GODOT}" --path "${GAME}" --display-driver wayland --audio-driver Dummy --resolution 1920x1080)
+        # Never the desktop session, whatever EBIKE_USE_SESSION says.
+        EBIKE_USE_SESSION=0 ebike_start_kwin "lan" 1920x1080 "${OUT}/kwin.log" || exit 2
+        run=("${GODOT}" --path "${GAME}" --display-driver wayland --audio-driver Dummy --resolution 1920x1080)
     else
         run=("${GODOT}" --headless --audio-driver Dummy --path "${GAME}")
     fi
-    XDG_DATA_HOME="${OUT}/${tag}/xdg" EBIKE_PLAYER_NAME="${NAMES[$i]}" "${run[@]}" -s res://tests/e2e_play.gd -- \
+    EBIKE_PLAYER_NAME="${NAMES[$i]}" ebike_run_in_home "${OUT}/${tag}/xdg" "${run[@]}" -s res://tests/e2e_play.gd -- \
         --save-dir="${OUT}/${tag}/saves" --no-spots --join="127.0.0.1:${PORT}" \
         --e2e-phase=lan --e2e-map="${START}" --e2e-device="${DEVICES[$i]}" --e2e-handling="${MODES[$i]}" \
         --e2e-out="${OUT}/${tag}" --e2e-slot=1 --lan-pick="${PICK}" --lan-players="${N}" --lan-until="${UNTIL}" \

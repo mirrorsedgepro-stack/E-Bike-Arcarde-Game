@@ -171,6 +171,12 @@ func set_skins(list: Array[PedSkin]) -> void:
 		# Instances move every frame: never let the batch be frustum-culled by a stale box.
 		node.custom_aabb = AABB(Vector3(-1.0e5, -1.0e4, -1.0e5), Vector3(2.0e5, 2.0e4, 2.0e5))
 		node.gi_mode = GeometryInstance3D.GI_MODE_DISABLED
+		# push() runs in _process with positions the NPC proxies have already
+		# interpolated to the frame. With physics interpolation left on, the engine
+		# interpolated every instance a second time between two physics ticks and
+		# warned that the transforms came "from outside physics process"
+		# (docs/KNOWN_ISSUES.md W1). The node's mode is what the MultiMesh follows.
+		node.physics_interpolation_mode = Node.PHYSICS_INTERPOLATION_MODE_OFF
 		add_child(node)
 		_mmi.append(node)
 		_mm.append(mm)
