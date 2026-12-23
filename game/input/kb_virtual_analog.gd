@@ -4,7 +4,7 @@ extends RefCounted
 ## mouse deltas) into the analog inputs the bike expects. Pure and node-free:
 ##
 ##   var f := KBVirtualAnalog.new()
-##   var out := f.step(dt, raw, speed_mps, HandlingMode.REALISTIC)
+##   var out := f.step(dt, raw, speed_mps, HandlingMode.REALISTIC, bike.get_telemetry())
 ##   bike.set_input(out.steer, out.throttle, out.front_brake, out.rear_brake,
 ##           out.body_x, out.body_y, out.crouch)
 ##
@@ -14,6 +14,11 @@ extends RefCounted
 ##   mouse_balance : bool   Pro Mouse-Balance mode is on
 ##   mouse_look    : bool   right-click held: the mouse is free-look, not weight
 ##   mouse_dx, mouse_dy : float  mouse motion this tick (px; +x right, +y down)
+##
+## `bike` (optional) is EBikeBody3D.get_telemetry(): with it the brake keys get
+## the rider's feel for the tyres (the "brake skill" block of DEFAULTS; keys
+## read: front_/rear_load, front_/rear_grounded, front_/rear_grip_usage,
+## front_/rear_locked, lean_angle). Without it a held brake key is the plain ramp.
 ##
 ## Output (the dictionary is reused between calls - copy it to keep it):
 ##   steer -1..1, throttle 0..1, front_brake 0..1, rear_brake 0..1,
@@ -59,6 +64,32 @@ const DEFAULTS := {
 	"front_abs_initial_cap": 0.72,     # bite limit right after the press
 	"front_abs_depth": 0.16,           # modulation depth (fraction of the level)
 	"front_abs_hz": 9.0,
+	# --- brake skill (needs the bike's telemetry, see step()) ---------------
+	# A held key is a hand on the lever, not a switch. With S held the rider
+	# eases the front brake as the rear wheel goes light (no accidental stoppie:
+	# a rear tyre in the air cannot hold the bike straight) and keeps the front
+	# tyre just under its grip limit (cornering uses grip too, so a leaned bike
+	# gets less lever). With S + Space held the rear lever does the same with
+	# the little load the rear tyre has left. Space alone still ramps to a lock
+	# (skids, slides), S with the weight forward still lifts the rear (stoppies).
+	# Pairs are per HandlingMode (Realistic, Arcade).
+	"skill_enabled": true,
+	"skill_share_tau_s": 0.10,         # smoothing of the rear tyre's share of the total tyre load
+	"skill_front_share_lo": 0.01,      # rear share where the front lever is down to skill_front_floor
+	"skill_front_share_hi": 0.05,      # ... and where it is all the key asks for
+	"skill_front_floor": 0.50,
+	# Tyre grip usage (telemetry *_grip_usage) the rider brakes up to: upright,
+	# and leaned skill_grip_lean_deg[1] or more (blending in from [0]).
+	"skill_grip_upright": [0.95, 0.90],
+	"skill_grip_leaned": [0.82, 0.75],
+	"skill_grip_lean_deg": [6.0, 25.0],
+	"skill_grip_down_rate": 14.0,      # 1/s per unit of usage over it (the lever easing off)
+	"skill_grip_up_rate": 5.0,         # 1/s per unit of usage under it (squeezing again)
+	"skill_grip_p": 2.5,               # immediate cut per unit of usage over it
+	"skill_grip_floor": 0.06,
+	"skill_stoppie_body": 0.3,         # rider weight this far forward = a stoppie is wanted: no easing
+	"skill_rear_share_full": 0.15,     # rear share where S + Space gives the whole rear lever
+	"skill_rear_floor": 0.06,
 	# --- rider weight -----------------------------------------------------
 	"body_rate": 6.0,                  # 1/s, keys (linear slew)
 	"crouch_rate": 6.0,
@@ -91,9 +122,15 @@ var _rear_down := false
 var _rear_pulse_left := 0.0    # s of tap pulse still to play after release
 var _body := Vector2.ZERO
 var _crouch := 0.0
+var _share := 0.5              # smoothed rear share of the tyre load
+var _front_ease := 1.0         # how much of the front lever the front tyre's grip leaves
+var _rear_ease := 1.0          # the same for the rear lever (S + Space)
 
 
 func reset() -> void:
+	_share = 0.5
+	_front_ease = 1.0
+	_rear_ease = 1.0
 	_steer = 0.0
 	_throttle = 0.0
 	_throttle_idle = 10.0
@@ -130,7 +167,12 @@ func set_ceiling(value: float) -> void:
 	throttle_ceiling = clampf(value, tuning.throttle_ceiling_min, 1.0)
 
 
-func step(dt: float, raw: Dictionary, speed: float, mode: int) -> Dictionary:
+# 1/s the lever moves for tyre grip usage `u` against the target `hi`.
+func _grip_rate(u: float, hi: float) -> float:
+	return (hi - u) * float(tuning.skill_grip_down_rate if u > hi else tuning.skill_grip_up_rate)
+
+
+func step(dt: float, raw: Dictionary, speed: float, mode: int, bike: Dictionary = {}) -> Dictionary:
 	if dt <= 0.0:
 		return out
 
@@ -233,10 +275,48 @@ func step(dt: float, raw: Dictionary, speed: float, mode: int) -> Dictionary:
 		_body = _body.move_toward(want, float(tuning.body_rate) * dt)
 	_crouch = move_toward(_crouch, float(bool(raw.get("crouch", false))), float(tuning.crouch_rate) * dt)
 
+	# ---- brake skill: the lever under a held key follows the tyres ----
+	var rear_out := _rear
+	if bool(tuning.skill_enabled) and not bike.is_empty() and (front_out > 0.0 or rear_out > 0.0):
+		var front_down := bool(bike.get("front_grounded", true))
+		var rear_down := bool(bike.get("rear_grounded", true))
+		var fl := float(bike.get("front_load", 0.0)) if front_down else 0.0
+		var rl := float(bike.get("rear_load", 0.0)) if rear_down else 0.0
+		var share := rl / (fl + rl) if fl + rl > 1.0 else 0.5
+		_share += (share - _share) * minf(1.0, dt / maxf(float(tuning.skill_share_tau_s), 0.001))
+		var m := clampi(mode, 0, 1)
+		var leaned := smoothstep(tuning.skill_grip_lean_deg[0], tuning.skill_grip_lean_deg[1], absf(rad_to_deg(float(bike.get("lean_angle", 0.0)))))
+		var hi := lerpf(tuning.skill_grip_upright[m], tuning.skill_grip_leaned[m], leaned)
+		var floor_g: float = tuning.skill_grip_floor
+		if front_out > 0.0 and _body.y < float(tuning.skill_stoppie_body):
+			var u := float(bike.get("front_grip_usage", 0.0)) if front_down else 0.0
+			if bool(bike.get("front_locked", false)):
+				u = maxf(u, hi + 0.5)
+			_front_ease = clampf(_front_ease + _grip_rate(u, hi) * dt, floor_g, 1.0)
+			var floor_f: float = tuning.skill_front_floor
+			var by_share := clampf(remap(_share, tuning.skill_front_share_lo, tuning.skill_front_share_hi, floor_f, 1.0), floor_f, 1.0)
+			front_out *= minf(by_share, _front_ease) * clampf(1.0 - float(tuning.skill_grip_p) * (u - hi), 0.0, 1.0)
+		else:
+			_front_ease = 1.0
+		if front_key and rear_key:
+			var u := float(bike.get("rear_grip_usage", 0.0))
+			if bool(bike.get("rear_locked", false)) or (front_down and not rear_down):      # (in a jump the levers are the rider's)
+				u = maxf(u, hi + 0.5)
+			_rear_ease = clampf(_rear_ease + _grip_rate(u, hi) * dt, floor_g, 1.0)
+			var by_share := clampf(_share / maxf(float(tuning.skill_rear_share_full), 0.001), 0.0, 1.0) if front_down else 1.0
+			rear_out *= maxf(minf(by_share, _rear_ease) * clampf(1.0 - float(tuning.skill_grip_p) * (u - hi), 0.0, 1.0),
+					float(tuning.skill_rear_floor))
+		else:
+			_rear_ease = 1.0
+	else:
+		_share = 0.5
+		_front_ease = 1.0
+		_rear_ease = 1.0
+
 	out.steer = _steer
 	out.throttle = _throttle * throttle_ceiling
 	out.front_brake = clampf(front_out, 0.0, 1.0)
-	out.rear_brake = _rear
+	out.rear_brake = rear_out
 	out.body_x = _body.x
 	out.body_y = _body.y
 	out.crouch = _crouch

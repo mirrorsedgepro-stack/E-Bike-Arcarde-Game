@@ -205,6 +205,38 @@ func _test_filter() -> void:
 	_check(full_t > 0.4 and full_t < 0.8, "front brake reached 100 %% at %.3f s" % full_t)
 	_check(is_equal_approx(fb.out.front_brake, 1.0), "front brake not at 100 %% when held")
 
+	# Brake skill: with the bike's telemetry a held key follows the tyres.
+	var light := {"front_load": 1500.0, "rear_load": 0.0, "front_grounded": true, "rear_grounded": false,
+			"front_grip_usage": 0.6, "rear_grip_usage": 0.0, "front_locked": false, "rear_locked": false}
+	var planted := {"front_load": 900.0, "rear_load": 600.0, "front_grounded": true, "rear_grounded": true,
+			"front_grip_usage": 0.5, "rear_grip_usage": 0.5, "front_locked": false, "rear_locked": false}
+	var sliding := planted.duplicate()
+	sliding["front_grip_usage"] = 1.3
+	sliding["rear_locked"] = true
+	var held := func(raw: Dictionary, tel: Dictionary) -> Dictionary:
+		var k := KBVirtualAnalog.new()
+		for i in 240:
+			k.step(DT, raw, 15.0, 0, tel)
+		return k.out
+	var both := {"front_brake": true, "rear_brake": true}
+	var floor_f: float = fb.tuning.skill_front_floor
+	print("filter: S + Space held 2 s: planted F %.2f R %.2f, rear wheel light F %.2f R %.2f, tyres past the limit F %.2f R %.2f" % [
+			held.call(both, planted).front_brake, held.call(both, planted).rear_brake, held.call(both, light).front_brake,
+			held.call(both, light).rear_brake, held.call(both, sliding).front_brake, held.call(both, sliding).rear_brake])
+	_check(is_equal_approx(held.call(both, planted).front_brake, 1.0) and is_equal_approx(held.call(both, planted).rear_brake, 1.0),
+			"brake skill holds the levers back on a planted bike (%s)" % [held.call(both, planted)])
+	_check(absf(float(held.call(both, light).front_brake) - floor_f) < 0.01, "rear wheel light: front lever %.2f, want %.2f" % [
+			held.call(both, light).front_brake, floor_f])
+	_check(float(held.call(both, light).rear_brake) < 0.1, "rear wheel in the air: rear lever %.2f" % held.call(both, light).rear_brake)
+	_check(float(held.call(both, sliding).front_brake) < 0.1 and float(held.call(both, sliding).rear_brake) < 0.1,
+			"tyres past the limit: levers not eased (%s)" % [held.call(both, sliding)])
+	_check(is_equal_approx(held.call({"front_brake": true, "lean_fwd": true}, light).front_brake, 1.0),
+			"S with the weight forward must stay the whole lever (stoppie): %.2f" % held.call({"front_brake": true, "lean_fwd": true}, light).front_brake)
+	_check(is_equal_approx(held.call({"rear_brake": true}, sliding).rear_brake, 1.0),
+			"Space alone must still ramp to a lock (skid): %.2f" % held.call({"rear_brake": true}, sliding).rear_brake)
+	_check(is_equal_approx(held.call(both, {}).front_brake, 1.0) and is_equal_approx(held.call(both, {}).rear_brake, 1.0),
+			"without telemetry the brake keys must be the plain ramps")
+
 	# Rider weight: keys, then Pro Mouse-Balance and the right-click override.
 	var b := KBVirtualAnalog.new()
 	for i in 60:

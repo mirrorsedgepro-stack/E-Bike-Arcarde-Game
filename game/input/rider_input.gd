@@ -103,6 +103,7 @@ const KNEE_HOP_WINDOW_S := 0.6
 const GRIND_CONTROLLER_GROUP := &"grind_controller"
 const LEG_OUT_LEFT := &"leg_out_left"
 const LEG_OUT_RIGHT := &"leg_out_right"
+const _NO_TELEMETRY := {}
 
 ## True while R1 / RB is held: the stunt layer owns the right stick and face buttons.
 var stunt_modifier := false
@@ -371,7 +372,9 @@ func _sample_keyboard(delta: float) -> void:
 		_raw["mouse_dx"] = d.x
 		_raw["mouse_dy"] = d.y
 	var speed := absf(_bike.linear_velocity.dot(-_bike.global_transform.basis.z)) if _bike.is_inside_tree() else 0.0
-	var o := filter.step(delta, _raw, speed, _mode)
+	# The brake keys feel the tyres through the telemetry (only read while braking).
+	var braking: bool = _raw["front_brake"] or _raw["rear_brake"] or _front_brake > 0.0 or _rear_brake > 0.0
+	var o := filter.step(delta, _raw, speed, _mode, _bike.get_telemetry() if braking and _bike.is_inside_tree() else _NO_TELEMETRY)
 	_steer = o.steer
 	_throttle = o.throttle
 	_front_brake = o.front_brake

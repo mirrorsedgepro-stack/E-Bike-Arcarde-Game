@@ -182,9 +182,24 @@ All constants are in `KBVirtualAnalog.DEFAULTS` (`filter.tuning` at run time):
 | `rear_hold_ramp_s` / `rear_release_s` | 0.32 s / 0.07 s | held past the window: 30 % → 100 % |
 | `front_ramp_s` / `front_release_s` | 0.22 s / 0.08 s | |
 | `front_abs_initial_cap` / `window_s` / `depth` / `hz` | 0.72 / 0.55 s / 0.16 / 9 Hz | bite capped and pulsed at first, fading to a plain 100 % |
+| `skill_front_share_lo` / `hi` / `skill_front_floor` | 0.01 / 0.05 / 0.50 | brake skill: S eases from 100 % to 50 % of the lever as the rear tyre's share of the load falls from 5 % to 1 % |
+| `skill_grip_upright` / `skill_grip_leaned` / `skill_grip_lean_deg` | 0.95 / 0.82 Realistic, 0.90 / 0.75 Arcade, 6..25 deg | brake skill: the tyre grip usage a held brake key works up to, upright and leaned (cornering uses grip too) |
+| `skill_grip_down_rate` / `up_rate` / `p` / `floor` | 14 / 5 1/s per unit, 2.5, 0.06 | how fast the lever eases off over that usage and comes back under it |
+| `skill_rear_share_full` / `skill_rear_floor` | 0.15 / 0.06 | brake skill, S + Space: the rear lever follows the load left on the rear tyre |
+| `skill_stoppie_body` | 0.3 | rider weight this far forward: S is the plain lever again (stoppie) |
 | `body_rate` / `crouch_rate` | 6 1/s | |
 | `mouse_balance_px_full` / `return_rate` | 220 px / 0.35 1/s | Pro Mouse-Balance travel and gentle recentre |
 | `steer_sensitivity`, `throttle_ramp_scale`, `mouse_balance_sens`, `mouse_balance_invert_y` | 1, 1, 1, false | written from the Controls menu |
+
+**Brake skill.** A held brake key is a hand on a lever, not a switch. `RiderInput` passes the
+bike's telemetry to `KBVirtualAnalog.step()` while a brake key is down, and the filter eases the
+front lever as the rear wheel goes light and keeps each braked tyre just under its grip limit
+(`front_grip_usage` / `rear_grip_usage`), so S, or S + Space, held to a standstill stops the bike
+on its wheels also in the middle of a lane change (it used to lift the rear wheel on tiers 2..4
+and swap ends or go over the bars). Left to the player: Space alone still ramps to a locked rear
+wheel (skids, slides), S with the weight forward (Ctrl) is the plain lever (stoppies), and the
+controller's levers are not filtered at all. `game/tests/rider_moves_test.gd` (`--only=stops`)
+prints the tables and pins them.
 
 Rider weight modes: **Standard** (default) uses Shift / Ctrl / Q / E and the mouse is
 free-look. **Pro Mouse-Balance** maps mouse Y to rider pitch (pull back = lean back)
