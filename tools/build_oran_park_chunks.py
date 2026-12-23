@@ -13,7 +13,9 @@ Plain Python (same geometry, written by scripts/assets/glb_writer.py; several ti
 Options: --chunks x0,z0,x1,z1 (inclusive; several blocks joined with ';'), --jobs N (one process per
 chunk range), --force (rebuild finished chunks), --osm-only (ignore the Microsoft footprint supplement),
 --writer blender|direct (default: blender inside Blender, direct otherwise), --cells N (visual cells per
-chunk side, default from tools/oran_park.json; 1 = at most 8 surfaces per chunk and LOD).
+chunk side, default from tools/oran_park.json; 1 = at most 8 surfaces per chunk and LOD),
+--rails / --no-rails (default --rails: after the buildings, run the grindable-rail stage for the same chunks;
+it is the same code as `python3 tools/extract_oran_park_rails.py --chunks ...`, which also runs on its own).
 
 Inputs : raw_data/osm/oran_park_16km.osm.pbf, optional raw_data/footprints/ms_buildings.geojson,
          raw_data/work/height_conformed.npy (tools/build_oran_park_terrain.py)
@@ -21,6 +23,7 @@ Outputs: assets_cache/oran_park/map_data/chunks/visual/chunk_XX_YY.glb        LO
          assets_cache/oran_park/map_data/chunks/collision/chunk_XX_YY_col.glb  prisms only, no materials
          assets_cache/oran_park/map_data/chunks/collision/chunk_XX_YY_bld.json footprints + heights
          assets_cache/oran_park/map_data/chunks/buildings_index.json           counts, triangles, roof methods
+         assets_cache/oran_park/map_data/chunks/rails/                         grindable rails (docs/GRIND_RAILS.md)
 
 Format details: docs/ORAN_PARK.md section 7. Deterministic: the same inputs give byte-identical direct-writer
 files; every random choice is a hash of the building id.
@@ -266,6 +269,8 @@ def main(argv=None) -> int:
     ap.add_argument("--osm-only", action="store_true")
     ap.add_argument("--writer", choices=["blender", "direct"], default="blender" if IN_BLENDER else "direct")
     ap.add_argument("--cells", type=int, help="visual cells per chunk side (overrides the config)")
+    ap.add_argument("--rails", action=argparse.BooleanOptionalAction, default=True,
+                    help="after the buildings, build the grindable rails of the same chunks (default: on)")
     ap.add_argument("--worker", help=argparse.SUPPRESS)
     a = ap.parse_args(argv)
     if a.writer == "blender" and not IN_BLENDER:
@@ -351,6 +356,14 @@ def main(argv=None) -> int:
         f"collision {tot['tris_collision']}; visual {human(tot['visual_bytes'])}, collision {human(tot['collision_bytes'])}, "
         f"footprint JSON {human(tot['bld_json_bytes'])}")
     log(f"roof methods: {dict(methods)}")
+    if a.rails:
+        # Stage: grindable rails (stairs, guardrails, ledges, benches). Skips chunks that are up to date.
+        import oranpark_rails
+        try:
+            oranpark_rails.run(cfg, chunks, jobs=a.jobs, force=a.force)
+        except FileNotFoundError as e:
+            print(f"error: rails stage: {e}", file=sys.stderr)
+            return 1
     return 0
 
 

@@ -63,6 +63,10 @@ python3 tools/build_oran_park_roads.py          # 40 s
 # 4. buildings
 python3 tools/build_oran_park_chunks.py --jobs 8                                  # 75 s, direct GLB writer
 #    or: blender --background --python tools/build_oran_park_chunks.py -- --jobs 8   (same data through bpy)
+# 4b. grindable rails (also runs as the last stage of step 4 unless --no-rails; docs/GRIND_RAILS.md)
+python3 tools/propose_oran_park_hero_sites.py --write   # once: pads of the curated grind zones (30 s)
+python3 tools/extract_oran_park_rails.py --chunks all   # 4-8 s on 16 cores; writes only chunks/rails/
+godot --headless --path game -s res://world/hero_spots/export_hero_rails.gd   # only after editing a hero zone; then rerun the line above
 # 5. textures, trim atlas, shared materials
 python3 tools/fetch_oran_park_textures.py --all # 19 sets, ~300 MiB download; default = 9 representative sets
 # 6. venue proposals (optional), index and credits

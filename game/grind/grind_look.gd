@@ -24,7 +24,7 @@ const _PARAMS := [
 		"grain": 0.12, "grain_scale": 7.0, "edge_breakup": 0.75, "wear_specular": 0.6,
 	},
 	{   # waxed concrete: dark glossy wax strip
-		"base_color": Color(0.63, 0.62, 0.59), "wear_color": Color(0.13, 0.12, 0.11),
+		"base_color": Color(0.52, 0.51, 0.49), "wear_color": Color(0.2, 0.19, 0.18),
 		"base_roughness": 0.9, "wear_roughness": 0.2, "base_metallic": 0.0, "wear_metallic": 0.0,
 		"grain": 0.14, "grain_scale": 5.0, "edge_breakup": 0.45, "wear_specular": 0.75,
 	},

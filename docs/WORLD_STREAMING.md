@@ -390,6 +390,15 @@ the terrain (pump track 25 m, race circuit 118 m, MX track 443 m). `teleport_to(
 inside a venue's bounds `OranParkMap` owns a `VenueTimer` + `VenueHud` for it (`venue_entered` /
 `venue_left` signals, `active_venue`).
 
+### 7.1 Grind rails and hero zones
+
+`OranParkMap._build_world` has three more lines: `HeroSpots.plan(data)` (one graded `WorldPad` per curated
+grind zone, before any chunk loads), `HeroSpots.place_all(world, places)` (the six zone prefabs, always
+present, drawn to 900 m; adds the places `spot_<id>`) and `ChunkRailLoader.install(world, streamer,
+data.map_dir)`. The loader listens to `chunk_loaded` (FULL only) / `chunk_unloaded`, reads
+`chunks/rails/chunk_XX_YY_rails.json` + `.glb` + `col/*_col.glb` on a worker thread and inserts them with
+its own 0.6 ms per-frame budget; the streamer itself is unchanged. Details and numbers: docs/GRIND_RAILS.md.
+
 ## 8. Budgets and measurements
 
 ### 8.1 Loading

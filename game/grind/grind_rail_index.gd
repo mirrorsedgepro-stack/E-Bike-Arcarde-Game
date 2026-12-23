@@ -30,6 +30,18 @@ static func rail_count() -> int:
 static func add(d: GrindRailData) -> void:
 	if d == null or not d.is_valid() or not d.cells.is_empty():
 		return
+	var plan := d.planned if not d.planned.is_empty() else plan_cells(d)
+	for c in plan:
+		_insert(d, c)
+	d.planned = []
+	_count += 1
+	revision += 1
+
+
+## The grid cells a rail belongs to. Pure: a worker thread may call it and
+## store the result in `d.planned`, so add() on the main thread only inserts.
+static func plan_cells(d: GrindRailData) -> Array[Vector2i]:
+	var out: Array[Vector2i] = []
 	var a := d.aabb
 	var x0 := int(floor((a.position.x - MARGIN) / CELL))
 	var x1 := int(floor((a.end.x + MARGIN) / CELL))
@@ -38,25 +50,24 @@ static func add(d: GrindRailData) -> void:
 	if (x1 - x0 + 1) * (z1 - z0 + 1) <= 4:
 		for z in range(z0, z1 + 1):
 			for x in range(x0, x1 + 1):
-				_insert(d, Vector2i(x, z))
-	else:
-		# Long rail: only the cells its segments really pass through.
-		var seen := {}
-		var pts := d.points
-		for i in range(pts.size() - 1):
-			var p := pts[i]
-			var q := pts[i + 1]
-			var steps := maxi(int(ceil(p.distance_to(q) / (CELL * 0.5))), 1)
-			for k in steps + 1:
-				var w := p.lerp(q, float(k) / steps)
-				for oz: float in [-MARGIN, MARGIN]:
-					for ox: float in [-MARGIN, MARGIN]:
-						var c := Vector2i(int(floor((w.x + ox) / CELL)), int(floor((w.z + oz) / CELL)))
-						if not seen.has(c):
-							seen[c] = true
-							_insert(d, c)
-	_count += 1
-	revision += 1
+				out.append(Vector2i(x, z))
+		return out
+	# Long rail: only the cells its segments really pass through.
+	var seen := {}
+	var pts := d.points
+	for i in range(pts.size() - 1):
+		var p := pts[i]
+		var q := pts[i + 1]
+		var steps := maxi(int(ceil(p.distance_to(q) / (CELL * 0.5))), 1)
+		for k in steps + 1:
+			var w := p.lerp(q, float(k) / steps)
+			for oz: float in [-MARGIN, MARGIN]:
+				for ox: float in [-MARGIN, MARGIN]:
+					var c := Vector2i(int(floor((w.x + ox) / CELL)), int(floor((w.z + oz) / CELL)))
+					if not seen.has(c):
+						seen[c] = true
+						out.append(c)
+	return out
 
 
 static func _insert(d: GrindRailData, c: Vector2i) -> void:

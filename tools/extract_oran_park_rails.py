@@ -214,7 +214,8 @@ def report(cfg: oranpark.Config) -> None:
     tris = np.array([e["tris"] for e in ch.values()])
     ct = np.array([e["col_tris"] for e in ch.values()])
     surf = np.array([e.get("surfaces", 0) for e in ch.values()])
-    size = sum(f.stat().st_size for f in out_dir.rglob("*") if f.is_file())
+    files = [f for f in out_dir.rglob("*") if f.is_file() and f.suffix != ".import"]     # Godot's sidecars are not ours
+    size = sum(f.stat().st_size for f in files)
     log(f"OSM features in the square: {idx.get('osm_counts')}")
     log(f"generation counters: {idx.get('generation')}")
     log(f"rails {t['rails']} ({t['length_m'] / 1000:.1f} km): by kind {t['by_kind']}, by material {t['by_material']}, "
@@ -228,7 +229,7 @@ def report(cfg: oranpark.Config) -> None:
         f"(over the {int(has.sum())} chunks with a .glb: {tris[has].mean() if has.any() else 0:.0f}); draw surfaces max {surf.max()}, "
         f"mean {surf[has].mean() if has.any() else 0:.2f}")
     log(f"collision triangles total {ct.sum()}, per chunk max {ct.max()}, mean {ct.mean():.0f}")
-    log(f"output: {human(size)} in {sum(1 for f in out_dir.rglob('*') if f.is_file())} files "
+    log(f"output: {human(size)} in {len(files)} files "
         f"(JSON {human(t['json_bytes'])}, visual {human(t['glb_bytes'])}, collision {human(t['col_bytes'])}); "
         f"hero spots: {len(idx['spots'])}")
 

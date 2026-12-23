@@ -118,6 +118,7 @@ func _build_world() -> void:
 
 	if embed_venues:
 		_plan_venues()
+	HeroSpots.plan(data)                       # graded pads of the curated grind zones
 
 	streamer = ChunkStreamer.new()
 	streamer.name = "Streamer"
@@ -133,6 +134,8 @@ func _build_world() -> void:
 	var t1 := Time.get_ticks_msec()
 	if embed_venues:
 		_build_venues()
+	HeroSpots.place_all(world, places)
+	ChunkRailLoader.install(world, streamer, data.map_dir)   # OSM rails follow chunk_loaded / chunk_unloaded
 	var t2 := Time.get_ticks_msec()
 	_build_bounds()
 	if not places.has(start_place):

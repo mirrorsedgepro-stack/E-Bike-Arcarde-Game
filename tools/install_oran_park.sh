@@ -5,7 +5,8 @@
 #   tools/install_oran_park.sh --dest /path/to/project/assets
 #   tools/install_oran_park.sh --link                # symlink the two directories instead of copying
 #   tools/install_oran_park.sh --chunks "6,6,9,9"    # only these chunks (same syntax as the build tools)
-#   tools/install_oran_park.sh --server              # only what the headless ARM64 server needs
+#   tools/install_oran_park.sh --server              # only what the headless ARM64 server needs (height fields,
+#                                                    # building collision, lane graph, rail JSON + rail collision)
 #   tools/install_oran_park.sh --dry-run
 #
 # Source: assets_cache/oran_park (built by tools/build_oran_park_*.py and tools/fetch_oran_park_textures.py).
@@ -26,7 +27,7 @@ while [[ $# -gt 0 ]]; do
         --chunks) CHUNKS="$2"; shift 2 ;;
         --server) SERVER=1; shift ;;
         --dry-run) DRY=(--dry-run); shift ;;
-        -h|--help) sed -n '2,16p' "${BASH_SOURCE[0]}"; exit 0 ;;
+        -h|--help) sed -n '2,17p' "${BASH_SOURCE[0]}"; exit 0 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
 done
@@ -77,9 +78,11 @@ for cx, cz in oranpark.Config().parse_chunks(sys.argv[1]):
              --include 'ATTRIBUTION.txt' --exclude 'chunk_*' --exclude 's_*.png')
 fi
 if [[ "$SERVER" == 1 ]]; then
-    # Headless server: heightfields, collision prisms, footprints, lane graph. No visuals, no textures.
-    rsync -a "${DRY[@]}" --info=stats1 "${FILTER[@]}" \
+    # Headless server: heightfields, collision prisms, footprints, lane graph, grind rails (splines, index and
+    # collision; never the visual chunk_XX_YY_rails.glb). No visuals, no textures.
+    rsync -a "${DRY[@]}" --info=stats1 --exclude 'chunks/rails/*.glb' "${FILTER[@]}" \
         --include 'server/***' --include 'chunks/' --include 'chunks/collision/***' \
+        --include 'chunks/rails/' --include 'chunks/rails/*.json' --include 'chunks/rails/col/***' \
         --include 'road_graph.json' --include 'road_graph.bin' --include 'index.json' --include 'ATTRIBUTION.txt' \
         --exclude '*' "${SRC}/map_data/" "${DEST}/map_data/"
     [[ ${#DRY[@]} -gt 0 ]] && echo "dry run: nothing was copied" || echo "installed the server subset into ${DEST}/map_data"

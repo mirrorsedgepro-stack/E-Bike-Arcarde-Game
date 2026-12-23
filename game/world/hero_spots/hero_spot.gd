@@ -25,24 +25,32 @@ const C := RailMeshBuilder.C
 const SIZES := {
 	&"pump_plaza": Vector2(44, 30), &"town_podium": Vector2(60, 40), &"industrial_dock": Vector2(90, 30),
 	&"overpass_flow": Vector2(80, 24), &"race_pits": Vector2(70, 20), &"mx_deck": Vector2(60, 20),
+	&"street_mini": Vector2(16, 7),
 }
 const ZONES := {
 	&"pump_plaza": 1, &"town_podium": 2, &"industrial_dock": 3, &"overpass_flow": 4, &"race_pits": 5, &"mx_deck": 5,
+	&"street_mini": 1,
 }
 const TITLES := {
 	&"pump_plaza": "Pump Track Plaza", &"town_podium": "Town Centre Podium", &"industrial_dock": "Industrial Docks",
 	&"overpass_flow": "Overpass Flow Line", &"race_pits": "Race Pit Lane", &"mx_deck": "MX Spectator Deck",
+	&"street_mini": "Street Corner",
 }
 ## Ground slab: [albedo, roughness, ebike::Surface id]
 const GROUND := {
-	&"pump_plaza": [Color(0.66, 0.65, 0.62), 0.85, 3], &"town_podium": [Color(0.7, 0.68, 0.64), 0.8, 3],
-	&"industrial_dock": [Color(0.2, 0.2, 0.21), 0.9, 0], &"overpass_flow": [Color(0.5, 0.5, 0.48), 0.9, 3],
-	&"race_pits": [Color(0.17, 0.17, 0.18), 0.9, 0], &"mx_deck": [Color(0.45, 0.34, 0.23), 1.0, 4],
+	&"pump_plaza": [Color(0.38, 0.38, 0.37), 0.85, 3], &"town_podium": [Color(0.42, 0.41, 0.39), 0.8, 3],
+	&"industrial_dock": [Color(0.2, 0.2, 0.21), 0.9, 0], &"overpass_flow": [Color(0.34, 0.34, 0.33), 0.9, 3],
+	&"race_pits": [Color(0.17, 0.17, 0.18), 0.9, 0], &"mx_deck": [Color(0.36, 0.27, 0.18), 1.0, 4],
+	&"street_mini": [Color(0.4, 0.4, 0.39), 0.85, 3],
 }
 
 @export var zone_id: StringName = &"pump_plaza"
 ## Build in _ready(). Tools may turn it off and call build().
 @export var auto_build := true
+## Draw distance of the zone's meshes (0 = no limit).
+@export var visual_range := 0.0
+## Rails only, no meshes or bodies (records_at()).
+var data_only := false
 
 var size := Vector2(44, 30)
 var rails: Array[GrindRail3D] = []
@@ -73,7 +81,8 @@ func build() -> void:
 	var t0 := Time.get_ticks_usec()
 	size = SIZES.get(zone_id, Vector2(40, 20))
 	_b = RailMeshBuilder.new()
-	_slab()
+	if not data_only:
+		_slab()
 	match zone_id:
 		&"pump_plaza":
 			_pump_plaza()
@@ -87,11 +96,20 @@ func build() -> void:
 			_race_pits()
 		&"mx_deck":
 			_mx_deck()
+		&"street_mini":
+			_street_mini()
+	if data_only:
+		stats = {"rails": rails.size()}
+		_b = null
+		return
 	var body := _b.attach(self, "HeroMesh", int(GROUND[zone_id][2]) if GROUND.has(zone_id) else 3)
 	for r in rails:
 		var d := r.get_data()
 		if d != null:
 			d.solid = body
+	if visual_range > 0.0:
+		for c in find_children("*", "GeometryInstance3D", true, false):
+			(c as GeometryInstance3D).visibility_range_end = visual_range
 	stats = {"rails": rails.size(), "tris": _b.triangle_count(), "build_ms": (Time.get_ticks_usec() - t0) / 1000.0,
 		"surfaces": 3 + 1, "col_tris": _b.collision_faces.size() / 3}
 	_b = null
@@ -102,6 +120,23 @@ func records() -> Array:
 	var out: Array = []
 	for r in rails:
 		out.append(r.to_record())
+	return out
+
+
+## Rail records of a zone placed at `xf`, without building any scene (server, tools).
+static func records_at(zone: StringName, xf: Transform3D) -> Array:
+	var spot := HeroSpot.new()
+	spot.zone_id = zone
+	spot.auto_build = false
+	spot.data_only = true
+	spot.build()
+	var out: Array = []
+	for r in spot.rails:
+		var pts := r.get_points()
+		for i in pts.size():
+			pts[i] = xf * pts[i]
+		out.append(RailCatalog.make_record(r.rail_id, r.material_type, r.kind, r.difficulty_tier, pts, r.spot_id))
+	spot.free()
 	return out
 
 
@@ -417,3 +452,12 @@ func _mx_deck() -> void:
 	_ramp(Vector3(10.0, 0.0, 5.0), Vector3(16.0, 0.8, 5.0), 6.0)
 	_kicker(Vector3(16.4, 0.8, 2.6), px, 1.2, 0.22, 1.6)
 	_bar("deck_rail_01", &"mx_deck_rail_01", &"flat", 2, PackedVector3Array([Vector3(18.5, 1.3, 2.7), Vector3(27.5, 1.3, 2.7)]), 0.8, 3.0)
+
+
+# A street corner that fits a 16 x 7 m gap (Tokyo footpath): bar, ledge, low down-bar.
+func _street_mini() -> void:
+	var px := Vector3(1, 0, 0)
+	_kicker(Vector3(-7.6, 0, -1.9), px, 1.2, 0.2, 1.6)
+	_bar("flatbar_01", &"street_flatbar_01", &"flat", 1, PackedVector3Array([Vector3(-5, 0.45, -1.8), Vector3(5.5, 0.45, -1.8)]), 0.0, 2.6)
+	_kicker(Vector3(-7.6, 0, 1.75), px, 1.2, 0.2, 1.6)
+	_ledge("ledge_01", &"street_ledge_01", 1, PackedVector3Array([Vector3(-5, 0.45, 1.6), Vector3(5.5, 0.45, 1.6)]), 0.7)

@@ -91,6 +91,7 @@ func _assemble_player() -> void:
 		add_child(handling)
 		handling.setup(bike, scorer, hud)
 		garage_menu.handling = handling
+		GrindKit.attach(bike, String(venue_id), world, layer)   # rails, grinds, spot records
 		_apply_dirt_materials()
 
 	timer = VenueTimer.new()

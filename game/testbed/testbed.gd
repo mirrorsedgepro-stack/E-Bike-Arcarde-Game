@@ -125,6 +125,7 @@ func _ready() -> void:
 	add_child(handling)
 	handling.setup(bike, scorer, hud)
 	garage_menu.handling = handling
+	GrindKit.attach(bike, "testbed", _world, stunt_layer)   # rails, grinds, spot records
 
 	# Physics-driven effects; the director finds the bike through the
 	# "player_bike" group on its own.

@@ -67,6 +67,7 @@ func _ready() -> void:
 	add_child(handling)
 	handling.setup(bike, scorer, session.hud)
 	garage_menu.handling = handling
+	GrindKit.attach(bike, String(session.map_def.id) if session.map_def != null else "", session.world, layer)   # rails, grinds, spot records
 
 	scoreboard = ScoreboardHud.new()
 	scoreboard.name = "ScoreboardHud"

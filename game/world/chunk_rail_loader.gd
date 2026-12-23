@@ -56,6 +56,16 @@ var _chunks := {}                  # Vector2i -> entry Dictionary
 var _pending: Array[Vector2i] = []
 
 
+## Creates the loader under `parent` and attaches it to `streamer`.
+static func install(parent: Node, streamer: Node, p_map_dir: String) -> ChunkRailLoader:
+	var loader := ChunkRailLoader.new()
+	loader.name = "ChunkRailLoader"
+	loader.map_dir = p_map_dir
+	parent.add_child(loader)
+	loader.attach(streamer)
+	return loader
+
+
 func attach(streamer: Node) -> void:
 	_streamer = streamer
 	streamer.connect(&"chunk_loaded", _on_chunk_loaded)
@@ -109,6 +119,7 @@ func load_chunk(coord: Vector2i) -> void:
 		"result": {}, "task": -1, "nodes": [],
 	}
 	_chunks[coord] = entry
+	GrindLook.material(0)              # create the shared materials here, never first on a worker
 	entry["task"] = WorkerThreadPool.add_task(_job.bind(entry), false, "rails %d,%d" % [coord.x, coord.y])
 	_pending.append(coord)
 	set_process(true)
@@ -167,6 +178,7 @@ func _job(entry: Dictionary) -> void:
 			else:
 				var d := GrindRailData.from_record(rec)
 				if d.is_valid():
+					d.planned = GrindRailIndex.plan_cells(d)
 					out.append(d)
 		res["rails"] = out
 	if build_visuals and not bool(entry["cancelled"]):
@@ -271,8 +283,8 @@ func _collect(e: Dictionary) -> void:
 	# Registration in slices of 64 rails so one op stays far below the budget.
 	var at := 0
 	while at < rails.size():
-		ops.append([0, rails.slice(at, at + 64)])
-		at += 64
+		ops.append([0, rails.slice(at, at + 32)])
+		at += 32
 	if res["scene"] != null:
 		ops.append([1, res["scene"]])
 	for faces: PackedVector3Array in res["pieces"]:
@@ -318,7 +330,10 @@ func _run(budget_us: float) -> void:
 		var op: Array = ops.pop_front()
 		var t1 := Time.get_ticks_usec()
 		_run_op(e, op)
-		e["main_us"] = int(e["main_us"]) + Time.get_ticks_usec() - t1
+		var took := Time.get_ticks_usec() - t1
+		e["main_us"] = int(e["main_us"]) + took
+		if op[0] == 0:
+			e["rails_us"] = int(e.get("rails_us", 0)) + took
 		ran += 1
 		if op[0] == 3:
 			_pending.remove_at(0)
@@ -376,6 +391,6 @@ func _run_op(e: Dictionary, op: Array) -> void:
 			stats["col_tris"] += int(res["col_tris"])
 			stats["surfaces"] += int(res["surfaces"])
 			chunk_report[coord] = {"rails": count, "main_ms": main_ms, "worker_ms": worker_ms, "tris": res["tris"],
-				"col_tris": res["col_tris"], "surfaces": res["surfaces"]}
+				"col_tris": res["col_tris"], "surfaces": res["surfaces"], "rails_ms": int(e.get("rails_us", 0)) / 1000.0}
 			e["result"] = {}
 			rails_loaded.emit(coord, count)

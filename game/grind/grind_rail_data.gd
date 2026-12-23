@@ -25,6 +25,8 @@ var node: Node3D
 var solid: PhysicsBody3D
 ## Bookkeeping of GrindRailIndex.
 var cells: Array[Vector2i] = []
+## Cells computed ahead of GrindRailIndex.add() (worker thread); emptied by add().
+var planned: Array[Vector2i] = []
 var stamp := 0
 var owner_key: Variant = null
 
