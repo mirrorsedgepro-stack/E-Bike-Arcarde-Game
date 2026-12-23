@@ -49,6 +49,13 @@ const SURFACE_ROUGHNESS: PackedFloat32Array = [0.9, 0.12, 0.35, 0.7, 0.95, 1.0, 
 
 var spawn_transform := Transform3D.IDENTITY
 var vfx: VfxDirector
+var garage: Garage
+var garage_menu: GarageMenu
+var scorer: StuntScorer
+var stunt_hud: StuntHud
+var rider: RiderRig
+
+var _garage_dirty := false
 
 var _grid_texture: ImageTexture
 var _materials: Array[StandardMaterial3D] = []
@@ -76,8 +83,41 @@ func _ready() -> void:
 	_build_wood_ramp()
 	_build_wet_patch()
 
+	# Garage: owned bikes + fitted parts decide what the player rides.
+	garage = Garage.new()
+	garage.name = "Garage"
+	add_child(garage)
+	garage.apply_to_bike(bike)
+	hud.refresh_bike_name()
+	garage.active_bike_changed.connect(func(_id: StringName) -> void: _garage_dirty = true)
+	garage.loadout_changed.connect(func(id: StringName) -> void:
+		if id == garage.get_active_bike_id():
+			_garage_dirty = true)
+	garage_menu = GarageMenu.new()
+	garage_menu.name = "GarageMenu"
+	add_child(garage_menu)
+	garage_menu.closed.connect(_on_garage_closed)
+
 	_place_spawn()
 	bike.crashed.connect(_on_bike_crashed)
+
+	# IK rider with tricks and ragdoll bails (binds to its parent bike).
+	rider = RiderRig.new()
+	rider.name = "RiderRig"
+	rider.process_mode = Node.PROCESS_MODE_PAUSABLE
+	bike.add_child(rider)
+
+	# Stunt detection, combos and cash.
+	scorer = StuntScorer.new()
+	scorer.name = "StuntScorer"
+	add_child(scorer)
+	var stunt_layer := CanvasLayer.new()
+	stunt_layer.name = "StuntLayer"
+	add_child(stunt_layer)
+	stunt_hud = StuntHud.new()
+	stunt_hud.name = "StuntHud"
+	stunt_layer.add_child(stunt_hud)
+	stunt_hud.set_scorer(scorer)
 
 	# Physics-driven effects; the director finds the bike through the
 	# "player_bike" group on its own.
@@ -93,6 +133,8 @@ func _ready() -> void:
 		feedback.name = "Feedback"
 		add_child(feedback)
 	hud.vfx = vfx
+	_apply_dirt_materials()
+	_top_up_charge()
 
 
 func _place_spawn() -> void:
@@ -112,11 +154,59 @@ func _unhandled_input(event: InputEvent) -> void:
 	elif event.is_action_pressed(&"reset_bike"):
 		reset_bike(_upright_here())
 	elif event.is_action_pressed(&"next_bike"):
-		bike.preset = ((bike.preset + 1) % EBikeBody3D.PRESET_COUNT) as EBikeBody3D.Preset
-		bike.rebuild()
-		hud.refresh_bike_name()
-		_place_spawn_height_only()
-		reset_bike(_upright_here())
+		var owned := garage.get_owned_bikes()
+		if owned.size() > 1:
+			garage.set_active_bike(owned[(owned.find(garage.get_active_bike_id()) + 1) % owned.size()])
+			_refit_bike()
+	elif event.is_action_pressed(&"open_garage") and not garage_menu.is_open():
+		get_tree().paused = true      # the menu pauses nothing itself
+		garage_menu.open()
+
+
+func _on_garage_closed() -> void:
+	get_tree().paused = false
+	if _garage_dirty:
+		_refit_bike()
+	SaveGame.save_if_dirty()
+
+
+## Rebuild the bike from the garage's active bike + fitted parts.
+func _refit_bike() -> void:
+	_garage_dirty = false
+	garage.apply_to_bike(bike)
+	hud.refresh_bike_name()
+	rider.rebuild_mounts()
+	_apply_dirt_materials()
+	_place_spawn_height_only()
+	reset_bike(_upright_here())
+
+
+## Swap the placeholder bike's plain materials for the mud/dust accumulation
+## shader (same tint), so off-road riding visibly coats the bike. The visuals
+## are rebuilt with the bike, so this runs after every rebuild.
+func _apply_dirt_materials() -> void:
+	var visual := bike.get_node_or_null(^"Visual")
+	if visual == null:
+		return
+	for node: Node in visual.find_children("*", "MeshInstance3D", true, false):
+		var mesh := node as MeshInstance3D
+		var base := mesh.material_override as StandardMaterial3D
+		if base == null or base.emission_enabled or base.transparency != BaseMaterial3D.TRANSPARENCY_DISABLED:
+			continue
+		var dirt := VfxDirtAccumulator.make_material(base.albedo_color)
+		dirt.set_shader_parameter(&"roughness_scale", base.roughness)
+		dirt.set_shader_parameter(&"metallic_scale", base.metallic)
+		mesh.material_override = dirt
+		vfx.register_dirt_mesh(mesh)
+
+
+## A completely full pack accepts no regen, which removes engine braking and
+## makes wheelies harder to hold; start a touch below full.
+func _top_up_charge() -> void:
+	await get_tree().physics_frame
+	await get_tree().physics_frame
+	if bike.has_method(&"set_state_of_charge"):
+		bike.call(&"set_state_of_charge", 0.95)
 
 
 func reset_bike(xf: Transform3D) -> void:
@@ -126,6 +216,9 @@ func reset_bike(xf: Transform3D) -> void:
 	await get_tree().physics_frame
 	await get_tree().physics_frame
 	chase_camera.snap()
+	rider.recover()
+	if bike.has_method(&"set_state_of_charge"):
+		bike.call(&"set_state_of_charge", 0.95)
 
 
 func _place_spawn_height_only() -> void:

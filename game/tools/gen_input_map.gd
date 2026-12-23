@@ -48,6 +48,8 @@ func _initialize() -> void:
 		# L3: Triangle / Y is a trick button while the stunt modifier is held.
 		"next_bike": [_button(JOY_BUTTON_LEFT_STICK), _key(KEY_TAB)],
 		"pause": [_button(JOY_BUTTON_START), _key(KEY_ESCAPE)],
+		# Share / mic button where the pad has one; G on the keyboard.
+		"open_garage": [_button(JOY_BUTTON_MISC1), _key(KEY_G)],
 		"debug_overlay": [_key(KEY_F3)],
 	}
 	for action: String in actions:

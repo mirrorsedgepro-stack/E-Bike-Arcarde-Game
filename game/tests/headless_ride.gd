@@ -256,6 +256,10 @@ func _begin_trick_drop() -> void:
 	xf.origin.y = _bike.get_spec().geo.com_height + DROP_HEIGHT
 	_bike.reset_bike(xf)
 	_bike.set_input(0.0, 0.0, 0.0, 0.0)
+	# The testbed's rider rig writes the trick inputs every tick; park it so
+	# this scripted hands-off value is what the core sees.
+	if _testbed.rider != null:
+		_testbed.rider.process_mode = Node.PROCESS_MODE_DISABLED
 	_bike.set_trick_input(0.0, 1.0)
 	_drop_max_ground_time = 0.0
 	_enter(Phase.TRICK_DROP)

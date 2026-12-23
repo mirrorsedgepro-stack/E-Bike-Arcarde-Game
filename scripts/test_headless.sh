@@ -49,4 +49,13 @@ if [[ -f "${ROOT}/game/tests/vfx_logic_test.gd" ]]; then
     run_case "vfx logic" '' -s res://tests/vfx_logic_test.gd
 fi
 
+run_case "stunt logic" 'STUNT LOGIC TEST: PASS' -s res://tests/stunt_logic_test.gd
+run_case "stunt ride" 'STUNT RIDE: PASS' --fixed-fps 120 res://tests/stunt_ride_test.tscn
+run_case "rider logic" 'RIDER LOGIC: PASS' -s res://tests/rider_logic_test.gd
+run_case "rider ride" 'RIDER RIDE: PASS' --fixed-fps 120 res://tests/rider_ride_test.tscn
+run_case "garage logic" 'PASS' -s res://tests/garage_logic_test.gd
+run_case "garage menu" 'PASS' -s res://tests/garage_menu_test.gd
+run_case "garage ride" 'PASS' --fixed-fps 120 res://tests/garage_ride_test.tscn
+run_case "demo reel" 'crashes 0' --fixed-fps 120 res://demo/demo_reel.tscn -- --check
+
 exit "${status}"

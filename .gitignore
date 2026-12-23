@@ -12,3 +12,8 @@ game/assets/**
 !game/assets/**/manifest*.json
 assets_cache/
 .venv/
+
+# User-supplied source models: large, third-party licences - never commit
+/3d models/
+
+.claude/
