@@ -19,6 +19,10 @@ const ST_LANE_CHANGE := 3
 const ST_DORMANT := 255     ## slot not in use (no road in the chunk / low density)
 
 const PLAN_MAX := 12
+## A* bound of the ambient "head for a destination" searches. The destination
+## is in the car's own chunk; a search that needs more than this is a goal on
+## another road island and used to flood the whole 150,000-edge graph (22 ms).
+const ROUTE_SEARCH_LIMIT := 1500
 const RES_MAX := 8
 const DORMANT_Y := -1000.0
 
@@ -1385,8 +1389,8 @@ func _advance(nx: int, carry: float) -> void:
 		else:
 			# off the route (fallback turn): try to re-route once from here
 			_route_i = -1
-			if _goal >= 0 and not (nf & RoadGraph.EF_JUNCTION):
-				var path := g.find_path(nx, _goal, RoadGraph.MASK_CAR, true, RoadGraph.EF_CAR_OK)
+			if _goal >= 0 and not (nf & RoadGraph.EF_JUNCTION) and _take_search():
+				var path := g.find_path(nx, _goal, RoadGraph.MASK_CAR, true, RoadGraph.EF_CAR_OK, ROUTE_SEARCH_LIMIT)
 				if not path.is_empty():
 					_route = path
 					_route_i = 0
@@ -1406,15 +1410,26 @@ func _random_goal() -> void:
 	if table.is_empty():
 		return
 	var dest := table[int(_rand() * table.size()) % table.size()]
-	if dest == edge:
+	if dest == edge or not _take_search():
 		return
-	var path := shared.graph.find_path(edge, dest, RoadGraph.MASK_CAR, true, RoadGraph.EF_CAR_OK)
+	var path := shared.graph.find_path(edge, dest, RoadGraph.MASK_CAR, true, RoadGraph.EF_CAR_OK, ROUTE_SEARCH_LIMIT)
 	if path.size() > 2:
 		_goal = dest
 		_route = path
 		_route_i = 0
 		_plan_n = 0
 		_cancel_pending()
+
+
+# One of this tick's ambient path searches (WorldContext.path_searches_left).
+func _take_search() -> bool:
+	var c := shared.ctx
+	if c == null:
+		return true
+	if c.path_searches_left <= 0:
+		return false
+	c.path_searches_left -= 1
+	return true
 
 
 func _dead_end() -> void:

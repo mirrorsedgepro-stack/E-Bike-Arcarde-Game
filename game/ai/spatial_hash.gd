@@ -27,9 +27,21 @@ func size() -> int:
 ## Replaces the content with `agents` (anything with gx / gz / type).
 func rebuild(agents: Array) -> void:
 	_heads.clear()
-	_count = 0
+	var n := agents.size()
+	if n > _items.size():
+		_items.resize(maxi(64, n))
+		_next.resize(_items.size())
+	# insert() inlined: this runs for every awake agent every sim tick.
+	var heads := _heads
+	var c := cell
+	var i := 0
 	for a: NpcAgent in agents:
-		insert(a)
+		_items[i] = a
+		var key := (int(floor(a.gz / c)) + 32768) * 65536 + int(floor(a.gx / c)) + 32768
+		_next[i] = heads.get(key, -1)
+		heads[key] = i
+		i += 1
+	_count = n
 
 
 func insert(a: NpcAgent) -> void:

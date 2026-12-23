@@ -55,8 +55,9 @@ step_extension() {
 }
 
 step_tests() {
-    # ctest and the linters have their own steps (and CI jobs).
-    GODOT="$(godot_bin)" "${ROOT}/scripts/test_all.sh" --ci --skip-tag=lint --skip-tag=native
+    # ctest, the linters and the python unit tests have their own steps (and CI jobs; the python
+    # job is the one with numpy / Pillow / shapely installed).
+    GODOT="$(godot_bin)" "${ROOT}/scripts/test_all.sh" --ci --skip-tag=lint --skip-tag=native --skip-tag=python
 }
 
 step_python() {

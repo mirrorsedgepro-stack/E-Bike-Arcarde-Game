@@ -650,6 +650,18 @@ func _job_thread(job: Dictionary) -> void:
 	var coll: Array = []
 	if detail:
 		var road_file := "chunks/roads/%s_roads.glb" % name_stem
+		# The road meshes span the chunk, so their bounding box always reaches the
+		# pads: look at the file's vertices (read for the collision anyway) to see
+		# whether a pad really cuts into the roads before paying for the read-back.
+		var road_prims: Array = []
+		var road_prims_read := false
+		var road_rects := clear_rects
+		if not clear_rects.is_empty() and (build_visuals or build_collision):
+			_stage(job, st, "collision geometry")
+			road_prims = GlbGeometry.read(data.path_of(road_file))
+			road_prims_read = true
+			if not _prims_in_rects(road_prims, clear_rects):
+				road_rects = [] as Array[Rect2]
 		if build_visuals:
 			_stage(job, st, "load roads scene")
 			var g2 := _gpu_begin()
@@ -659,7 +671,7 @@ func _job_thread(job: Dictionary) -> void:
 				var road_tris := 0
 				for node in roads.find_children("*", "MeshInstance3D", true, false):
 					var mi := node as MeshInstance3D
-					_share_materials(mi, clear_rects)
+					_share_materials(mi, road_rects)
 					mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 					road_tris += _tri_count(mi.mesh)
 				st["tris_roads"] = road_tris
@@ -668,7 +680,9 @@ func _job_thread(job: Dictionary) -> void:
 		if build_collision:
 			_stage(job, st, "collision geometry")
 			# Collision comes from the .glb bytes, never from the GPU meshes (GlbGeometry).
-			for prim: Dictionary in GlbGeometry.read(data.path_of(road_file)):
+			if not road_prims_read:
+				road_prims = GlbGeometry.read(data.path_of(road_file))
+			for prim: Dictionary in road_prims:
 				var sid: int = prim["surface"]
 				if sid < 0:
 					sid = WorldMaterials.surface_of(prim["material"])
@@ -840,7 +854,12 @@ func _share_materials(mi: MeshInstance3D, clear_rects: Array[Rect2]) -> void:
 	var mesh := mi.mesh
 	if mesh == null:
 		return
-	if not clear_rects.is_empty():
+	# _strip_mesh() reads the vertex data back from the rendering server: 1 - 4 ms
+	# per surface, and it was 1.1 - 1.4 s of the 1.6 - 2.0 s of worker time of the
+	# 25 spawn chunks (every surface of every chunk a pad touches) to remove, most
+	# of the time, nothing. The mesh's cached bounding box says whether a pad can
+	# reach it at all.
+	if not clear_rects.is_empty() and _aabb_in_rects(mesh.get_aabb(), clear_rects):
 		mesh = _strip_mesh(mesh, clear_rects)
 		mi.mesh = mesh
 	for s in mesh.get_surface_count():
@@ -851,6 +870,28 @@ func _share_materials(mi: MeshInstance3D, clear_rects: Array[Rect2]) -> void:
 		var shared := WorldMaterials.get_slot(slot)
 		if shared != null and shared != src:
 			mesh.surface_set_material(s, shared)
+
+
+# Could a triangle of a mesh with this bounding box start inside a pad? (The
+# box is cached on the mesh: no vertex data is read.)
+static func _aabb_in_rects(box: AABB, rects: Array[Rect2]) -> bool:
+	var flat := Rect2(box.position.x, box.position.z, box.size.x, box.size.z)
+	for r in rects:
+		if r.intersects(flat, true):
+			return true
+	return false
+
+
+# Does any vertex of these GlbGeometry primitives lie inside a pad? (CPU data
+# from the file: decides whether the chunk-wide road meshes need stripping.)
+static func _prims_in_rects(prims: Array, rects: Array[Rect2]) -> bool:
+	for prim: Dictionary in prims:
+		var verts: PackedVector3Array = prim["verts"]
+		for v: Vector3 in verts:
+			for r in rects:
+				if v.x >= r.position.x and v.z >= r.position.y and v.x <= r.end.x and v.z <= r.end.y:
+					return true
+	return false
 
 
 static func _in_rects(x: float, z: float, rects: Array[Rect2]) -> bool:

@@ -53,8 +53,20 @@ signal player_info_changed(id: int, level: int, title: int)
 signal progression_received(ledger: Dictionary)
 ## The server refused the last banked combo (text from its NOTICE).
 signal combo_refused(text: String)
+## Spot Builder pieces on the server's map (docs/NETWORK.md 12f). `pieces`: the
+## rows of this message, [{ id, owner (player id, 0 = not connected), type
+## (P.SPOT_PIECE_IDS index), pos (GLOBAL metres), rot }]; `whole_begin` = a
+## complete table starts with this message (forget the pieces you had).
+## `spot_pieces` has them all, by id.
+signal spot_pieces_added(pieces: Array, whole_begin: bool)
+signal spot_pieces_removed(ids: PackedInt64Array)
+## The server did not do this client's last SPOT_PIECE_ADD / _REMOVE (P.SPR_*).
+signal spot_piece_refused(reason: int, text: String)
 
 enum State { OFFLINE, CONNECTING, HANDSHAKE, ONLINE }
+
+## Every NetClient in the tree (the Spot Builder looks its server up here).
+const GROUP := &"net_client"
 
 const P := preload("res://net/net_protocol.gd")
 const CONNECT_TIMEOUT_MS := 5000
@@ -107,6 +119,11 @@ var player_uid := PackedByteArray()
 ## What the server last reported about this player id ({} before it did).
 var server_progression: Dictionary = {}
 var scoreboard: Array = []
+## Spot Builder pieces on the server's map: piece id -> { id, owner, type, pos
+## (global), rot }, and the server's limits (0 = the server has it switched off).
+var spot_pieces: Dictionary = {}
+var spot_piece_cap_player := 0
+var spot_piece_cap_map := 0
 ## Rail spot records of the server's map: spot id (String) -> Array[MODE_COUNT]
 ## of { distance_m, distance_holder, xp, xp_holder } (null = no record in that mode).
 var spot_table: Dictionary = {}
@@ -158,6 +175,7 @@ var _early_spots: Array[PackedByteArray] = []
 
 
 func _ready() -> void:
+	add_to_group(GROUP)
 	if source == null:
 		source = NetBikeSource.new(get_tree())
 
@@ -212,6 +230,7 @@ func disconnect_from(text: String = "disconnected") -> void:
 	var was := state
 	_close_transport()
 	roster.clear()
+	spot_pieces.clear()
 	my_id = 0
 	_set_state(State.OFFLINE)
 	if was == State.ONLINE:
@@ -294,6 +313,24 @@ func send_spot_result(spot_id: String, distance_m: float, xp: int, duration_s: f
 		return
 	_send_reliable(NetMessages.encode_spot_result(spot_id, distance_m, xp, duration_s, entry_speed, peak_speed,
 			handling_mode if mode < 0 else mode), P.CH_EVENT)
+
+
+## Spot Builder: asks the server to place a piece (P.SPOT_PIECE_IDS index) at
+## a GLOBAL position. The piece exists once `spot_pieces_added` names it; a
+## refusal arrives as `spot_piece_refused`. False = not sent (offline, bad type).
+func send_spot_piece_add(type: int, global_pos: Vector3, rot: Quaternion) -> bool:
+	if state != State.ONLINE or type < 0 or type >= P.SPOT_PIECE_IDS.size() or not global_pos.is_finite():
+		return false
+	_send_reliable(NetMessages.encode_spot_piece_add(type, global_pos, rot), P.CH_EVENT)
+	return true
+
+
+## Spot Builder: asks the server to remove a piece (only its owner may).
+func send_spot_piece_remove(piece_id: int) -> bool:
+	if state != State.ONLINE or piece_id <= 0:
+		return false
+	_send_reliable(NetMessages.encode_spot_piece_remove(piece_id), P.CH_EVENT)
+	return true
 
 
 ## { distance_m, distance_holder, xp, xp_holder } of a spot in one mode, {} when
@@ -454,6 +491,7 @@ func _handle_transport_closed() -> void:
 	var was := state
 	_close_transport()
 	roster.clear()
+	spot_pieces.clear()
 	_set_state(State.OFFLINE)
 	if was == State.ONLINE:
 		disconnected.emit(_reject_text if not _reject_text.is_empty() else "server closed the connection")
@@ -542,7 +580,7 @@ func _on_packet(peer: int, data: PackedByteArray) -> void:
 			_early_spots = []
 			for pkt: PackedByteArray in early:
 				_on_packet(1, pkt)
-		elif type == P.MSG_SPOT_RECORDS and _early_spots.size() < 32:
+		elif (type == P.MSG_SPOT_RECORDS or type == P.MSG_SPOT_PIECES) and _early_spots.size() < 40:
 			_early_spots.append(data)
 		return
 	if state != State.ONLINE:
@@ -617,6 +655,9 @@ func _on_packet(peer: int, data: PackedByteArray) -> void:
 				server_map_id = mc.map_id
 				if server_map_state == P.MAP_LOBBY:
 					spot_table.clear()         # records belong to a map (a loaded map sends its whole table, on the bulk channel)
+					if not spot_pieces.is_empty():
+						spot_pieces.clear()    # so do the built pieces
+						spot_pieces_added.emit([], true)
 				picker_id = mc.picker if server_map_state == P.MAP_LOBBY else 0
 				map_changed.emit(mc.state, mc.map_id, mc.picker)
 		P.MSG_PLAYER_MODE:
@@ -637,6 +678,38 @@ func _on_packet(peer: int, data: PackedByteArray) -> void:
 					var who: Dictionary = roster.get(row.id, {})
 					row["name"] = str(who.get("name", "Rider %d" % row.id))
 				scoreboard_updated.emit(scoreboard)
+		P.MSG_SPOT_PIECES:
+			var sp := NetMessages.decode_spot_pieces(data)
+			if sp.is_empty():
+				malformed_in += 1
+			else:
+				var begin := (int(sp.flags) & P.SPOT_FULL_BEGIN) != 0
+				if begin:
+					spot_pieces.clear()
+				spot_piece_cap_player = sp.cap_player
+				spot_piece_cap_map = sp.cap_map
+				var fresh: Array = []
+				for piece: Dictionary in sp.pieces:
+					# Bounded whatever the server says: a table never grows past the hard cap.
+					if spot_pieces.size() >= P.SPOT_PIECE_HARD_PER_MAP and not spot_pieces.has(piece.id):
+						continue
+					spot_pieces[piece.id] = piece
+					fresh.append(piece)
+				spot_pieces_added.emit(fresh, begin)
+		P.MSG_SPOT_PIECE_GONE:
+			var sg := NetMessages.decode_spot_piece_gone(data)
+			if sg.is_empty():
+				malformed_in += 1
+			else:
+				for pid: int in sg.ids:
+					spot_pieces.erase(pid)
+				spot_pieces_removed.emit(sg.ids)
+		P.MSG_SPOT_PIECE_REFUSED:
+			var sf := NetMessages.decode_spot_piece_refused(data)
+			if sf.is_empty():
+				malformed_in += 1
+			else:
+				spot_piece_refused.emit(sf.reason, P.spot_piece_refusal_text(sf.reason))
 		P.MSG_SPOT_RECORDS:
 			var sr := NetMessages.decode_spot_records(data)
 			if sr.is_empty():
@@ -786,13 +859,14 @@ func _wire_game() -> void:
 		bike_id = String(_garage.call(&"get_active_bike_id"))
 		var sp: Variant = _garage.call(&"build_spec", StringName(bike_id))
 		if typeof(sp) == TYPE_DICTIONARY:
-			spec = sp
+			spec = _with_look(sp, bike_id)
 		bike_tier = _garage_tier(bike_id)
 	elif spec.is_empty():
 		var bike := tree.get_first_node_in_group(&"player_bike")
 		if bike != null and bike.has_method(&"get_spec"):
 			spec = bike.call(&"get_spec")
 			bike_id = str(spec.get("name", "bike"))
+			spec = _with_look(spec, "")
 	_load_identity(tree)
 	if _wired:
 		return
@@ -864,4 +938,37 @@ func _on_local_loadout_changed(_id: Variant = null) -> void:
 		return
 	var id := String(_garage.call(&"get_active_bike_id"))
 	var sp: Variant = _garage.call(&"build_spec", StringName(id))
-	send_loadout(id, sp if typeof(sp) == TYPE_DICTIONARY else {}, _garage_tier(id))
+	send_loadout(id, _with_look(sp, id) if typeof(sp) == TYPE_DICTIONARY else {}, _garage_tier(id))
+
+
+# The spec plus its "look" block (RemoteBikeProxy.look_from): paint, wrap
+# pattern, bars, pegs and preset, so the others draw this bike as it is here.
+# From the garage when there is one, else from what the bike node carries.
+# Left out when the spec would no longer fit MAX_SPEC_BYTES.
+func _with_look(p_spec: Dictionary, id: String) -> Dictionary:
+	var cosmetics := {}
+	var flags := {}
+	var loadout := {}
+	var preset := 1
+	var bike := get_tree().get_first_node_in_group(&"player_bike") if is_inside_tree() else null
+	if _garage != null and is_instance_valid(_garage) and id != "" and _garage.has_method(&"get_cosmetics"):
+		var sid := StringName(id)
+		cosmetics = _garage.call(&"get_cosmetics", sid)
+		if _garage.has_method(&"get_flags"):
+			flags = _garage.call(&"get_flags", sid)
+		if _garage.has_method(&"get_loadout"):
+			loadout = _garage.call(&"get_loadout", sid)
+		var cat: Variant = _garage.get(&"catalog")
+		if cat != null and cat.has_method(&"bike"):
+			preset = int((cat.call(&"bike", sid) as Dictionary).get("preset", 1))
+	elif bike != null:
+		cosmetics = bike.get_meta(&"garage_cosmetics", {})
+		flags = bike.get_meta(&"garage_flags", {})
+		loadout = bike.get_meta(&"garage_loadout", {})
+		if cosmetics.is_empty() and bike.get(&"frame_color") is Color:
+			cosmetics = {"frame": bike.get(&"frame_color")}
+		if bike.get(&"preset") is int:
+			preset = bike.get(&"preset")
+	var out := p_spec.duplicate()
+	out[RemoteBikeProxy.LOOK_KEY] = RemoteBikeProxy.look_from(cosmetics, flags, loadout, preset)
+	return out if not NetMessages.spec_to_json(out).is_empty() else p_spec

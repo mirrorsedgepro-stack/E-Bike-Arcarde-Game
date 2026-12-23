@@ -1,0 +1,36 @@
+[gd_resource type="Resource" script_class="EventDef" format=3]
+
+[ext_resource type="Script" path="res://events/event_def.gd" id="1_regpi"]
+
+[resource]
+script = ExtResource("1_regpi")
+id = &"testbed_foam_session"
+title = "Foam Pit Session"
+description = "60 seconds on the foam ramp. Flights caught by the pit count at the sketchy-landing rate."
+map_id = &"testbed"
+type = 1
+order = 20
+marker_position = Vector3(-250, 0, 56)
+start_position = Vector3(-258, 0, 50)
+route = PackedVector3Array()
+medals = PackedFloat32Array(110, 70, 35)
+medals_by_tier = {
+1: PackedFloat32Array(110, 75, 35),
+2: PackedFloat32Array(110, 70, 35),
+3: PackedFloat32Array(120, 80, 40),
+4: PackedFloat32Array(110, 70, 35)
+}
+cash = PackedInt32Array(300, 120, 50)
+xp = PackedInt32Array(500, 220, 90)
+discipline = &"mx_air"
+reference = {
+"factors": [1.5, 1.0, 0.5],
+"notes": "",
+"pilot": "foam",
+"rider": "EventPilot",
+"route_m": 0.0,
+"t1": 76.0,
+"t2": 74.0,
+"t3": 81.0,
+"t4": 74.0
+}

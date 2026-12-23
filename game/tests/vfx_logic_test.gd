@@ -128,6 +128,7 @@ func _main() -> void:
 	_run("dirt: instance shader parameters reach registered meshes", _t_dirt_push)
 	_run("police lightbar: patterns strobe red/blue", _t_lightbar)
 	_run("heli searchlight: smoothed tracking and low-altitude wash", _t_heli)
+	_run("every one of the 10 surfaces answers a slide, a tail scrape and a landing", _t_surface_matrix)
 	_run("no telemetry / freed bike is handled", _t_no_bike)
 
 	print("")
@@ -554,6 +555,85 @@ func _t_landing() -> bool:
 	_check(_live(&"landing") > 100, "burst not booked in the budget: %d" % _live(&"landing"))
 	_steps(600)
 	_check(_live(&"landing") == 0, "burst never drained: %d" % _live(&"landing"))
+	return true
+
+
+## What the rider sees on each surface, for four things they do: brake the rear
+## wheel into a slide, spin it up, drag the tail, land a jump. Printed as a
+## table, and every cell that has to show something is checked.
+func _t_surface_matrix() -> bool:
+	var names := ["dry asphalt", "wet asphalt", "paint/metal", "pump tarmac", "hardpack", "gravel", "mud", "sand", "grass", "wood"]
+	var airborne := [&"burnout", &"roost", &"gravel", &"sand", &"wet_spray", &"sparks"]
+	var peak_total := 0
+	for surf: int in 10:
+		var cells: PackedStringArray = []
+		# 1. rear brake slide at 40 km/h
+		_fresh(surf, 11.0)
+		_vfx.burnout.marks.clear()
+		_bike.telemetry["rear_slip_ratio"] = -0.9
+		_bike.telemetry["rear_locked"] = true
+		_bike.telemetry["rear_spin"] = 0.0
+		for i: int in 40:
+			_bike.advance(0.18)
+			_vfx.step(DT)
+		var marks: int = _vfx.get_stats()["decals"]
+		var shown := ""
+		for fx: StringName in airborne:
+			if _fx(fx) > 0.0:
+				shown += " %s %.2f" % [fx, _fx(fx)]
+		_check(marks >= 10, "%s: a locked rear wheel leaves no mark (%d segments in 7 m)" % [names[surf], marks])
+		if surf != 2 and surf != 9:       # paint and timber: a mark, nothing in the air
+			_check(shown != "", "%s: a locked rear wheel throws nothing up" % names[surf])
+		cells.append("brake slide: %d marks,%s" % [marks, shown if shown != "" else " -"])
+		peak_total = maxi(peak_total, int(_vfx.get_stats()["total"]))
+		# 2. wheelspin
+		_fresh(surf, 8.0)
+		_vfx.burnout.marks.clear()
+		_bike.telemetry["rear_slip_ratio"] = 0.7
+		_bike.telemetry["rear_spin"] = 16.0 / 0.34
+		_bike.telemetry["wheel_torque"] = 500.0
+		for i: int in 40:
+			_bike.advance(0.13)
+			_vfx.step(DT)
+		shown = ""
+		for fx: StringName in airborne:
+			if _fx(fx) > 0.0:
+				shown += " %s %.2f" % [fx, _fx(fx)]
+		if surf != 2 and surf != 9:
+			_check(shown != "", "%s: wheelspin throws nothing up" % names[surf])
+		_check(int(_vfx.get_stats()["decals"]) >= 8, "%s: wheelspin leaves no mark" % names[surf])
+		cells.append("wheelspin: %d marks,%s" % [int(_vfx.get_stats()["decals"]), shown if shown != "" else " -"])
+		peak_total = maxi(peak_total, int(_vfx.get_stats()["total"]))
+		# 3. tail scrape at 30 km/h (wheelie past the balance point)
+		_fresh(surf, 8.3)
+		_bike.telemetry["tail_contact"] = true
+		_bike.telemetry["tail_scrape_speed"] = 8.3
+		_bike.telemetry["tail_surface"] = surf
+		_steps(5)
+		var sparks := _fx(&"sparks")
+		var dust := _fx(&"roost")
+		if surf == 9:
+			_check(sparks == 0.0 and dust == 0.0, "timber: a dragging tail neither sparks nor dusts")
+		else:
+			_check((sparks > 0.0) != (dust > 0.0), "%s: a dragging tail gives sparks %.2f and dust %.2f (want exactly one)" % [names[surf], sparks, dust])
+			_check((sparks > 0.0) == VfxSurface.in_mask(surf, VfxSurface.SPARK_MASK), "%s: sparks on the wrong kind of surface" % names[surf])
+		cells.append("scrape: %s" % ("sparks %.2f" % sparks if sparks > 0.0 else ("dust %.2f" % dust if dust > 0.0 else "-")))
+		# 4. landing
+		_fresh(surf, 8.0)
+		_bursts.clear()
+		_fly_and_land(5.0, 0.0, surf)
+		_steps(1)
+		_check(_bursts.size() == 1 and _live(&"landing") > 50, "%s: no landing puff" % names[surf])
+		var land: Node = _vfx.get_effect(&"landing")
+		var tint: Color = land.emitters[0].process_material.color
+		_check(tint.is_equal_approx(VfxSurface.tint(surf).darkened(0.2)), "%s: landing debris is not in the surface's colour" % names[surf])
+		cells.append("landing: %d" % _live(&"landing"))
+		peak_total = maxi(peak_total, int(_vfx.get_stats()["total"]))
+		print("      %-12s %s" % [names[surf], " | ".join(cells)])
+	_check(peak_total <= int(_vfx.particle_cap), "the surface matrix went over the particle cap (%d of %d)" % [peak_total, int(_vfx.particle_cap)])
+	print("      most particles alive in any cell: %d (cap %d)" % [peak_total, int(_vfx.particle_cap)])
+	_fresh()
+	_vfx.burnout.marks.clear()
 	return true
 
 

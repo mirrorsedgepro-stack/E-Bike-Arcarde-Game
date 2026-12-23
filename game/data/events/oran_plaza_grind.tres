@@ -1,0 +1,33 @@
+[gd_resource type="Resource" script_class="EventDef" format=3]
+
+[ext_resource type="Script" path="res://events/event_def.gd" id="1_c8l5v"]
+
+[resource]
+script = ExtResource("1_c8l5v")
+id = &"oran_plaza_grind"
+title = "Plaza Long Bar"
+description = "Longest single grind on the 32 m bar of the pump plaza in 75 seconds."
+map_id = &"oran_park"
+type = 2
+order = 60
+marker_position = Vector3(29, 100.3, 99)
+marker_radius = 2.0
+start_position = Vector3(30.5, 100.3, 108.5)
+start_yaw_deg = -90.0
+route = PackedVector3Array()
+duration_s = 75.0
+spot_id = &"pump_plaza_longbar_01"
+medals = PackedFloat32Array(28, 18.5, 9)
+cash = PackedInt32Array(600, 250, 100)
+xp = PackedInt32Array(900, 400, 150)
+discipline = &"rail_spot"
+reference = {
+"factors": [0.9, 0.6, 0.3],
+"notes": "",
+"rider": "EventPilot, empty streets",
+"route_m": 0.0,
+"t1": 31.4,
+"t2": 31.4,
+"t3": 31.4,
+"t4": 31.4
+}

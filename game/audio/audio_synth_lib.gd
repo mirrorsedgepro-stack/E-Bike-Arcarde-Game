@@ -14,19 +14,27 @@ static func make(id: StringName, rate: int) -> PackedFloat32Array:
 	var rng := RandomNumberGenerator.new()
 	rng.seed = hash(String(id)) & 0x7fffffff
 	match id:
-		# Cycles per 0.2 s loop (x5 = Hz): 20 = 100 Hz, 32 = 160 Hz, 44 = 220 Hz.
-		# A partial one cycle off its neighbour beats at 5 Hz.
+		# Motor loops: cycles per 0.4 s loop (x2.5 = Hz at pitch 1). A partial
+		# one cycle off its neighbour beats at 2.5 Hz. The game plays them at
+		# pitch 0.4 .. 2.2 (AudioRideModel), so the strong lines are placed to
+		# stay below ~2 kHz at the top and above ~60 Hz at the bottom; what
+		# lands in the 2-5 kHz band at full pitch is kept under a fifth of
+		# the energy (tools/spectro_summary.py prints it).
 		&"motor_hub":
-			return _partials(rate, 0.2, [[20, 0.50], [40, 0.34], [60, 0.12], [120, 0.30], [121, 0.13], [240, 0.12], [242, 0.05], [360, 0.05]], 0.03, rng)
+			# 150 Hz hum and its harmonics, slot-harmonic buzz around 900 Hz.
+			return _partials(rate, 0.4, [[60, 0.42], [120, 0.36], [180, 0.16], [181, 0.08], [360, 0.22], [362, 0.10], [540, 0.06], [720, 0.03]], 0.03, rng)
 		&"motor_mid":
-			return _partials(rate, 0.2, [[32, 0.22], [64, 0.18], [128, 0.14], [224, 0.50], [225, 0.20], [192, 0.16], [256, 0.16], [448, 0.20], [450, 0.08], [672, 0.07]], 0.025, rng)
+			# 160 Hz electrical tone, gear-mesh whine at 700 Hz (beating pair) with weak overtones.
+			return _partials(rate, 0.4, [[64, 0.26], [128, 0.22], [192, 0.12], [280, 0.46], [281, 0.18], [283, 0.10], [560, 0.16], [563, 0.07], [840, 0.05]], 0.025, rng)
 		&"motor_hv":
-			return _partials(rate, 0.2, [[44, 0.14], [88, 0.10], [264, 0.45], [265, 0.30], [528, 0.34], [530, 0.20], [792, 0.18], [795, 0.10]], 0.02, rng)
+			# 900 Hz inverter tone (beating pair), octave above it, a low 220 Hz body.
+			return _partials(rate, 0.4, [[88, 0.18], [176, 0.14], [360, 0.44], [362, 0.26], [720, 0.20], [723, 0.10], [1080, 0.07], [1084, 0.035]], 0.02, rng)
 		&"motor_regen":
 			return _tremolo(_partials(rate, 0.2, [[32, 0.15], [96, 0.40], [98, 0.34], [160, 0.24], [288, 0.20], [291, 0.14]], 0.03, rng), 3, 0.35)
 		&"motor_pwm":
-			# 0.125 s loop (x8 = Hz): 650 cycles = 5.2 kHz carrier, +-37 cycles = +-296 Hz sidebands.
-			return _partials(rate, 0.125, [[650, 0.50], [613, 0.22], [687, 0.22], [576, 0.10], [724, 0.10], [975, 0.26], [938, 0.10], [1012, 0.10]], 0.04, rng)
+			# 0.125 s loop (x8 = Hz): 650 cycles = 5.2 kHz carrier, +-37 cycles = +-296 Hz sidebands;
+			# the 7.8 kHz overtone is kept weak (it only adds hiss at the level this layer plays at).
+			return _partials(rate, 0.125, [[650, 0.50], [613, 0.22], [687, 0.22], [576, 0.10], [724, 0.10], [975, 0.10], [938, 0.04], [1012, 0.04]], 0.04, rng)
 		&"roll_asphalt":
 			return _roll_asphalt(rate, rng)
 		&"roll_wet":
@@ -40,13 +48,13 @@ static func make(id: StringName, rate: int) -> PackedFloat32Array:
 		&"roll_sand":
 			return _tremolo(_bed(rate, 1.0, rng, [[750.0, 0.5, 1.0], [240.0, 0.7, 0.6]]), 3, 0.25)
 		&"roll_grass":
-			return _tremolo(_bed(rate, 1.0, rng, [[2900.0, 0.5, 1.0], [130.0, 0.9, 0.45]]), 11, 0.45)
+			return _tremolo(_bed(rate, 1.0, rng, [[1100.0, 0.5, 1.0], [130.0, 0.9, 0.45]]), 11, 0.45)
 		&"roll_wood":
 			return _roll_grainy(rate, rng, 480.0, 0.7, 0.30, 15.0, 0.030, 0.060, 170.0, 330.0, true, 1.0)
 		&"skid_squeal":
 			return _skid_squeal(rate, rng)
 		&"skid_wet":
-			return _tremolo(_bed(rate, 0.7, rng, [[3200.0, 0.5, 1.0], [520.0, 0.6, 0.5]]), 9, 0.2)
+			return _tremolo(_bed(rate, 0.7, rng, [[1900.0, 0.5, 1.0], [520.0, 0.6, 0.6]]), 9, 0.2)
 		&"skid_scrabble":
 			return _skid_scrabble(rate, rng)
 		&"wind":
@@ -87,6 +95,8 @@ static func make(id: StringName, rate: int) -> PackedFloat32Array:
 			return _siren(rate, 0.72, 1)
 		&"siren_hilo":
 			return _siren(rate, 1.1, 2)
+		&"npc_car":
+			return _npc_car(rate, rng)
 	return PackedFloat32Array()
 
 
@@ -226,11 +236,11 @@ static func _roll_grainy(rate: int, rng: RandomNumberGenerator, bed_f: float, be
 
 
 static func _roll_asphalt(rate: int, rng: RandomNumberGenerator) -> PackedFloat32Array:
-	return _tremolo(_bed(rate, 0.9, rng, [[2300.0, 0.7, 1.0], [900.0, 0.6, 0.5], [170.0, 1.0, 0.8]]), 7, 0.12)
+	return _tremolo(_bed(rate, 0.9, rng, [[1100.0, 0.6, 1.0], [550.0, 0.6, 0.6], [170.0, 1.0, 0.8]]), 7, 0.12)
 
 
 static func _roll_wet(rate: int, rng: RandomNumberGenerator) -> PackedFloat32Array:
-	return _tremolo(_bed(rate, 0.9, rng, [[4600.0, 0.5, 1.0], [2000.0, 0.6, 0.45], [800.0, 0.6, 0.5]]), 5, 0.2)
+	return _tremolo(_bed(rate, 0.9, rng, [[1700.0, 0.5, 1.0], [900.0, 0.6, 0.6], [450.0, 0.6, 0.5]]), 5, 0.2)
 
 
 static func _skid_squeal(rate: int, rng: RandomNumberGenerator) -> PackedFloat32Array:
@@ -277,7 +287,7 @@ static func _chain(rate: int, rng: RandomNumberGenerator) -> PackedFloat32Array:
 	while t < 1.0:
 		var start := int(t * rate)
 		var a := rng.randf_range(0.3, 1.0)
-		var f1 := rng.randf_range(2100.0, 2600.0)
+		var f1 := rng.randf_range(1500.0, 1900.0)
 		var f2 := f1 * 1.63
 		var f3 := f1 * 2.71
 		var span := int(rate * 0.022)
@@ -468,7 +478,7 @@ static func _amb_city_detail(rate: int, rng: RandomNumberGenerator) -> PackedFlo
 static func _amb_suburb_bed(rate: int, rng: RandomNumberGenerator) -> PackedFloat32Array:
 	# Leaves: a broad band that swells irregularly (three incommensurate
 	# whole-cycle modulations); far traffic underneath.
-	var leaves := _tremolo(_bed(rate, 4.5, rng, [[1500.0, 0.35, 1.0], [3000.0, 0.5, 0.5]]), 1, 0.45, 3, 0.3)
+	var leaves := _tremolo(_bed(rate, 4.5, rng, [[1200.0, 0.35, 1.0], [2400.0, 0.5, 0.4]]), 1, 0.45, 3, 0.3)
 	var far := _bed(rate, 4.5, rng, [[150.0, 0.7, 0.8]])
 	for i: int in leaves.size():
 		leaves[i] += far[i]
@@ -523,6 +533,19 @@ static func _amb_cicadas(rate: int, rng: RandomNumberGenerator) -> PackedFloat32
 	return _tremolo(out, 1, 0.3)
 
 
+## Somebody else's car from outside: a low engine hum (60 Hz firing tone and
+## harmonics, whole cycles per loop) under broadband tyre roll around 1 kHz.
+## Played positionally at pitch 0.75 .. 1.6 by speed.
+static func _npc_car(rate: int, rng: RandomNumberGenerator) -> PackedFloat32Array:
+	var out := _tremolo(_bed(rate, 1.0, rng, [[950.0, 0.5, 1.0], [320.0, 0.7, 0.7]]), 5, 0.15)
+	var n := out.size()
+	var hum := _partials(rate, float(n) / rate, [[60, 0.50], [120, 0.42], [180, 0.26], [181, 0.10], [240, 0.12], [300, 0.06]], 0.0, rng)
+	# the bed's RMS is ~0.2 of its band gain: the hum sits level with the roll
+	for i: int in n:
+		out[i] = out[i] * 2.2 + hum[i] * 0.55
+	return out
+
+
 ## mode 0 = wail (slow up / down), 1 = yelp (fast sweep), 2 = two-tone hi-lo.
 ## The frequency curve is scaled a hair so the loop holds whole cycles.
 static func _siren(rate: int, seconds: float, mode: int) -> PackedFloat32Array:
@@ -540,19 +563,17 @@ static func _siren(rate: int, seconds: float, mode: int) -> PackedFloat32Array:
 				var y := fposmod(x * 2.0, 1.0)
 				f = 660.0 * pow(1480.0 / 660.0, sin(PI * minf(y / 0.82, 1.0) * 0.5) if y < 0.82 else 1.0 - (y - 0.82) / 0.18)
 			_:
-				f = 700.0 if x < 0.5 else 540.0
+				# Two tones joined by 15 ms raised-cosine glides (phase-continuous: no gap, no click).
+				var g := 0.015 / seconds
+				var up := smoothstep(0.0, g, x) if x < 0.25 else 1.0 - smoothstep(0.5, 0.5 + g, x)
+				f = lerpf(540.0, 700.0, up)
 		freq[i] = f
 		total += f / rate
 	var k := roundf(total) / total
 	var out := _zeros(n)
 	var phase := 0.0
-	var half := n / 2
 	for i: int in n:
 		phase += TAU * freq[i] * k / rate
-		var s := sin(phase) + 0.33 * sin(3.0 * phase)      # 3rd harmonic tops out at 4.4 kHz: inside the 12 kHz buffer
-		if mode == 2:
-			# 8 ms fades at the tone changes: no clicks
-			var edge := mini(i % half, half - i % half)
-			s *= clampf(edge / (rate * 0.008), 0.0, 1.0)
-		out[i] = s
+		# 3rd harmonic at -14 dB (tops out at 4.4 kHz: inside the 12 kHz buffer), a little 2nd for body.
+		out[i] = sin(phase) + 0.12 * sin(2.0 * phase + 0.4) + 0.2 * sin(3.0 * phase)
 	return out

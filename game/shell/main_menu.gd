@@ -4,11 +4,13 @@ extends Node3D
 ##
 ##   Continue      the last map of the most recently played save slot
 ##   Play          map select -> loading screen -> map launcher
+##   Events        every event with medal targets and bests; starts one
 ##   Multiplayer   the LAN browser; a chosen server is joined through the
 ##                 existing flow (the map starts, LivingWorld connects and runs
 ##                 the map picker / mode picker)
 ##   Garage        the garage of the active slot (the turntable shows its bike)
 ##   Settings      graphics, audio, gameplay, HUD, controls
+##   Help          how every mechanic works; "Play the tutorial"
 ##   Save slot     the three slots
 ##   Quit
 ##
@@ -27,6 +29,8 @@ var slot_picker: SlotPicker
 var map_select: MapSelect
 var settings: SettingsScreen
 var first_run: FirstRun
+var events: EventsScreen
+var help: HelpScreen
 var browser: LanBrowser
 var garage: Garage
 var garage_menu: GarageMenu
@@ -52,6 +56,7 @@ func _ready() -> void:
 			get_tree().change_scene_to_file.call_deferred(Shell.LAUNCHER_SCENE)
 			return
 	get_tree().paused = false
+	GameAudio.install()   # sound director: menu music + UI sounds (null and silent when headless)
 	_build_background()
 	_build_ui()
 	var save := get_node_or_null(^"/root/SaveGame")
@@ -60,8 +65,12 @@ func _ready() -> void:
 	_update_continue()
 	home.open()
 	var gs := get_node_or_null(^"/root/GameSettings")
+	var request := Shell.menu_request
+	Shell.menu_request = ""
 	if auto_first_run and not args.has("--no-first-run") and gs != null and not bool(gs.call(&"get_value", "first_run_done")):
 		_open_first_run.call_deferred()
+	elif request == "multiplayer":
+		_open_browser.call_deferred()
 
 
 # ----------------------------------------------------------- background ---
@@ -246,9 +255,18 @@ func _build_ui() -> void:
 	settings = SettingsScreen.new()
 	settings.name = "Settings"
 	_ui.add_child(settings)
+	events = EventsScreen.new()
+	events.name = "Events"
+	_ui.add_child(events)
+	events.event_chosen.connect(_on_event_chosen)
+	help = HelpScreen.new()
+	help.name = "Help"
+	_ui.add_child(help)
+	help.tutorial_requested.connect(start_tutorial)
 	first_run = FirstRun.new()
 	first_run.name = "FirstRun"
 	_ui.add_child(first_run)
+	first_run.tutorial_requested.connect(start_tutorial)
 	garage_menu = GarageMenu.new()
 	garage_menu.name = "GarageMenu"
 	garage_menu.garage = garage
@@ -275,6 +293,12 @@ func _on_home_chosen(id: String) -> void:
 		"play":
 			home.cover_with(map_select)
 			map_select.open()
+		"events":
+			home.cover_with(events)
+			events.open()
+		"help":
+			home.cover_with(help)
+			help.open()
 		"multiplayer":
 			_open_browser()
 		"garage":
@@ -287,10 +311,7 @@ func _on_home_chosen(id: String) -> void:
 			home.cover_with(slot_picker)
 			slot_picker.open()
 		"quit":
-			var save := _save()
-			if save != null:
-				save.call(&"save_if_dirty")
-			get_tree().quit()
+			Shell.quit_game(get_tree())
 
 
 ## What Continue would start: { slot, map, env } ({} = nothing to continue).
@@ -341,6 +362,16 @@ func _on_map_chosen(id: String, env: String) -> void:
 		toast("%s could not be started." % id)
 
 
+func _on_event_chosen(row: Dictionary) -> void:
+	if not EventsAdapter.launch(get_tree(), row):
+		toast("%s could not be started." % str(row.get("title", "The event")))
+
+
+## Leaves the menu for the tutorial yard (first run, Help screen).
+func start_tutorial() -> void:
+	Shell.launch_tutorial(get_tree())
+
+
 func _on_garage_closed() -> void:
 	var save := _save()
 	if save != null:
@@ -373,6 +404,7 @@ func _open_browser() -> void:
 		browser = LanBrowser.new()
 		browser.name = "LanBrowser"
 		browser.visible = false
+		browser.theme = ShellTheme.control_theme()
 		_ui.add_child(browser)
 		browser.closed.connect(_close_browser)
 		browser.connect_requested.connect(_on_connect_requested)

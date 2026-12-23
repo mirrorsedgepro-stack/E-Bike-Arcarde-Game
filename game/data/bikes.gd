@@ -362,7 +362,15 @@ const BIKES: Array[Dictionary] = [
 ##   model    folder name of the processed model (ModelBikeVisual.model_id)
 ##   mounts   hand-tuned rider mounts in the MODEL frame (y = 0 ground, z = 0
 ##            midway between the axles, -Z forward): keys grip_left/right,
-##            peg_left/right, seat, tail - each replaces the measured one
+##            peg_left/right, seat, tail - each replaces the measured one.
+##            In FINAL metres: model_scale is not applied to them
+##   model_scale  (optional) uniform scale of the model about the ground point
+##            between its axles; the geometry overrides of the row have to
+##            carry the scaled wheelbase and wheel radii
+##   fit      (optional) what ModelBikeVisual adds for the rider: handlebar /
+##            pegs (true = build a bar with grips / footpegs at the mounts, for
+##            a model that has none where the rider needs them), bar_pivot +
+##            bar_axis (where and about what axis that bar turns)
 ## GarageCatalog.load_default() merges the available ones into the roster
 ## (tier, then price); on a fresh clone the roster is exactly BIKES. A save
 ## that owns one keeps it (dormant) while the model is absent.
@@ -396,12 +404,12 @@ const MODEL_BIKES: Array[Dictionary] = [
 		"id": &"nullarbor_gt22", "name": "Nullarbor GT22", "tier": 3, "preset": 2, "price": 28000,
 		"model": "moto_e",
 		"class_name_text": "22 kW hub-steer street e-moto, 72 V",
-		"description": "A long, low concept machine with hub-centre steering and wide road rubber. 1.6 m between the axles: unshakeable in a straight line and through fast sweepers, reluctant to wheelie and hard work in tight stuff.",
+		"description": "A long, low concept machine with hub-centre steering and wide road rubber. 1.7 m between the axles: unshakeable in a straight line and through fast sweepers, reluctant to wheelie and hard work in tight stuff.",
 		"paint": {"frame": "#d8d8dc", "rider": "#1e1e1e"},
 		"tags": ["moto"],
 		"overrides": {
 			"bike_mass": 132.0,
-			"geo.wheelbase": 1.60,
+			"geo.wheelbase": 1.70,
 			"geo.head_angle_deg": 62.0,
 			"geo.fork_offset": 0.03,
 			"geo.com_height": 0.56,
@@ -417,12 +425,12 @@ const MODEL_BIKES: Array[Dictionary] = [
 			"rear_susp.spring_rate": 24000.0,
 			"rear_susp.damp_compression": 1300.0,
 			"rear_susp.damp_rebound": 2100.0,
-			"front_wheel.radius": 0.2953,
+			"front_wheel.radius": 0.3138,
 			"front_wheel.unsprung_mass": 11.0,
 			"front_wheel.tire": 0,
 			"front_wheel.tire_width": 0.115,
 			"front_wheel.brake_torque_max": 560.0,
-			"rear_wheel.radius": 0.2952,
+			"rear_wheel.radius": 0.3137,
 			"rear_wheel.unsprung_mass": 14.0,
 			"rear_wheel.tire": 0,
 			"rear_wheel.tire_width": 0.13,
@@ -448,7 +456,16 @@ const MODEL_BIKES: Array[Dictionary] = [
 			"tire_rear": {"name": "Wide sport tyre", "mass": {"rear_unsprung": 6.5}},
 		},
 		"stock_equiv": [],
-		"mounts": {"seat": [0.0, 0.27, 0.30], "peg_left": [-0.21, 0.22, -0.28], "peg_right": [0.21, 0.22, -0.28]},
+		# The processed model is sized from an assumed 1.60 m wheelbase, which makes its wheels 0.59 m
+		# across and the cockpit small for the 1.78 m rider. 1.0625 gives 0.63 m wheels (a 17 in. sport
+		# rear tyre) and the 1.70 m wheelbase the catalog limits allow (PartData.LIMITS); wheelbase and
+		# radii above are the measured values times this.
+		"model_scale": 1.0625,
+		# Final metres in the scaled model frame (y = 0 ground, z = 0 midway between the axles, -z forward).
+		"mounts": {"seat": [0.0, 0.285, 0.40], "grip_left": [-0.25, 0.70, -0.18], "grip_right": [0.25, 0.70, -0.18],
+			"peg_left": [-0.27, 0.24, -0.47], "peg_right": [0.27, 0.24, -0.47]},
+		# The model has no bar or pegs a rider could use: draw them (ModelBikeVisual.fit).
+		"fit": {"handlebar": true, "pegs": true, "bar_pivot": [0.0, 0.47, -0.35], "bar_axis": [0.0, 0.85, 0.53]},
 	},
 ]
 

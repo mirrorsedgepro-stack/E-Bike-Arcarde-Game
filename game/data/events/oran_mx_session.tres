@@ -1,0 +1,38 @@
+[gd_resource type="Resource" script_class="EventDef" format=3]
+
+[ext_resource type="Script" path="res://events/event_def.gd" id="1_52mqq"]
+
+[resource]
+script = ExtResource("1_52mqq")
+id = &"oran_mx_session"
+title = "Red Gum Air Time"
+description = "90 seconds on the MX track. Jumps, whips, scrubs: only banked combos count."
+map_id = &"oran_park"
+type = 1
+order = 40
+min_level = 3
+marker_from_spawn = Vector3(-7, 0, 6)
+venue_id = &"mx_track"
+layout_id = &"main"
+route = PackedVector3Array()
+duration_s = 90.0
+medals = PackedFloat32Array(55, 35, 20)
+medals_by_tier = {
+2: PackedFloat32Array(55, 35, 20),
+3: PackedFloat32Array(180, 110, 65),
+4: PackedFloat32Array(205, 130, 75)
+}
+cash = PackedInt32Array(1400, 600, 230)
+xp = PackedInt32Array(1800, 780, 300)
+discipline = &"mx_air"
+reference = {
+"factors": [4.0, 2.5, 1.5],
+"notes": "",
+"pilot": "venue",
+"rider": "EventPilot",
+"route_m": 0.0,
+"t1": 0.0,
+"t2": 14.0,
+"t3": 45.0,
+"t4": 52.0
+}

@@ -1,0 +1,37 @@
+[gd_resource type="Resource" script_class="EventDef" format=3]
+
+[ext_resource type="Script" path="res://events/event_def.gd" id="1_v74p0"]
+
+[resource]
+script = ExtResource("1_v74p0")
+id = &"tokyo_street_session"
+title = "Main Street Session"
+description = "60 seconds, any stunts, anywhere. Only banked combos count - and patrol cars are watching."
+map_id = &"tokyo"
+type = 1
+order = 30
+marker_position = Vector3(-480, 0, 126.159996)
+marker_radius = 2.5
+start_position = Vector3(-480, 0, 130.73549)
+start_yaw_deg = -90.0
+route = PackedVector3Array()
+medals = PackedFloat32Array(425, 285, 140)
+medals_by_tier = {
+2: PackedFloat32Array(425, 285, 140),
+3: PackedFloat32Array(565, 375, 185),
+4: PackedFloat32Array(840, 560, 280)
+}
+cash = PackedInt32Array(800, 340, 130)
+xp = PackedInt32Array(1200, 520, 200)
+discipline = &"street_balance"
+reference = {
+"factors": [1.5, 1.0, 0.5],
+"notes": "",
+"pilot": "wheelies",
+"rider": "EventPilot, empty streets",
+"route_m": 0.0,
+"t1": 0.0,
+"t2": 285.0,
+"t3": 378.0,
+"t4": 563.0
+}

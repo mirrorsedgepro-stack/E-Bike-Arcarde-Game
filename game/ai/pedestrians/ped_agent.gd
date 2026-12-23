@@ -1065,7 +1065,9 @@ func _choose_next() -> void:
 		if _next_edge >= 0 and _wander_left <= 0 and _route.is_empty():
 			# Time for a new plan: a destination somewhere in the home chunk, or more wandering.
 			_wander_left = p.wander_nodes_min + int(rand() * (p.wander_nodes_max - p.wander_nodes_min + 1))
-			if rand() < p.dest_chance:
+			if rand() < p.dest_chance and (d.ctx == null or d.ctx.path_searches_left > 0):
+				if d.ctx != null:
+					d.ctx.path_searches_left -= 1
 				var edges := d._edges_of(home_chunk)
 				if not edges.is_empty():
 					var dest := edges[int(rand() * edges.size()) % edges.size()]

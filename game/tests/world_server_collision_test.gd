@@ -61,13 +61,16 @@ func _run() -> void:
 		var iz := rng.randi_range(0, 64)
 		var p := Vector3(ix * 15.625, 0.0, iz * 15.625)
 		var want := -32.0 + float(hb.decode_u16((iz * 65 + ix) * 2)) / 65535.0 * 512.0
-		if ix < 64 and iz < 64:
+		var in_pad := false          # the pump track's pad is in this chunk: the venue floor, not the field
+		for vpad: Object in wc.pads:
+			in_pad = in_pad or (vpad.call(&"outer_rect") as Rect2).grow(1.0).has_point(Vector2(p.x, p.z))
+		if ix < 64 and iz < 64 and not in_pad:
 			worst = maxf(worst, absf(wc.height_at(p + Vector3(0.001, 0, 0.001)) - want))
 		var raw := sb[iz * 65 + ix]
 		var ws := 6 if raw == 255 else raw
 		if wc.surface_at(p) != ws:
 			s_bad += 1
-	check(worst < 0.01, "height_at() = .h16 at the nodes (worst %.4f m)" % worst)
+	check(worst < 0.01, "height_at() = .h16 at the nodes outside the venue pads (worst %.4f m)" % worst)
 	check(s_bad == 0, "surface_at() = .s8 at the nodes")
 	check(absf(wc.height_at(Vector3(999.99, 0, 500.0)) - wc.height_at(Vector3(1000.01, 0, 500.0))) < 0.02, "heights are continuous across a chunk border")
 	# Against the client's full-resolution tile (which is 0.08 m lower under sealed roads).
@@ -212,6 +215,78 @@ func _run() -> void:
 	wc2.set_active_chunks(PackedInt32Array([8 * 16 + 8]))
 	check(absf(wc2.height_at(Vector3(450, 0, 450)) - (150.0 - pad.sink)) < 0.05 and absf(wc2.height_at(Vector3(700, 0, 700)) - wc.height_at(Vector3(700, 0, 700))) < 0.001,
 			"terrain pads are applied to the height field")
+
+	# ---- venue pads (ServerVenuePads: installed by open()) ----------------------------
+	var wv := WorldCollision.new()
+	wv.open()
+	check(wv.map_id == "oran_park" and wv.pads.size() == 3, "open() installs the three Oran Park venue pads (%d)" % wv.pads.size())
+	var vp_raw := WorldCollision.new()
+	vp_raw.open()
+	vp_raw.set_pads([])
+	wv.lazy = true
+	vp_raw.lazy = true
+	var vp_origins := {&"pump_track": Vector2(48, 152), &"race_circuit": Vector2(572, -4292), &"mx_track": Vector2(-4036, 820)}
+	var vp_flat_ok := true
+	var vp_blend_ok := true
+	var vp_relief := PackedStringArray()
+	for sp: ServerVenuePads.Pad in wv.pads:
+		var vp_o: Vector2 = vp_origins.get(sp.id, Vector2.INF)
+		vp_flat_ok = vp_flat_ok and vp_o != Vector2.INF and sp.rect.has_point(vp_o)
+		var vp_lo := 1.0e9
+		var vp_hi := -1.0e9
+		var vp_nlo := 1.0e9
+		var vp_nhi := -1.0e9
+		for vp_k in 400:
+			var vp_q := sp.rect.position + Vector2(rng.randf(), rng.randf()) * sp.rect.size
+			var vp_h := wv.height_at(Vector3(vp_q.x, 0, vp_q.y))
+			var nat := vp_raw.height_at(Vector3(vp_q.x, 0, vp_q.y))
+			vp_lo = minf(vp_lo, vp_h); vp_hi = maxf(vp_hi, vp_h); vp_nlo = minf(vp_nlo, nat); vp_nhi = maxf(vp_nhi, nat)
+		vp_flat_ok = vp_flat_ok and absf(vp_lo - (sp.y + sp.lift)) < 0.001 and absf(vp_hi - (sp.y + sp.lift)) < 0.001
+		vp_relief.append("%s floor %.2f m (field under it %.1f .. %.1f m)" % [sp.id, sp.y + sp.lift, vp_nlo, vp_nhi])
+		# Outside the blend margin nothing changes; at the vp_edge the terrain meets the pad level.
+		var vp_far := Vector3(sp.rect.end.x + sp.margin + 5.0, 0, sp.rect.get_center().y)
+		var vp_edge := Vector3(sp.rect.end.x + 0.01, 0, sp.rect.get_center().y)
+		vp_blend_ok = vp_blend_ok and absf(wv.height_at(vp_far) - vp_raw.height_at(vp_far)) < 0.001 and absf(wv.height_at(vp_edge) - sp.y) < 0.05
+		# Eye level across the whole platform: the levelled floor never hides vp_a rider.
+		var vp_a := Vector3(sp.rect.position.x + 2.0, sp.y + sp.lift + 1.2, sp.rect.position.y + 2.0)
+		var vp_b := Vector3(sp.rect.end.x - 2.0, sp.y + sp.lift + 1.2, sp.rect.end.y - 2.0)
+		vp_flat_ok = vp_flat_ok and wv.line_of_sight(vp_a, vp_b)
+		vp_flat_ok = vp_flat_ok and wv.building_at(Vector3(vp_o.x, 0, vp_o.y)).is_empty()
+	print("    " + "; ".join(vp_relief))
+	check(vp_flat_ok, "inside each venue footprint the server height is the venue floor (pad level + lift), the vp_origins pump (48,152), race (572,-4292), MX (-4036,820) are on it, and eye-level sight across the platform is clear")
+	check(vp_blend_ok, "the pads blend into the terrain at the footprint edge and leave it alone beyond the margin")
+	# Against the clients' own pads (needs the full map data: 513 x 513 height tiles).
+	var wd := WorldData.new()
+	if wd.open() and not is_nan(wd.natural_height(48.0, 152.0)):
+		var vp_client_pads := OranParkMap.venue_pads(wd)
+		var vp_same := vp_client_pads.size() == wv.pads.size()
+		var vp_worst := 0.0
+		var vp_rows := PackedStringArray()
+		for cp: WorldPad in vp_client_pads:
+			var vp_found := false
+			for sp: ServerVenuePads.Pad in wv.pads:
+				if sp.id == cp.id:
+					vp_found = true
+					vp_same = vp_same and sp.rect.is_equal_approx(cp.rect) and is_equal_approx(sp.margin, cp.margin) \
+							and is_equal_approx(sp.lift, float(OranParkMap.VENUE_SITES[cp.id]["lift"]))
+					vp_worst = maxf(vp_worst, absf(sp.y - cp.y))
+					vp_rows.append("%s client %.2f server %.2f" % [cp.id, cp.y, sp.y])
+					# The client's graded terrain in the margin, 3 m off the footprint.
+					wd.add_pad(cp)
+			vp_same = vp_same and vp_found
+		print("    pad levels: " + "; ".join(vp_rows))
+		check(vp_same and vp_worst < 0.011, "ServerVenuePads.BUILTIN equals OranParkMap.venue_pads(): footprints, margins, lifts, levels (worst %.3f m)" % vp_worst)
+		var vp_dmax := 0.0
+		for cp: WorldPad in vp_client_pads:
+			for vp_k in 200:
+				var vp_q := cp.rect.position + Vector2(rng.randf(), rng.randf()) * cp.rect.size
+				# client: terrain sunk under the venue's own floor; the floor is pad level + lift
+				var vp_floor_y: float = cp.y + float(OranParkMap.VENUE_SITES[cp.id]["lift"])
+				vp_dmax = maxf(vp_dmax, absf(wv.height_at(Vector3(vp_q.x, 0, vp_q.y)) - vp_floor_y))
+				vp_dmax = maxf(vp_dmax, absf(wd.ground_height(vp_q.x, vp_q.y) - (cp.y - cp.sink * smoothstep(0.0, cp.inner, minf(minf(vp_q.x - cp.rect.position.x, cp.rect.end.x - vp_q.x), minf(vp_q.y - cp.rect.position.y, cp.rect.end.y - vp_q.y))))))
+		check(vp_dmax < 0.011, "600 random points on the three platforms: server height = the client's venue floor (max %.3f m)" % vp_dmax)
+	else:
+		print("SKIP  client height tiles not installed: BUILTIN pad levels not compared with OranParkMap.venue_pads()")
 
 	# ---- unloading -------------------------------------------------------------------
 	wc.set_active_chunks(PackedInt32Array([8 * 16 + 8]))

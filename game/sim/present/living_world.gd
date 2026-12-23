@@ -572,6 +572,7 @@ func toggle_browser() -> void:
 		browser.name = "LanBrowser"
 		browser.client = client
 		browser.visible = false
+		browser.theme = ShellTheme.control_theme()     # readable at 1280x720 (docs/SHELL.md)
 		_ui.add_child(browser)
 		browser.closed.connect(_close_browser)
 	if not _menu_kind.is_empty():

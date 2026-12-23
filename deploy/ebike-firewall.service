@@ -1,0 +1,34 @@
+# /etc/systemd/system/ebike-firewall.service
+# Loads ONLY the e-bike server's own nftables table (`inet ebike`) at boot,
+# from the file `deploy/firewall-apply.sh --persist` wrote.
+#
+#   sudo install -m 0644 deploy/ebike-firewall.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now ebike-firewall.service
+#
+# Why not nftables.service: that unit runs /etc/nftables.conf, which on most
+# distributions starts with `flush ruleset` - on a host with docker,
+# tailscale or a game panel it would wipe their tables at every boot and
+# reload. This unit touches one table and nothing else; the file itself
+# starts with "table inet ebike / delete table inet ebike", so starting it
+# twice is harmless. Stopping it removes the table again (ports then follow
+# the rest of the host's ruleset: stop the game server first).
+[Unit]
+Description=E-Bike LAN server firewall (nftables table inet ebike only)
+Documentation=file:///opt/ebike-server/README.md
+ConditionPathExists=/etc/nftables.d/ebike.nft
+DefaultDependencies=no
+Wants=network-pre.target
+After=local-fs.target
+Before=network-pre.target ebike-server.service shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/nftables.d/ebike.nft
+ExecReload=/usr/sbin/nft -f /etc/nftables.d/ebike.nft
+ExecStop=/usr/sbin/nft delete table inet ebike
+
+[Install]
+WantedBy=sysinit.target

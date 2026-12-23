@@ -1,0 +1,31 @@
+[gd_resource type="Resource" script_class="EventDef" format=3]
+
+[ext_resource type="Script" path="res://events/event_def.gd" id="1_b68lp"]
+
+[resource]
+script = ExtResource("1_b68lp")
+id = &"tokyo_kerb_grind"
+title = "Kerbside Bar"
+description = "Longest single grind on the footpath flat bar in 60 seconds."
+map_id = &"tokyo"
+type = 2
+order = 40
+marker_position = Vector3(-20.5, 0.17, -168.7)
+marker_radius = 1.3
+start_position = Vector3(-16.8, 0, -164)
+route = PackedVector3Array()
+spot_id = &"street_flatbar_01"
+medals = PackedFloat32Array(8.5, 5.5, 2.5)
+cash = PackedInt32Array(500, 210, 80)
+xp = PackedInt32Array(800, 350, 140)
+discipline = &"rail_spot"
+reference = {
+"factors": [0.9, 0.6, 0.3],
+"notes": "",
+"rider": "EventPilot, empty streets",
+"route_m": 0.0,
+"t1": 9.96,
+"t2": 9.96,
+"t3": 9.96,
+"t4": 9.96
+}

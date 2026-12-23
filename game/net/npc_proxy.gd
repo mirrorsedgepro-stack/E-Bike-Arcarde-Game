@@ -57,7 +57,7 @@ func _init() -> void:
 	_floats.resize(F_COUNT)
 	_ints.resize(I_COUNT)
 	# NPC records arrive at npc_hz (20-30) with 1 Hz keyframes when idle.
-	buffer.max_delay_ms = 120.0
+	buffer.max_delay_ms = 170.0          # far NPCs arrive at 7.5 Hz (server distance LOD): interpolate, do not extrapolate
 	buffer.max_extrapolation_ms = 400.0
 
 

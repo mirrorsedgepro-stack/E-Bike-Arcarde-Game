@@ -32,7 +32,11 @@ const DEFAULTS := {
 	"npc_mode": "inprocess",         # inprocess | agent | off
 	"npc_per_chunk": 13,
 	"npc_global_cap": 240,
-	"npc_far_divisor": 2,            # NPCs outside the player's own chunk are sent every Nth NPC tick
+	"npc_far_divisor": 2,            # NPCs beyond npc_lod_near_m are sent every Nth NPC tick, beyond npc_lod_far_m every 2Nth
+	"npc_lod_near_m": 150.0,         # NPCs nearer than this to the player: every NPC tick. 0 = chunk rule (own chunk full rate, neighbours 1/N)
+	"npc_lod_far_m": 400.0,
+	"bike_lod_near_m": 120.0,        # other players nearer than this: every tick; up to bike_lod_far_m every 2nd; beyond every 4th. 0 = always every tick
+	"bike_lod_far_m": 350.0,
 	"npc_linger_s": 3.0,
 	"npc_hibernate_keep_s": 30.0,
 	"agent_allow_lan": false,        # agent clients from non-loopback LAN addresses
@@ -56,6 +60,10 @@ const DEFAULTS := {
 	"combo_purse_cap": 5000,         # most cash one `time_trial` entry of a banked combo may add (venue purses are paid by the client)
 	"progression": true,             # keep a progression ledger per player id in <state_dir>/players/
 	"progression_max_players": 4096, # ledger files kept; further new player ids play unrecorded
+	# Spot Builder (docs/NETWORK.md 12f)
+	"spot_builder": true,            # players may place Spot Builder pieces; they are saved per map in <state_dir>/spots/
+	"spot_pieces_per_player": 16,    # pieces one player (player id, and LAN address) may have on a map
+	"spot_pieces_per_map": 96,       # pieces on one map; when full, the oldest piece of a player who is not connected makes room
 	# housekeeping
 	"state_dir": "user://server",
 	"stats_interval_s": 10.0,
@@ -179,6 +187,10 @@ func _clamp() -> void:
 	values["npc_per_chunk"] = clampi(values["npc_per_chunk"], 0, NetProtocol.NPC_SLOTS_PER_CHUNK)
 	values["npc_global_cap"] = clampi(values["npc_global_cap"], 0, 2000)
 	values["npc_far_divisor"] = clampi(values["npc_far_divisor"], 1, 6)
+	values["spot_pieces_per_player"] = clampi(values["spot_pieces_per_player"], 0, NetProtocol.SPOT_PIECE_HARD_PER_PLAYER)
+	values["spot_pieces_per_map"] = clampi(values["spot_pieces_per_map"], 0, NetProtocol.SPOT_PIECE_HARD_PER_MAP)
+	for key: String in ["npc_lod_near_m", "npc_lod_far_m", "bike_lod_near_m", "bike_lod_far_m"]:
+		values[key] = clampf(values[key], 0.0, 3000.0)
 	values["discovery_interval_s"] = clampf(values["discovery_interval_s"], 1.0, 2.0)
 	values["name"] = NetReader.sanitize(str(values["name"]), NetProtocol.MAX_SERVER_NAME_BYTES)
 	values["map"] = NetReader.sanitize(str(values["map"]).strip_edges().to_lower(), NetProtocol.MAX_MAP_ID_BYTES)

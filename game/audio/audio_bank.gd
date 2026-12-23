@@ -10,6 +10,10 @@ extends RefCounted
 ##   AudioBank.peek(id)        the stream if it exists, else null (+ queues it)
 ##   AudioBank.fetch(id)       the stream, building it right now if needed
 ##   AudioBank.render(id)      the raw float samples (tests, preview tool)
+##   AudioBank.samples_of(id)  the same, read back from a built stream
+##
+## ids() / SOUNDS are the effects; the three long music loops live in MUSIC
+## (music_ids()) and go through the same peek / prebuild / fetch calls.
 ##
 ## All sounds are generic synthesis (sines, filtered noise, grains); the
 ## sirens are textbook wail / yelp / two-tone sweeps, not a recording or copy
@@ -67,6 +71,16 @@ const SOUNDS := {
 	&"siren_wail": [R_SIREN, true, 0.8, "slow wail sweep"],
 	&"siren_yelp": [R_SIREN, true, 0.8, "fast yelp sweep"],
 	&"siren_hilo": [R_SIREN, true, 0.8, "two-tone hi-lo"],
+	# --- other road users (positional loops, pitch + level = their speed)
+	&"npc_car": [R_MID, true, 0.8, "traffic car: low engine hum + tyre roll"],
+}
+
+## The music loops (AudioMusicLib): long, so they are kept out of ids() /
+## SOUNDS and built only when the Music bus is audible. Same layout as SOUNDS.
+const MUSIC := {
+	&"music_menu": [R_STD, true, 0.8, "menu: slow pad + sparse arp, A minor, 80 BPM, 24 s"],
+	&"music_ride": [R_STD, true, 0.8, "ride: bass + arp + light drums, D minor, 110 BPM, 34.9 s"],
+	&"music_pursuit": [R_STD, true, 0.8, "pursuit: driving 16th bass, four-on-the-floor, E minor, 140 BPM, 27.4 s"],
 }
 
 ## What a ride needs straight away (ambience / sirens follow on demand).
@@ -91,16 +105,64 @@ static func ids() -> Array[StringName]:
 	return out
 
 
+static func music_ids() -> Array[StringName]:
+	var out: Array[StringName] = []
+	for id: StringName in MUSIC:
+		out.append(id)
+	return out
+
+
 static func has(id: StringName) -> bool:
-	return SOUNDS.has(id)
+	return SOUNDS.has(id) or MUSIC.has(id)
+
+
+static func _info(id: StringName) -> Array:
+	return SOUNDS[id] if SOUNDS.has(id) else MUSIC.get(id, [])
 
 
 static func rate_of(id: StringName) -> int:
-	return int(SOUNDS[id][0]) if SOUNDS.has(id) else R_STD
+	return int(_info(id)[0]) if has(id) else R_STD
 
 
 static func is_loop(id: StringName) -> bool:
-	return SOUNDS.has(id) and bool(SOUNDS[id][1])
+	return has(id) and bool(_info(id)[1])
+
+
+static func peak_of(id: StringName) -> float:
+	return float(_info(id)[2]) if has(id) else 0.0
+
+
+## Bytes of sample data built so far: [sounds, music].
+static func memory_bytes() -> Vector2i:
+	var sfx := 0
+	var music := 0
+	_mutex.lock()
+	for id: StringName in _streams:
+		var size: int = (_streams[id] as AudioStreamWAV).data.size()
+		if MUSIC.has(id):
+			music += size
+		else:
+			sfx += size
+	_mutex.unlock()
+	return Vector2i(sfx, music)
+
+
+## The samples of a built stream as floats (tests and the preview tool read
+## the long music loops back instead of synthesising them twice). Empty when
+## the stream does not exist yet.
+static func samples_of(id: StringName) -> PackedFloat32Array:
+	_mutex.lock()
+	var s: AudioStreamWAV = _streams.get(id)
+	_mutex.unlock()
+	var out := PackedFloat32Array()
+	if s == null:
+		return out
+	var data := s.data
+	var n := data.size() / 2
+	out.resize(n)
+	for i: int in n:
+		out[i] = data.decode_s16(i * 2) / 32767.0
+	return out
 
 
 ## Non-blocking: the stream, or null while it is still being built (queued on
@@ -108,7 +170,7 @@ static func is_loop(id: StringName) -> bool:
 static func peek(id: StringName) -> AudioStreamWAV:
 	_mutex.lock()
 	var s: AudioStreamWAV = _streams.get(id)
-	var queue := s == null and SOUNDS.has(id) and not _pending.has(id)
+	var queue := s == null and has(id) and not _pending.has(id)
 	if queue:
 		_pending[id] = true
 	_mutex.unlock()
@@ -123,7 +185,7 @@ static func fetch(id: StringName) -> AudioStreamWAV:
 	_mutex.lock()
 	var s: AudioStreamWAV = _streams.get(id)
 	_mutex.unlock()
-	if s == null and SOUNDS.has(id):
+	if s == null and has(id):
 		_build(id)
 		_mutex.lock()
 		s = _streams.get(id)
@@ -143,7 +205,7 @@ static func build_now(list: Array[StringName]) -> int:
 	var todo: Array[StringName] = []
 	_mutex.lock()
 	for id: StringName in list:
-		if SOUNDS.has(id) and not _streams.has(id):
+		if has(id) and not _streams.has(id):
 			todo.append(id)
 	_mutex.unlock()
 	if todo.is_empty():
@@ -193,10 +255,10 @@ static func clear() -> void:
 
 ## Normalised float samples of `id` (DC removed, peak = SOUNDS[id][2]).
 static func render(id: StringName) -> PackedFloat32Array:
-	if not SOUNDS.has(id):
+	if not has(id):
 		return PackedFloat32Array()
-	var buf := AudioSynthLib.make(id, rate_of(id))
-	var fit := _fit(buf, float(SOUNDS[id][2]))
+	var buf := _make(id)
+	var fit := _fit(buf, peak_of(id))
 	for i: int in buf.size():
 		buf[i] = (buf[i] - fit.x) * fit.y
 	return buf
@@ -204,8 +266,8 @@ static func render(id: StringName) -> PackedFloat32Array:
 
 static func _build(id: StringName) -> void:
 	var t0 := Time.get_ticks_usec()
-	var buf := AudioSynthLib.make(id, rate_of(id))
-	var fit := _fit(buf, float(SOUNDS[id][2]))
+	var buf := _make(id)
+	var fit := _fit(buf, peak_of(id))
 	# Normalise and pack in one pass.
 	var n := buf.size()
 	var bytes := PackedByteArray()
@@ -229,6 +291,12 @@ static func _build(id: StringName) -> void:
 	_pending.erase(id)
 	_build_usec[id] = dt
 	_mutex.unlock()
+
+
+static func _make(id: StringName) -> PackedFloat32Array:
+	if MUSIC.has(id):
+		return AudioMusicLib.make(id, rate_of(id))
+	return AudioSynthLib.make(id, rate_of(id))
 
 
 ## (dc offset, scale) that centre `buf` and bring its peak to `peak_target`.

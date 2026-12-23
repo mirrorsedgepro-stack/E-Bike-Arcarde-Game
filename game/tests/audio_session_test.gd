@@ -47,6 +47,13 @@ func _initialize() -> void:
 	var loops: Array = a.get("_loops")
 	var bed_on: bool = loops[GameAudio.AMBIENCE_BASE].playing or loops[GameAudio.AMBIENCE_BASE + 1].playing
 	check(bed_on, "an ambience bed is playing after 2 s")
+	check(int(a.get_stats()["players"]) == GameAudio.MAX_PLAYERS, "%d players exist (hard cap)" % GameAudio.MAX_PLAYERS)
+	check(a.music.state == AudioMusic.RIDE or not a.music.enabled, "music: the ride state by itself in a map ('%s', heat %d)" % [a.music.state, int(a.get_stats()["heat"])])
+	var pursuit := get_first_node_in_group(GameAudio.GROUP_PURSUIT)
+	print("  heat source: %s" % ("PursuitClient.get_pursuit_view()" if pursuit != null and a.get("_pursuit") == pursuit
+			else ("WorldSimHost.mirror.view" if a.get("_sim_host") != null else "none on this map (ride music only)")))
+	if pursuit != null:
+		check(a.get("_pursuit") == pursuit, "the director found the map's pursuit client (heat -> pursuit music)")
 	var native := ClassDB.class_exists(&"EBikeFeedback")
 	print("  native synth present: %s, voicing the bike: %s" % [native, a.is_native_bike_voice()])
 	check(a.is_native_bike_voice() == native, "AUTO: the native synth owns the bike voice exactly when it exists")

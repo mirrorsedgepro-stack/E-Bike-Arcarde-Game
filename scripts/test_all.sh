@@ -27,6 +27,7 @@
 # Environment: GODOT (default tools/godot, then PATH), TEST_TIMEOUT (seconds
 # per suite, default 900), EBIKE_CTEST_DIR, EBIKE_TEST_LOGS.
 set -uo pipefail
+export EBIKE_NO_HAPTICS=1      # automated runs never rumble a connected controller (game/feedback/haptics_gate.gd)
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 MANIFEST="${ROOT}/scripts/tests.manifest"

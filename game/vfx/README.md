@@ -18,7 +18,14 @@ is duck-typed: a `Node3D` with `get_telemetry() -> Dictionary` and
 (optionally) `linear_velocity`. No `EBikeBody3D` reference anywhere, so the
 scripts parse without the GDExtension.
 
-Optional second line, for the dirt shader:
+The player's procedural bike and the rider need no line: the director
+registers whatever the bike's children return from `get_dirt_meshes()`
+(their own shaders read the same instance uniforms). In a rendered run the
+local rider's director also runs every emitter once, out of sight under the
+bike, in the first 0.35 s after it found the bike (`VfxDirector.prewarm_enabled`),
+so the first skid or crash does not compile particle pipelines mid-ride.
+
+Optional second line, for the dirt shader on other meshes:
 
 ```gdscript
 vfx.register_dirt_mesh(frame_mesh)  # mesh material = VfxDirtAccumulator.make_material(tint)
@@ -33,8 +40,8 @@ beyond which the effect is silenced (scaled by `cull_range_scale`).
 | Effect (`get_effect` name) | Trigger | Layers (max particles, lifetime) | Max | Prio | Range |
 |---|---|---|---|---|---|
 | Scrape sparks `sparks` | `tail_contact` on Dry/WetAsphalt, PumpTarmac, PaintMetal and `tail_scrape_speed` > 10 km/h | additive HDR velocity-stretched streaks, rigid ground bounce (160, 0.6 s) + **one** shadowless 3 m OmniLight3D | 160 | 90 | 60 m |
-| Dirt roost `roost` | rear grounded on Hardpack / Gravel (dust only) / Mud / Grass, `rear_slip_ratio` > 0.15; scaled by `wheel_torque` (40..850 N m) and tread speed | alpha-clipped clods w/ gravity (320, 1.1 s) + soft 4x4 dust flipbook, terrain tinted (48, 1.4 s) | 368 | 80 | 120 m |
-| Burnout `burnout` | per wheel on DryAsphalt / PumpTarmac: `abs(slip_ratio)` > 0.25 or locked; rear also `abs(drift_angle)` > 12 deg above 3 m/s | soft curling smoke, rear 56 + front 24 (1.8 s); skid marks: MultiMesh ring buffer, 256 quads, 1 draw call | 80 | 70 | 100 m |
+| Dirt roost `roost` | rear grounded on Hardpack / Gravel (dust only) / Mud / Grass, `rear_slip_ratio` > 0.15; scaled by `wheel_torque` (40..850 N m) and tread speed. Also, lighter and mostly dust: the rear wheel braked into a slide (slip < -0.15 or locked) or a drift > 12 deg, scaled by road speed; and a tail dragged over a loose surface (the dust layer at the tail, where hard surfaces give sparks) | alpha-clipped clods w/ gravity (320, 1.1 s) + soft 4x4 dust flipbook, terrain tinted (48, 1.4 s) | 368 | 80 | 120 m |
+| Burnout `burnout` | per wheel on DryAsphalt / PumpTarmac: `abs(slip_ratio)` > 0.25 or locked; rear also `abs(drift_angle)` > 12 deg above 3 m/s | soft curling smoke, rear 56 + front 24 (1.8 s); tyre marks by the same triggers on EVERY surface (rubber black on dry sealed ones, faint on wet / paint / timber, a dark rut in the terrain colour on loose ground: `VfxSurface.MARK_ALPHA` / `MARK_WIDTH` / `RUT_MASK`): MultiMesh ring buffer, 256 quads, 1 draw call | 80 | 70 | 100 m |
 | Landing burst `landing` | first grounded frame after > 0.12 s airborne; strength = max(`landing_impact`, `susp_velocity`) / 7 m/s; fires once | one-shot radial ring: clipped debris (96, 0.8 s) + soft dust (32, 1.1 s), surface tinted; signal `landing_burst(strength, clean)` | 128 | 65 | 100 m |
 | Wet spray `wet_spray` | per wheel on a wet-flagged surface, tread speed > 15 km/h | additive droplet cones, rear 220 + front 160 (0.65 s) + soft mist trail (40, 2.0 s); output `lens_droplets` | 420 | 60 | 90 m |
 | Sand fan `sand` | rear grounded on Sand; slip, sinkage, speed | clipped grains in a wide flat fan (360, 0.9 s) + soft golden haze (24, 1.0 s) | 384 | 55 | 100 m |
@@ -99,7 +106,7 @@ TRIPLE_FLASH / WIG_WAG / ALL_FLASH / STEADY`), `running`, `red_material`,
 `wash_full_altitude`, `wash_radius`, `ground_height`, `wash_intensity`,
 `get_aim_point()`, `set_beam_enabled(bool)`, `advance(dt)`.
 
-`VfxSkidMarks`: `add_segment(from, to, normal, width, alpha)`, `clear()`,
+`VfxSkidMarks`: `add_segment(from, to, normal, width, alpha, color = rubber)`, `clear()`,
 `get_count()`, `set_time(seconds)`, `fade_time`. Swap for a Decal pool by
 implementing the same four methods (rationale in the file header).
 

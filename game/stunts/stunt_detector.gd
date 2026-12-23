@@ -370,6 +370,35 @@ func reset() -> void:
 	_has_prev = false
 
 
+## A soft catch (foam pit): the flight ends here without touching down. The
+## air, the flips and the spins it had are reported like a landing would (no
+## slope to match, so a flip counts by how far the bike went round); a trick
+## still held is dropped. Everything is reset afterwards. Returns the AIR
+## detail, {} when the bike was not in a counted flight.
+func soft_catch() -> Dictionary:
+	var detail := {}
+	if air_active:
+		detail = {
+			"air_time": air_time, "paid_time": air_time, "height": air_height, "distance": air_distance,
+			"takeoff_speed": _air_takeoff_speed, "soft_catch": true,
+		}
+		stunt_ended.emit(StuntTable.AIR, detail)
+		var rotations := flip_rotations()
+		if rotations >= 1:
+			stunt_ended.emit(StuntTable.BACKFLIP if flip_angle > 0.0 else StuntTable.FRONTFLIP, {
+				"rotations": rotations, "count": rotations, "quarter_turns": flip_quarter_turns(),
+				"degrees": rad_to_deg(absf(flip_angle)), "slope_error": 0.0, "soft_catch": true,
+			})
+		var halves := spin_half_turns()
+		if halves >= 1:
+			stunt_ended.emit(StuntTable.SPIN, {
+				"half_turns": halves, "count": halves, "degrees": halves * 180,
+				"direction": 1 if spin_angle > 0.0 else -1, "full_360": false, "soft_catch": true,
+			})
+	reset()
+	return detail
+
+
 ## True while anything is active, pending or still being judged: the scorer
 ## holds the combo timer for as long as this is true.
 func is_busy() -> bool:

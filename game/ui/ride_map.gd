@@ -19,6 +19,14 @@ extends CanvasLayer
 ## (again only when the streamed window moves); per frame only a textured quad
 ## and a handful of marker shapes are drawn, and marker positions are sampled
 ## at 10 Hz.
+##
+## Streamed map: one pair of meshes (paths, roads) per 1 km chunk, in world
+## coordinates, kept in a small cache. A chunk's file is read, parsed and
+## turned into triangles on a WorkerThreadPool thread; the main thread only
+## wraps the finished vertex arrays in an ArrayMesh, one chunk per frame. The
+## chunks one window step around the current window are prepared ahead, so
+## when the window moves everything it shows is already there: the move costs
+## one redraw of the texture and no script time.
 
 signal big_toggled(open: bool)
 
@@ -51,6 +59,18 @@ var _drawn_markers := -1
 var _sample_t := 0.0
 var _streamer: Node
 var _chunk_queue: Array[Vector2i] = []
+## Streamed map: coord -> [path mesh or null, road mesh or null] (world x / z).
+var _chunk_meshes: Dictionary = {}
+var _chunk_lru: Array[Vector2i] = []
+var _window_chunks: Array[Vector2i] = []      ## chunks the current window shows
+var _jobs: Dictionary = {}                    ## coord -> WorkerThreadPool task id
+var _reap: PackedInt64Array = []              ## task ids whose result was taken, not yet collected
+var _done_mutex := Mutex.new()
+var _done: Array = []                         ## [coord, paths, roads] finished on a worker
+var _data_source: Object                      ## streamer.data when it can name chunk files
+const CHUNK_CACHE := 48
+const MAX_JOBS := 2
+const MIN_STEP := 4.0
 var _road_meshes: Array[ArrayMesh] = []
 var _path_meshes: Array[ArrayMesh] = []
 var _meshed := 0                     ## model.roads already in the meshes
@@ -77,6 +97,9 @@ func setup(p_session: Node, p_living: Node = null) -> bool:
 		mini_radius = 260.0
 		_chunk_m = WorldData.CHUNK
 		_chunk_origin = Vector2(-WorldData.HALF, -WorldData.HALF)
+		var data: Variant = _streamer.get(&"data")
+		if data is Object and (data as Object).has_method(&"path_of"):
+			_data_source = data
 		model.follow(_player_xz())
 		_queue_chunks()
 	else:
@@ -111,8 +134,176 @@ func _fill_from_graph(graph: RoadGraph) -> void:
 		model.add_polyline(lines[i], widths[i], kinds[i])
 
 
+# The chunks the window shows, then the ring one window step around it (what
+# the next move can bring in). Already cached or in-flight ones are skipped.
 func _queue_chunks() -> void:
-	_chunk_queue = model.window_chunks(_chunk_m, _chunk_origin)
+	_window_chunks = model.window_chunks(_chunk_m, _chunk_origin)
+	var ahead := RideMapModel.new()
+	ahead.window = model.window.grow(model.stream_step)
+	_chunk_queue.clear()
+	var later: Array[Vector2i] = []
+	for coord: Vector2i in ahead.window_chunks(_chunk_m, _chunk_origin):
+		if _chunk_meshes.has(coord) or _jobs.has(coord):
+			continue
+		if _window_chunks.has(coord):
+			_chunk_queue.append(coord)
+		else:
+			later.append(coord)
+	# pop_back() takes from the end: the window's own chunks last in the array
+	_chunk_queue = later + _chunk_queue
+	_drawn_roads = -1                     # redraw with what is there now
+
+
+func _chunk_path(coord: Vector2i) -> String:
+	if _data_source == null or not WorldData.in_grid(coord.x, coord.y):
+		return ""
+	return str(_data_source.call(&"path_of", "chunks/%s.json" % WorldData.stem(coord.x, coord.y)))
+
+
+# Worker thread: file -> triangles. Touches nothing but its arguments.
+func _chunk_job(coord: Vector2i, path: String, metres_per_px: float) -> void:
+	var lines: Array = []
+	if not path.is_empty() and FileAccess.file_exists(path):
+		var doc: Variant = JSON.parse_string(FileAccess.get_file_as_string(path))
+		if typeof(doc) == TYPE_DICTIONARY:
+			for key: String in ["roads", "paths"]:
+				for r: Variant in (doc as Dictionary).get(key, []):
+					if not (r is Dictionary):
+						continue
+					var pts := PackedVector2Array()
+					for p: Variant in (r as Dictionary).get("points", []):
+						if p is Array and (p as Array).size() >= 3:
+							pts.append(Vector2(float(p[0]), float(p[2])))
+					lines.append([pts, float((r as Dictionary).get("width_m", 3.0)), key == "roads"])
+	var tris := triangulate(lines, metres_per_px, MIN_STEP)
+	_done_mutex.lock()
+	_done.append([coord, tris[0], tris[1]])
+	_done_mutex.unlock()
+
+
+## Road ribbons as triangle lists. `lines`: [[PackedVector2Array (world x / z),
+## width m, is_road], ...]; points closer than `min_step` to the last kept one
+## are dropped. Returns [paths, roads] (PackedVector2Array each). Pure: safe
+## on any thread.
+static func triangulate(lines: Array, metres_per_px: float, min_step: float = 0.0) -> Array:
+	var verts := [PackedVector2Array(), PackedVector2Array()]       # path, road
+	for line: Array in lines:
+		var pts: PackedVector2Array = line[0]
+		var road: bool = line[2]
+		var half := maxf(float(line[1]), (1.4 if road else 1.0) * metres_per_px) * 0.5
+		var out: PackedVector2Array = verts[1 if road else 0]
+		var n_pts := pts.size()
+		if n_pts < 2:
+			continue
+		var a := pts[0]
+		for i: int in range(1, n_pts):
+			var b := pts[i]
+			var d := b - a
+			var len := d.length()
+			if len < 0.001 or (len < min_step and i < n_pts - 1):
+				continue
+			d /= len
+			var n := Vector2(-d.y, d.x) * half
+			var a2 := a - d * half            # square caps close the joints
+			var b2 := b + d * half
+			out.append(a2 + n)
+			out.append(b2 + n)
+			out.append(b2 - n)
+			out.append(a2 + n)
+			out.append(b2 - n)
+			out.append(a2 - n)
+			a = b
+		verts[1 if road else 0] = out
+	return verts
+
+
+static func _mesh_of(v: PackedVector2Array) -> ArrayMesh:
+	if v.is_empty():
+		return null
+	var arrays := []
+	arrays.resize(Mesh.ARRAY_MAX)
+	arrays[Mesh.ARRAY_VERTEX] = v
+	var mesh := ArrayMesh.new()
+	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	return mesh
+
+
+func _store_chunk(coord: Vector2i, paths: PackedVector2Array, roads: PackedVector2Array) -> void:
+	_chunk_meshes[coord] = [_mesh_of(paths), _mesh_of(roads)]
+	_chunk_lru.erase(coord)
+	_chunk_lru.append(coord)
+	var k := 0
+	while _chunk_lru.size() > CHUNK_CACHE and k < _chunk_lru.size():
+		var old := _chunk_lru[k]
+		if _window_chunks.has(old):
+			k += 1
+			continue
+		_chunk_lru.remove_at(k)
+		_chunk_meshes.erase(old)
+	# A chunk of the window that came late (first load, a teleport): one redraw
+	# when the last of them is there, not one per chunk.
+	if _window_chunks.has(coord):
+		for c: Vector2i in _window_chunks:
+			if not _chunk_meshes.has(c):
+				return
+		model.roads_revision += 1
+
+
+# One step of the streamed map's road pipeline per frame: start worker jobs,
+# take ONE finished chunk and make its meshes.
+func _pump_chunks() -> void:
+	var metres_per_px := model.window.size.x / float(TEX)
+	while not _chunk_queue.is_empty() and _jobs.size() < MAX_JOBS:
+		var coord: Vector2i = _chunk_queue.pop_back()
+		if _chunk_meshes.has(coord) or _jobs.has(coord):
+			continue
+		if _data_source != null:
+			_jobs[coord] = WorkerThreadPool.add_task(_chunk_job.bind(coord, _chunk_path(coord), metres_per_px), false, "ride map roads")
+		else:
+			# A streamer that only hands out polylines (no file to read on a worker): on this thread.
+			var lines: Array = []
+			for line: Variant in _streamer.call(&"road_polylines", coord):
+				if line is Dictionary:
+					var pts := PackedVector2Array()
+					for p: Vector3 in (line.points as PackedVector3Array):
+						pts.append(Vector2(p.x, p.z))
+					lines.append([pts, float(line.get("width", 3.0)), str(line.get("kind", "road")) == "road"])
+			var tris := triangulate(lines, metres_per_px, MIN_STEP)
+			_store_chunk(coord, tris[0], tris[1])
+			return
+	if _jobs.is_empty():
+		return
+	var item: Array = []
+	_done_mutex.lock()
+	if not _done.is_empty():
+		item = _done.pop_front()
+	_done_mutex.unlock()
+	if item.is_empty():
+		return
+	var coord: Vector2i = item[0]
+	if _jobs.has(coord):
+		_reap.append(_jobs[coord])
+		_jobs.erase(coord)
+	_store_chunk(coord, item[1], item[2])
+
+
+# A finished task has to be collected with wait_for_task_completion(); only
+# once the pool says it has returned, so the main thread never waits for a
+# worker that was descheduled between handing over its result and returning.
+func _reap_tasks() -> void:
+	for i: int in range(_reap.size() - 1, -1, -1):
+		if WorkerThreadPool.is_task_completed(_reap[i]):
+			WorkerThreadPool.wait_for_task_completion(_reap[i])
+			_reap.remove_at(i)
+
+
+func _exit_tree() -> void:
+	for coord: Vector2i in _jobs:
+		WorkerThreadPool.wait_for_task_completion(_jobs[coord])
+	_jobs.clear()
+	for id: int in _reap:
+		WorkerThreadPool.wait_for_task_completion(id)
+	_reap.clear()
 
 
 func _collect_markers() -> void:
@@ -244,18 +435,17 @@ func _unhandled_input(event: InputEvent) -> void:
 func _process(delta: float) -> void:
 	if _viewport == null:
 		return
-	# Streamed map: one chunk's road lines per frame (2 - 3 ms each), then one redraw.
-	if not _chunk_queue.is_empty() and _streamer != null and is_instance_valid(_streamer):
-		var coord: Vector2i = _chunk_queue.pop_back()
-		for line: Variant in _streamer.call(&"road_polylines", coord):
-			if line is Dictionary:
-				model.add_polyline(line.points, float(line.get("width", 3.0)), str(line.get("kind", "road")), 4.0)
-		_mesh_new_roads()
+	if _streamer != null and is_instance_valid(_streamer) and (not _chunk_queue.is_empty() or not _jobs.is_empty()):
+		_pump_chunks()
+	if not _reap.is_empty():
+		_reap_tasks()
 	_sample_t -= delta
 	if _sample_t <= 0.0:
 		_sample_t = 0.1
 		_sample()
-	if _chunk_queue.is_empty() and _drawn_roads != model.roads_revision:
+	# Streamed: redraw when the window moved (with what is cached: normally all of
+	# it) and once more per chunk of the window that arrives late.
+	if _drawn_roads != model.roads_revision:
 		_drawn_roads = model.roads_revision
 		_road_canvas.queue_redraw()
 		_viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
@@ -339,51 +529,32 @@ func _mesh_new_roads() -> void:
 		_path_meshes.clear()
 	if model.roads.size() == _meshed:
 		return
-	var metres_per_px := model.window.size.x / float(TEX)
-	var verts := [PackedVector2Array(), PackedVector2Array()]       # path, road
+	var lines: Array = []
 	for k: int in range(_meshed, model.roads.size()):
 		var r: Dictionary = model.roads[k]
-		var road := str(r.kind) == "road"
-		var half := maxf(float(r.width), (1.4 if road else 1.0) * metres_per_px) * 0.5
-		var pts: PackedVector2Array = r.points
-		var out: PackedVector2Array = verts[1 if road else 0]
-		for i: int in pts.size() - 1:
-			var a := pts[i]
-			var b := pts[i + 1]
-			var d := b - a
-			var len := d.length()
-			if len < 0.001:
-				continue
-			d /= len
-			var n := Vector2(-d.y, d.x) * half
-			a -= d * half                 # square caps close the joints
-			b += d * half
-			out.append(a + n)
-			out.append(b + n)
-			out.append(b - n)
-			out.append(a + n)
-			out.append(b - n)
-			out.append(a - n)
-		verts[1 if road else 0] = out
+		lines.append([r.points, float(r.width), str(r.kind) == "road"])
+	var verts := triangulate(lines, model.window.size.x / float(TEX))
 	_meshed = model.roads.size()
 	for which: int in 2:
-		var v: PackedVector2Array = verts[which]
-		if v.is_empty():
-			continue
-		var arrays := []
-		arrays.resize(Mesh.ARRAY_MAX)
-		arrays[Mesh.ARRAY_VERTEX] = v
-		var mesh := ArrayMesh.new()
-		mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
-		(_road_meshes if which == 1 else _path_meshes).append(mesh)
+		var mesh := _mesh_of(verts[which])
+		if mesh != null:
+			(_road_meshes if which == 1 else _path_meshes).append(mesh)
 
 
 func _draw_roads() -> void:
 	var c := _road_canvas
 	var scale := float(TEX) / model.window.size.x
-	_mesh_new_roads()
 	c.draw_set_transform(-model.window.position * scale, 0.0, Vector2(scale, scale))
 	# Paths first, roads over them.
+	if _streamer != null:
+		for which: int in 2:
+			for coord: Vector2i in _window_chunks:
+				var pair: Variant = _chunk_meshes.get(coord)
+				if pair is Array and (pair as Array)[which] != null:
+					c.draw_mesh((pair as Array)[which], null, Transform2D.IDENTITY, COL_PATH if which == 0 else COL_ROAD)
+		c.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+		return
+	_mesh_new_roads()
 	for mesh: ArrayMesh in _path_meshes:
 		c.draw_mesh(mesh, null, Transform2D.IDENTITY, COL_PATH)
 	for mesh: ArrayMesh in _road_meshes:

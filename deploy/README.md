@@ -342,9 +342,28 @@ The ruleset:
   affected even if they happen to use 42420/42421 as an ephemeral port.
 
 It refuses to scope the rule to a non-private subnet or to a VPN/container
-interface. Persisting across reboots needs `include "/etc/nftables.d/*.nft"`
-in `/etc/nftables.conf` and `systemctl enable nftables`; the script tells
-you if the include line is missing and does not edit that file.
+interface.
+
+**Across reboots.** `--persist` writes the ruleset to
+`/etc/nftables.d/ebike.nft` and prints how to load exactly that file at
+boot, with a unit of its own (`deploy/ebike-firewall.service`, also printed
+by `deploy/firewall-apply.sh --print-unit` with this host's `nft` path):
+
+```sh
+deploy/firewall-apply.sh --print-unit | sudo tee /etc/systemd/system/ebike-firewall.service >/dev/null
+sudo systemctl daemon-reload
+sudo systemctl enable --now ebike-firewall.service
+systemctl status ebike-firewall.service; sudo nft list table inet ebike
+```
+
+The unit is a oneshot that runs `nft -f /etc/nftables.d/ebike.nft` before
+the network comes up and before `ebike-server.service`; stopping it deletes
+table `inet ebike` and nothing else. **Do not enable `nftables.service` for
+this**: it loads `/etc/nftables.conf`, which normally begins with
+`flush ruleset` and would remove every other table on the host (docker,
+VPN, game panel) at boot and on each reload. The script does not install or
+enable the unit itself and never edits `/etc/nftables.conf`. ufw rules
+persist by themselves.
 `nftables-ebike.nft` is the static fallback (all RFC 1918 sources).
 
 Ports: **42421/udp** game (ENet), **42420/udp** discovery. Clients (mini PCs)

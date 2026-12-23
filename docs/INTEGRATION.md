@@ -308,8 +308,8 @@ Change it: the join screen, H (pad: hold R3 + Y) while riding, or H / Y in
 the garage menu. Saved in `user://save.json`, section `settings`, key
 `handling`. The HUD shows `[Realistic]` / `[Arcade]` after the bike name.
 Works offline. Online the mode travels in HELLO / PLAYER_MODE and shows as
-R / A on the scoreboard and in the F3 overlay's rider line (there are no
-name tags over remote bikes). `StuntScorer.handling_mode` (&"realistic" /
+R / A on the scoreboard, in the F3 overlay's rider line and on the name tag
+over each remote rider (`hud_name_tags`, NETWORK.md §7.3a). `StuntScorer.handling_mode` (&"realistic" /
 &"arcade") is kept current for the scoring rules; this layer does no scoring
 maths. Venue records and medals are per mode: Realistic keeps the existing
 `times` keys (so existing saves are Realistic records), Arcade uses

@@ -5,7 +5,7 @@ extends RefCounted
 ## file and net_codec.gd are its implementation. Bump PROTOCOL_VERSION on any
 ## layout change: peers with a different version are rejected at the handshake.
 
-const PROTOCOL_VERSION := 4            ## 4: validated combo summaries, player id + bike tier + level + title in HELLO, PLAYER_INFO, PROGRESSION, 60-byte bike body (rider controls). 3: named-spot rail records. 2: map id + lobby / map selection, handling modes, session scoreboard, HEAT pursuit view
+const PROTOCOL_VERSION := 5            ## 5: Spot Builder pieces (SPOT_PIECE_ADD / _REMOVE / SPOT_PIECES / _GONE / _REFUSED). 4: validated combo summaries, player id + bike tier + level + title in HELLO, PLAYER_INFO, PROGRESSION, 60-byte bike body (rider controls). 3: named-spot rail records. 2: map id + lobby / map selection, handling modes, session scoreboard, HEAT pursuit view
 const HELLO_MAGIC := 0x314B4245          ## "EBK1" little-endian
 const DEFAULT_PORT := 42421              ## game, UDP (ENet)
 const DISCOVERY_PORT := 42420            ## beacon, UDP broadcast
@@ -47,6 +47,11 @@ const MSG_SPOT_RESULT := 0x17    # C>S  CH_EVENT (one finished grind on a named 
 const MSG_SPOT_RECORDS := 0x18   # S>C  CH_BULK (rail spot records: one on change, the whole table in pages on join / map load)
 const MSG_PLAYER_INFO := 0x19    # C>S and S>C  CH_EVENT (name-tag data: rider level, active title)
 const MSG_PROGRESSION := 0x1A    # S>C  CH_BULK (the server's own progression ledger of this player id)
+const MSG_SPOT_PIECE_ADD := 0x1B     # C>S  CH_EVENT (Spot Builder: place one piece)
+const MSG_SPOT_PIECE_REMOVE := 0x1C  # C>S  CH_EVENT (Spot Builder: take one of your pieces away)
+const MSG_SPOT_PIECES := 0x1D        # S>C  CH_BULK (placed pieces: one on change, the whole map in pages on join / map load)
+const MSG_SPOT_PIECE_GONE := 0x1E    # S>C  CH_EVENT (pieces removed)
+const MSG_SPOT_PIECE_REFUSED := 0x1F # S>C  CH_EVENT (why the last SPOT_PIECE_ADD / _REMOVE of this client was not done)
 const MSG_BIKE_STATE := 0x20     # C>S  CH_STATE
 const MSG_BIKE_BATCH := 0x21     # S>C  CH_STATE
 const MSG_NPC_BATCH := 0x22      # S>C  CH_NPC, and agent C>S  CH_NPC
@@ -130,6 +135,46 @@ const MAX_SPOT_RECORDS_PER_PACKET := 11  ## 4 + 11 x 100 = 1104 bytes worst case
 const MAX_SPOT_DISTANCE_CM := 1_000_000  ## 10 km: far above any rail, keeps values exact in a float
 const SPOT_FULL_BEGIN := 1 << 0          ## SPOT_RECORDS flags: first page of a whole table (forget what you had)
 const SPOT_FULL_END := 1 << 1            ## last page of a whole table
+
+# --- Spot Builder pieces (protocol 5, docs/NETWORK.md 12f) --------------------
+## The pieces a client may place, by wire index. Same ids and order as
+## SpotCatalog.PIECES (tests/net_spot_pieces_test.gd checks that); an index
+## outside the list is refused by the decoder.
+const SPOT_PIECE_IDS: Array[StringName] = [&"kicker_s", &"kicker_m", &"kicker_l", &"quarter_pipe", &"landing",
+	&"box_ledge", &"rail_flat", &"rail_down", &"rail_kinked"]
+const SPOT_PIECE_RECORD_SIZE := 27       ## piece id u32, owner u16, type u8, x y z i32 (cm), quaternion 4 x i16
+const MAX_SPOT_PIECES_PER_PACKET := 40   ## 6 + 40 x 27 = 1086 bytes: one page never fragments
+const MAX_SPOT_PIECE_GONE := 64          ## ids per SPOT_PIECE_GONE
+const SPOT_PIECE_MAX_Y_M := 4000.0       ## |height| a piece may have
+const SPOT_PIECE_RANGE_M := 160.0        ## how far from the placing rider (the builder's aim ray is 150 m)
+const SPOT_PIECE_CLEAR_M := 4.5          ## no piece this close to any rider (horizontal; the largest footprint radius is 3.6 m)
+const SPOT_PIECE_MIN_UP := 0.5           ## the piece's up axis must point up at least this much (ground, not walls or ceilings)
+const SPOT_PIECE_MIN_GAP_M := 0.25       ## two pieces never share a spot
+const SPOT_PIECE_HARD_PER_PLAYER := 64   ## upper bounds of the server options
+const SPOT_PIECE_HARD_PER_MAP := 255
+enum { SPR_OK, SPR_DISABLED, SPR_NO_MAP, SPR_NO_STATE, SPR_BOUNDS, SPR_RANGE, SPR_TILT, SPR_PLAYER_CAP, SPR_MAP_CAP,
+	SPR_TOO_CLOSE, SPR_OVERLAP, SPR_RATE, SPR_NOT_OWNER, SPR_UNKNOWN, SPR_COUNT }
+const SPR_NAMES: PackedStringArray = ["ok", "disabled", "no_map", "no_state", "bounds", "range", "tilt", "player_cap",
+	"map_cap", "too_close", "overlap", "rate", "not_owner", "unknown_piece"]
+
+
+## What the player is told when the server refuses a piece.
+static func spot_piece_refusal_text(reason: int) -> String:
+	match reason:
+		SPR_DISABLED: return "This server does not allow the Spot Builder"
+		SPR_NO_MAP: return "The server has not loaded a map yet"
+		SPR_NO_STATE: return "Ride a moment first: the server does not know where you are"
+		SPR_BOUNDS: return "Outside the map"
+		SPR_RANGE: return "Too far from your bike"
+		SPR_TILT: return "Too steep here"
+		SPR_PLAYER_CAP: return "You have placed your share of pieces on this server"
+		SPR_MAP_CAP: return "This map is full of pieces"
+		SPR_TOO_CLOSE: return "Too close to a rider"
+		SPR_OVERLAP: return "There is already a piece here"
+		SPR_RATE: return "Slow down: one piece a second"
+		SPR_NOT_OWNER: return "Only the rider who placed it can remove it"
+		SPR_UNKNOWN: return "That piece is already gone"
+	return "The server refused the piece"
 const PLAYER_UID_BYTES := 16             ## client-generated random player id (HELLO); all zero = anonymous, nothing persisted
 const MAX_COMBO_STUNTS := 96             ## stunt ids in one COMBO_BANKED (= ComboBankValidator.max_stunts)
 const MAX_LEVEL := 50                    ## rider level shown on name tags (0 = unknown)

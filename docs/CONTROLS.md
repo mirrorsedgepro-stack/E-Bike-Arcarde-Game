@@ -14,9 +14,16 @@ Where things live (the module spec's `res://scripts/input/` is `game/input/` her
 | Glyphs, prompt bar, pause menu, controls + remap screen | `game/ui/input_glyph.gd`, `input_prompt_bar.gd`, `pause_menu.gd`, `controls_menu.gd` |
 | Spot Builder | `game/builder/spot_catalog.gd`, `spot_builder.gd`, `spot_builder_panel.gd` |
 
-`RideControls` is attached by `MapGameplay` (every map) and the testbed. Venue
-scenes (`venues/venue_scene.gd`) are not wired to it: they keep their own pause
-and their P / L keys; riding, the filter, free-look and the camera key work there.
+`RideControls` is attached by `MapGameplay` (every map), the venue scenes and the
+testbed.
+
+In-game help: Pause, "How to ride" (also Main menu, "Help and tutorial") explains
+riding, power maps and lift control, handling modes, wheelies and stances, air
+tricks, grinds and pop-off, and the cameras, with the buttons of the device in use
+(`game/ui/help_screen.gd`, text in `help_content.gd`). While riding, short hints
+appear under the prompt row the first times something happens
+(`game/ui/ride_hints.gd`; Settings, HUD, "Riding hints"). The tutorial is described
+in `docs/SHELL.md`.
 
 ## Default keyboard + mouse bindings
 
@@ -36,7 +43,7 @@ player's remaps on top. Controller bindings are fixed.
 | Air tricks (modifier +, airborne) | 1 One-Footer · 2 No-Footer · 3 Nac-Nac · 4 Superman · 5 Can-Can · 6 Seat-Grab · 7 Heel Clicker | steering left = mirrored variant |
 | Wheelie stances (modifier +, front wheel up) | 1 Foot Drag · 2 Knee Knock (second tap within 0.6 s: Knee-to-Knee Hop) · 3 Side Saddle · 4 Seat Stander | `RiderRig.request_stance(id, mirror)`; held while the key is down, see below |
 | Leg out (modifier +, on the ground) | Q / E | |
-| Power map up / down / cycle | X / Z / Tab | Eco, Street, Race, Full |
+| Power map up / down / cycle | X / Z / Tab | Eco, Street, Race, Full: only the maps the fitted controller has (`garage_flags.power_maps`; the starter bike has Full alone). A bike the garage did not build has all four |
 | Regen | ] / [ | |
 | Free look | mouse | springs back 0.4 s after 0.7 s idle |
 | Cycle camera | C | Chase, Far, Low Wheelie, Helmet, Handlebar, Side |
@@ -96,7 +103,8 @@ nac_nac, heel_clicker, superman, seat_grab) and five wheelie stances.
   at about 11 deg of lift (it looped out in 0.66 s before). Leaning back asks for the wheelie and
   moves the window up (Street 24..52 deg: it holds about 44 deg), Race with the weight back and Full
   in any posture still loop out if you keep it pinned. Telemetry `lift_control` (0..1) says how much
-  torque the map is taking away; nothing shows it on the HUD yet.
+  torque the map is taking away; the HUD shows it after the map name (`MAP  STREET  LIFT
+  CONTROL 62%`) while it is above 5 %.
 * **Stoppie.** The front brake alone is not enough below about 0.85 of the lever (the keyboard's
   virtual lever stops at 0.72): lean forward first, then brake. Weight forward + 0.72..0.80 lever
   lifts the rear a few degrees at 50 km/h on the tier 4 bike; weight forward + more than 0.85, or the
@@ -170,6 +178,11 @@ on that bike at 50 km/h (about 7° of dive), so there is no stoppie to balance.
   tree, a window without focus, Esc and headless runs are VISIBLE. Requests die with
   their owner, so no screen can leave the pointer stuck. The Spot Builder keeps the
   pointer free and captures only while middle mouse is held to look.
+* The ride's prompt row (top left) is Throttle, Front brake, Rear brake, Wheelie, Hop,
+  Stunt, Power map, Camera, Pause. The help pages, the riding hints and the tutorial
+  panel draw their buttons through `InputGlyph` too, so they change with the device
+  and with rebinding (`bindings_changed`). Combinations that exist only on a
+  controller are written out there: handling toggle R3 + Y, LAN menu R3 + Start.
 * Settings and remaps: Pause → Controls. File `user://input_bindings.json`
   (`version`, `settings`, `bindings`); unknown entries are ignored, an unreadable
   file means defaults. `--input-defaults` on the command line skips the file.
@@ -189,7 +202,7 @@ extra field of view in the air (`ChaseCamera.shake_gain`, `shake_max_deg`, `air_
 Drone camera (P): free flight, no collision. Offline it pauses the scene tree;
 online nothing pauses and the rider's inputs are zeroed instead.
 
-## Spot Builder (local, first version)
+## Spot Builder
 
 B opens it. Riding inputs are off and the bike is left standing; the game is not
 paused (physics queries must see new pieces). Catalogue: Kicker S / M / L,
@@ -217,16 +230,18 @@ itself in `GrindRailIndex` when the piece enters the world, so the bike's
 along its curve (kinks kept). The tube, posts and static collision are built by the
 catalogue (the body is in group `grind_solid`); the grind physics is `game/grind`'s.
 
-### Not replicated
+### Online
 
-Placed pieces exist only on the machine that placed them. While online the builder
-does not open ("Spot Builder is offline only...") and local pieces are taken out of
-the world until you are offline again. Replication would need: a server-side piece
-list per map with the same catalogue ids and limit; place / delete request messages
-with server validation (range, limit, overlap, rate) and broadcast; the list in the
-join snapshot; server collision for pieces so its bike simulation and NPC paths
-agree; ownership / permissions and persistence on the server; and catalogue
-versioning in the protocol handshake.
+On a LAN server (protocol 5, `NETWORK.md` §12f) the pieces are the server's: everyone
+on the map sees them, they are solid and grindable for everyone and the server keeps
+them per map. Placing and deleting are requests; a piece appears when the server has
+accepted it and a refusal shows as a toast ("You have placed your share of pieces on this
+server", "Too close to a rider", "Too far from your bike", ...). The server limits
+pieces per player and per map, keeps pieces 4.5 m clear of every rider and allows one
+request a second; you can delete only your own pieces. The panel counts your pieces
+against the server's share. Your offline pieces are not uploaded: they leave the world
+while you are online and come back offline. A server can switch the builder off
+(`spot_builder=false`); B then answers "This server does not allow the Spot Builder".
 
 ## Tests
 

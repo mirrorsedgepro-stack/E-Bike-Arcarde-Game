@@ -147,10 +147,14 @@ func _populate(chunk: int) -> void:
 			elif not a.awake:
 				if awake.size() >= global_cap:
 					return
+				a.hibernated_s = _sleep_clock - a.sleep_from
 				a._wake(a.hibernated_s)
 				stats_woken += 1
 				_set_awake(a, true)
 			slot += 1
+
+
+var _sleep_clock := 0.0
 
 
 func _take(t: Dictionary) -> NpcAgent:
@@ -173,6 +177,7 @@ func _set_awake(a: NpcAgent, on: bool) -> void:
 		if interest != null:
 			interest.set_entity(a.id, a.gx, a.gz)
 	else:
+		a.sleep_from = _sleep_clock
 		awake.erase(a)
 		gone_ids.append(a.id)
 		if interest != null:
@@ -244,8 +249,17 @@ func _despawn(a: NpcAgent) -> void:
 # ------------------------------------------------------------------ tick ----
 
 ## Advances chunk timers and every awake local agent. Call at the NPC rate.
-func tick(dt: float, p_now_ms: int) -> void:
+## `part` spreads one NPC tick over two host ticks (the dedicated server at
+## tick_hz >= 2 x npc_hz): 0 = the bookkeeping and the agents with an even
+## id, 1 = the agents with an odd id (same `tick_count`, same `dt`: every
+## agent still steps once per NPC tick, the odd half one host tick later).
+## -1 (default) = everything in one call.
+func tick(dt: float, p_now_ms: int, part: int = -1) -> void:
 	now_ms = p_now_ms
+	if part == 1:
+		_tick_agents(dt, p_now_ms, 1)
+		_drop_stale_puppets(p_now_ms)
+		return
 	tick_count += 1
 	for c: int in 256:
 		var st := _chunk_state[c]
@@ -266,13 +280,18 @@ func tick(dt: float, p_now_ms: int) -> void:
 		_refill_timer = 1.0
 		if not _types.is_empty() and awake.size() < global_cap:
 			_fill()
-	if agents.size() != awake.size():
-		for a: NpcAgent in agents.values():
-			if not a.awake:
-				a.hibernated_s += dt
+	# Sleep time is the difference of this clock (NpcAgent.sleep_from), not a
+	# per-tick walk over every hibernated agent (0.3 ms with eight bubbles).
+	_sleep_clock += dt
+	_tick_agents(dt, p_now_ms, part)
+	if part < 0:
+		_drop_stale_puppets(p_now_ms)
+
+
+func _tick_agents(dt: float, p_now_ms: int, part: int) -> void:
 	var t := tick_count
 	for a: NpcAgent in awake:
-		if a.owner != 0:
+		if a.owner != 0 or (part >= 0 and (a.id & 1) != part):
 			continue
 		# Idle slots (dormant traffic, ABSENT pedestrians) only run timers:
 		# every 8th tick with the summed dt is enough (staggered by id).
@@ -288,9 +307,12 @@ func tick(dt: float, p_now_ms: int) -> void:
 			a.sample_ms = p_now_ms
 			if interest != null:
 				interest.set_entity(a.id, a.gx, a.gz)
+
+
+# Puppet housekeeping (server in agent mode): drop silent puppets.
+func _drop_stale_puppets(p_now_ms: int) -> void:
 	if not _types.is_empty():
 		return
-	# Puppet housekeeping (server in agent mode): drop silent puppets.
 	var stale: Array[NpcAgent] = []
 	for a: NpcAgent in awake:
 		if a.owner != 0 and NetCodec.time_diff(p_now_ms, a.sample_ms) > puppet_timeout_ms:

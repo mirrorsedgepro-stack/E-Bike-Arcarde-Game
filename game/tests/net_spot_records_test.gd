@@ -421,7 +421,7 @@ func _test_persistence() -> void:
 func _test_protocol_v2() -> void:
 	t.begin("a protocol 2 peer is refused at the handshake with REJECT_PROTOCOL")
 	_make()
-	t.eq(P.PROTOCOL_VERSION, 4, "this build speaks protocol 4")
+	t.eq(P.PROTOCOL_VERSION, 5, "this build speaks protocol 5")
 	core.peer_connected(1, "192.168.1.20")
 	_hello(1, "OldBuild", P.ROLE_PLAYER, 2)
 	var rj: Array = tr.of_type(1, P.MSG_REJECT)

@@ -49,6 +49,9 @@ var _pending_spec := ""
 var _pending_conflicts: Array[StringName] = []
 
 
+var _quiet_frame := 0
+
+
 func _ready() -> void:
 	layer = 70
 	process_mode = Node.PROCESS_MODE_ALWAYS
@@ -62,6 +65,14 @@ func _ready() -> void:
 	var mgr := InputHub.manager()
 	if mgr != null:
 		mgr.device_changed.connect(func(_d: int) -> void: _refresh_device())
+	get_viewport().gui_focus_changed.connect(_on_focus_changed)
+
+
+# Menu sounds, like the ShellScreen menus: "move" when the focus moves inside
+# this screen (not for the focus it takes on opening or changing page).
+func _on_focus_changed(control: Control) -> void:
+	if is_open() and control != null and _root.is_ancestor_of(control) and Engine.get_process_frames() > _quiet_frame:
+		ShellTheme.sound(&"move")
 
 
 func is_open() -> bool:
@@ -69,6 +80,7 @@ func is_open() -> bool:
 
 
 func open(page: int = PAGE_SETTINGS) -> void:
+	_quiet_frame = Engine.get_process_frames() + 2
 	_root.visible = true
 	_cancel_capture()
 	_refresh_all()
@@ -79,6 +91,7 @@ func close() -> void:
 	if not is_open():
 		return
 	_cancel_capture()
+	ShellTheme.sound(&"back")
 	var focus := get_viewport().gui_get_focus_owner()
 	if focus != null and _root.is_ancestor_of(focus):
 		focus.release_focus()
@@ -93,6 +106,7 @@ func close() -> void:
 
 
 func show_page(page: int) -> void:
+	_quiet_frame = maxi(_quiet_frame, Engine.get_process_frames() + 2)
 	_page = clampi(page, 0, _pages.size() - 1)
 	for i in _pages.size():
 		_pages[i].visible = i == _page

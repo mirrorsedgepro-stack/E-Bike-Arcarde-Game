@@ -11,8 +11,10 @@
 # Options:
 #   --iface=IF --subnet=CIDR   override detection (deploy/lan-detect.sh), e.g. eth0 192.168.4.0/22
 #   --backend=nft|ufw          default nft
-#   --persist                  nft: also write /etc/nftables.d/ebike.nft (and tell you
-#                              about the include line); ufw rules always persist
+#   --persist                  nft: also write /etc/nftables.d/ebike.nft and print how to
+#                              load exactly that file at boot (ebike-firewall.service);
+#                              ufw rules always persist
+#   --print-unit               print that systemd unit and exit (no root needed)
 #   --remove | --uninstall     delete table inet ebike (and the persisted file) again
 #   --dry-run                  show what would be loaded
 #
@@ -26,7 +28,9 @@ set -euo pipefail
 HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 GAME_PORT=42421
 DISCOVERY_PORT=42420
-BACKEND="nft"; IFACE=""; SUBNET=""; DRY=0; PERSIST=0; REMOVE=0
+BACKEND="nft"; IFACE=""; SUBNET=""; DRY=0; PERSIST=0; REMOVE=0; PRINT_UNIT=0
+PERSIST_FILE="/etc/nftables.d/ebike.nft"
+UNIT_NAME="ebike-firewall.service"
 for arg in "$@"; do
     case "${arg}" in
         --backend=*) BACKEND="${arg#*=}" ;;
@@ -35,10 +39,60 @@ for arg in "$@"; do
         --persist) PERSIST=1 ;;
         --remove|--uninstall) REMOVE=1 ;;
         --dry-run) DRY=1 ;;
-        -h|--help) sed -n '2,22p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        --print-unit) PRINT_UNIT=1 ;;
+        -h|--help) sed -n '2,24p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "unknown option: ${arg}" >&2; exit 2 ;;
     esac
 done
+# The boot-time loader: a unit of its own that loads ONLY ${PERSIST_FILE}.
+# (Never nftables.service: its /etc/nftables.conf usually begins with
+# "flush ruleset" and would wipe docker's, tailscale's and the panel's tables.)
+firewall_unit() {
+    if [[ -f "${HERE}/${UNIT_NAME}" ]]; then
+        sed "s|/usr/sbin/nft|${NFT_BIN}|g" "${HERE}/${UNIT_NAME}"
+        return
+    fi
+    cat <<UNIT
+[Unit]
+Description=E-Bike LAN server firewall (nftables table inet ebike only)
+ConditionPathExists=${PERSIST_FILE}
+DefaultDependencies=no
+Wants=network-pre.target
+After=local-fs.target
+Before=network-pre.target ebike-server.service shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=${NFT_BIN} -f ${PERSIST_FILE}
+ExecReload=${NFT_BIN} -f ${PERSIST_FILE}
+ExecStop=${NFT_BIN} delete table inet ebike
+
+[Install]
+WantedBy=sysinit.target
+UNIT
+}
+persist_hint() {
+    cat >&2 <<HINT
+persisted in ${PERSIST_FILE}. It is loaded NOW; to load it at every boot use a
+unit of its own that reads only this file:
+
+    ${0} --print-unit | sudo tee /etc/systemd/system/${UNIT_NAME} >/dev/null
+    sudo systemctl daemon-reload
+    sudo systemctl enable --now ${UNIT_NAME}
+    systemctl status ${UNIT_NAME}; sudo nft list table inet ebike
+
+Do not enable nftables.service for this: it loads /etc/nftables.conf, which
+normally starts with "flush ruleset" and removes every other table on the
+host (docker, tailscale, panel) at boot and on each reload.
+HINT
+    if systemctl is-enabled --quiet "${UNIT_NAME}" 2>/dev/null; then
+        echo "(${UNIT_NAME} is already enabled: nothing else to do.)" >&2
+    fi
+}
+NFT_BIN="$(command -v nft 2>/dev/null || true)"; NFT_BIN="${NFT_BIN:-/usr/sbin/nft}"
+if [[ ${PRINT_UNIT} -eq 1 ]]; then firewall_unit; exit 0; fi
 case "${BACKEND}" in nft|ufw) ;; *) echo "--backend must be nft or ufw" >&2; exit 2 ;; esac
 if [[ ${DRY} -eq 0 && ${EUID} -ne 0 ]]; then
     echo "Changing the firewall needs root: sudo $0 $*   (or --dry-run to preview)" >&2; exit 1
@@ -91,24 +145,27 @@ RULES
 
 if [[ "${BACKEND}" == "nft" ]]; then
     if [[ ${REMOVE} -eq 1 ]]; then
-        if [[ ${DRY} -eq 1 ]]; then echo "[dry-run] nft delete table inet ebike; rm -f /etc/nftables.d/ebike.nft"; exit 0; fi
+        if [[ ${DRY} -eq 1 ]]; then echo "[dry-run] nft delete table inet ebike; rm -f ${PERSIST_FILE}"; exit 0; fi
         nft delete table inet ebike 2>/dev/null || true
-        rm -f /etc/nftables.d/ebike.nft
-        echo "removed." >&2; exit 0
+        rm -f "${PERSIST_FILE}"
+        echo "removed." >&2
+        if [[ -e "/etc/systemd/system/${UNIT_NAME}" ]]; then
+            echo "The boot unit is still installed; remove it with:" >&2
+            echo "    sudo systemctl disable ${UNIT_NAME}; sudo rm /etc/systemd/system/${UNIT_NAME}; sudo systemctl daemon-reload" >&2
+        fi
+        exit 0
     fi
-    if [[ ${DRY} -eq 1 ]]; then nft_rules; exit 0; fi
+    if [[ ${DRY} -eq 1 ]]; then
+        nft_rules
+        [[ ${PERSIST} -eq 1 ]] && echo "[dry-run] would write ${PERSIST_FILE}; boot loader: $0 --print-unit (${UNIT_NAME})" >&2
+        exit 0
+    fi
     nft_rules | nft -f -
     if [[ ${PERSIST} -eq 1 ]]; then
-        install -d -m 0755 /etc/nftables.d
-        nft_rules > /etc/nftables.d/ebike.nft
-        chmod 0644 /etc/nftables.d/ebike.nft
-        if [[ -f /etc/nftables.conf ]] && grep -q 'nftables\.d' /etc/nftables.conf; then
-            echo "persisted in /etc/nftables.d/ebike.nft (already included by /etc/nftables.conf)" >&2
-        else
-            echo "persisted in /etc/nftables.d/ebike.nft. To load it at boot add this line to /etc/nftables.conf:" >&2
-            echo '    include "/etc/nftables.d/*.nft"' >&2
-            echo "and run: systemctl enable nftables" >&2
-        fi
+        install -d -m 0755 "$(dirname "${PERSIST_FILE}")"
+        nft_rules > "${PERSIST_FILE}"
+        chmod 0644 "${PERSIST_FILE}"
+        persist_hint
     fi
     echo "loaded. Check with: nft list table inet ebike" >&2
 else
@@ -120,4 +177,5 @@ else
         args+=(--remove)
     fi
     "${HERE}/ufw-ebike.sh" "${args[@]}" "${SUBNET}"
+    [[ ${DRY} -eq 1 || ${REMOVE} -eq 1 ]] || echo "ufw keeps these rules across reboots by itself (ufw status: must be 'active'; 'sudo ufw enable' once if not)." >&2
 fi

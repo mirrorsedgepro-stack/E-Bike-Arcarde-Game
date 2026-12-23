@@ -181,8 +181,12 @@ const HapticsFrame& HapticsMixer::update(const BikeTelemetry& t, const BikeInput
     // -------------------------------------------------------------- motor hum
     const double rpm_n = clamp01(std::fabs(finite(t.motor_rpm) ? t.motor_rpm : 0.0) / cfg_.ref_motor_rpm);
     const double pw_n = clamp01(std::fabs(finite(t.power_kw) ? t.power_kw : 0.0) / cfg_.ref_power_kw);
-    high += 0.07 * std::sqrt(rpm_n) * (0.25 + 0.75 * pw_n);
-    low += 0.03 * pw_n * (1.0 - rpm_n);                     // low-rpm, high-load grunt
+    high += cfg_.hum_gain * 0.07 * std::sqrt(rpm_n) * (0.25 + 0.75 * pw_n);
+    low += cfg_.hum_gain * 0.03 * pw_n * (1.0 - rpm_n);     // low-rpm, high-load grunt
+    // Everything above is continuous while riding; below the floor it is
+    // silence so the pad is not buzzing the whole ride.
+    low = std::max(0.0, low - cfg_.ambient_floor);
+    high = std::max(0.0, high - cfg_.ambient_floor);
 
     // ------------------------------------------------- rear lock (L1 -> body)
     {

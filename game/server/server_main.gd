@@ -98,6 +98,11 @@ func _ready() -> void:
 	if core.boards.load_file(_state_dir.path_join("leaderboards.json")):
 		ServerLog.info("leaderboards_loaded", {"boards": core.boards.board_names().size()})
 	core.boards.path = _state_dir.path_join("leaderboards.json")
+	# Spot Builder pieces, one file per map (the map loaded at boot, if any, now).
+	core.pieces.dir = _state_dir.path_join("spots")
+	var restored := core.pieces.open_map(core.pieces.map_id)
+	if restored > 0:
+		ServerLog.info("spot_pieces_loaded", {"map": core.pieces.map_id, "pieces": restored, "file": core.pieces.path_of(core.pieces.map_id)})
 	ServerLog.info("map_data", {"dir": cfg.s("rail_dir"), "source": cfg.map_data_source,
 			"rails": FileAccess.file_exists(cfg.s("rail_dir").path_join("chunks/rails/index.json")),
 			"collision": FileAccess.file_exists(cfg.s("rail_dir").path_join("server/heightfields/index.json"))})
@@ -221,6 +226,11 @@ func _finish_shutdown() -> void:
 func _save() -> void:
 	if core.progress.has_dirty():
 		ServerLog.debug("progression_saved", {"files": core.progress.save_dirty()})
+	if core.pieces.dirty:
+		if core.pieces.save():
+			ServerLog.debug("spot_pieces_saved", {"map": core.pieces.map_id, "pieces": core.pieces.count()})
+		elif not core.pieces.map_id.is_empty():
+			ServerLog.warn("spot_pieces_save_failed", {"path": core.pieces.path_of(core.pieces.map_id)})
 	if core.boards.dirty:
 		if core.boards.save_file():
 			ServerLog.debug("leaderboards_saved", {"path": core.boards.path})
@@ -250,12 +260,14 @@ func _log_stats(interval: float) -> void:
 		"app_out_bps": int(app_out / interval), "app_in_bps": int(app_in / interval),
 		"tick_ms_avg": _tick_usec_sum / float(n) / 1000.0, "tick_ms_max": _tick_usec_max / 1000.0,
 		"tick_hz_actual": n / interval, "cpu_pct": _cpu_percent(interval),
-		"violations": core.stat_violations, "malformed": core.stat_malformed,
+		"violations": core.stat_violations, "violation_rules": core.violation_rules_text(),
+		"malformed": core.stat_malformed,
 		"rate_limited": core.stat_rate_limited, "rejected_non_lan": core.stat_rejected_non_lan,
 		"rejected_handshake": core.stat_rejected_handshake,
 		"spot_results": core.stat_spot_results, "spot_rejected": core.stat_spot_rejected,
 		"spot_records": core.stat_spot_records,
 		"combos": core.stat_combo_accepted, "combo_rejected": core.stat_combo_rejected,
+		"spot_pieces": core.pieces.count(), "spot_pieces_refused": core.pieces.stat_refused,
 		"ledgers": core.progress.known, "ledger_saves": core.progress.saved,
 		"mem_mb": OS.get_static_memory_usage() / 1048576.0,
 	})

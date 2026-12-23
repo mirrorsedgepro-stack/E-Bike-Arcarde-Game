@@ -1,0 +1,35 @@
+[gd_resource type="Resource" script_class="EventDef" format=3]
+
+[ext_resource type="Script" path="res://events/event_def.gd" id="1_wgf02"]
+
+[resource]
+script = ExtResource("1_wgf02")
+id = &"testbed_courier"
+title = "Test Parcel"
+description = "Carry the parcel 280 m to the far end. Crashes cost time."
+map_id = &"testbed"
+type = 3
+order = 40
+marker_position = Vector3(12, 0, 30)
+start_position = Vector3(12, 0, 24)
+route = PackedVector3Array(12, 0, 24, 12, 0, -260)
+medals = PackedFloat32Array(16.8, 19.2, 23.2)
+medals_by_tier = {
+1: PackedFloat32Array(26.9, 30.7, 37.1),
+2: PackedFloat32Array(16.8, 19.2, 23.2),
+3: PackedFloat32Array(13.4, 15.3, 18.5),
+4: PackedFloat32Array(11.5, 13.2, 15.9)
+}
+cash = PackedInt32Array(200, 90, 40)
+xp = PackedInt32Array(300, 140, 60)
+discipline = &"street_balance"
+reference = {
+"factors": [1.05, 1.2, 1.45],
+"notes": "",
+"rider": "EventPilot",
+"route_m": 284.0,
+"t1": 25.55,
+"t2": 16.0,
+"t3": 12.69,
+"t4": 10.95
+}

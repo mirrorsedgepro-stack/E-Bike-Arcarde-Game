@@ -36,6 +36,15 @@ render_mode cull_disabled;
 uniform vec3 paint_color : source_color = vec3(0.9, 0.4, 0.1);
 uniform vec3 accent_color : source_color = vec3(0.1, 0.1, 0.1);
 uniform int pattern = 0;
+// Dirt (VfxDirtAccumulator pushes these per instance; 0 = clean). Same idea
+// as res://vfx/shaders/dirt_accumulation.gdshader without its textures: the
+// breakup is noise over the rest position, low parts coat first.
+uniform vec3 mud_color : source_color = vec3(0.27, 0.17, 0.11);
+uniform vec3 dust_color : source_color = vec3(0.62, 0.45, 0.33);
+instance uniform float mud_amount : hint_range(0.0, 1.0) = 0.0;
+instance uniform float dust_amount : hint_range(0.0, 1.0) = 0.0;
+instance uniform float wetness : hint_range(0.0, 1.0) = 0.0;
+instance uniform vec4 coat_plane = vec4(0.0, 1.0, 0.0, 0.0);
 varying vec4 rest;
 
 float hash21(vec2 p) {
@@ -91,11 +100,29 @@ void fragment() {
 		}
 		col *= paint;
 	}
+	vec3 glow = col * UV.y;
+	if (mud_amount + dust_amount + wetness > 0.001) {
+		// rest.y = height above the ground at rest (m): tyres, lowers and the belly coat first
+		float low = 1.0 - smoothstep(0.12, 1.05, rest.y);
+		float n = vnoise(rest.xy * 19.0) * 0.6 + vnoise(rest.xy * 47.0 + 3.1) * 0.4;
+		float mud = smoothstep(n - 0.12, n + 0.12, mud_amount * (0.35 + 1.4 * low) * 1.15) * step(0.001, mud_amount);
+		float dust = clamp(dust_amount * (0.5 + 0.9 * low) * (0.55 + 0.9 * n), 0.0, 1.0) * (1.0 - mud) * (1.0 - 0.8 * wetness);
+		col = mix(col, dust_color, dust * 0.75);
+		rough = mix(rough, 0.95, dust * 0.8);
+		metal *= 1.0 - dust * 0.7;
+		col = mix(col, mix(mud_color, mud_color * 0.6, wetness), mud);
+		rough = mix(rough, mix(0.95, 0.35, wetness), mud);
+		metal *= 1.0 - mud;
+		float wet_clean = wetness * (1.0 - mud);
+		col *= 1.0 - 0.18 * wet_clean * (1.0 - metal);
+		rough = mix(rough, rough * 0.55, wet_clean);
+		glow *= 1.0 - 0.85 * mud;
+	}
 	ALBEDO = col;
 	ROUGHNESS = rough;
 	METALLIC = metal;
 	SPECULAR = 0.5;
-	EMISSION = col * UV.y;
+	EMISSION = glow;
 }
 "
 
@@ -115,6 +142,7 @@ const M_SPRING := [Color(0.85, 0.12, 0.08), 0.45, 0.3, 0.0, 0.0]
 const M_BATT := [Color(0.10, 0.105, 0.115), 0.55, 0.3, 0.0, 0.0]
 const M_HEAD := [Color(1.0, 0.97, 0.88), 0.25, 0.0, 2.6, 0.0]
 const M_TAIL := [Color(1.0, 0.08, 0.04), 0.3, 0.0, 2.4, 0.0]
+const M_SCREEN := [Color(0.03, 0.04, 0.055), 0.10, 0.35, 0.0, 0.0]
 const M_CHAIN := [Color(0.30, 0.29, 0.27), 0.5, 0.8, 0.0, 0.0]
 
 static var _shader: Shader
@@ -471,6 +499,13 @@ func _build_moto() -> void:
 	var mx := style == "mx"
 	var perf := style == "perf"
 	var light := style == "light"
+	# The three "perf" bikes are three machines, not three paint jobs:
+	#   0 enduro: high front guard, wire wheels, long flat tail, hand guards
+	#   1 naked street: round headlight, wheel-hugging guard, cast wheels, short kicked-up tail
+	#   2 faired sport: nose cowl with a screen, side fairings + belly pan, cast wheels, seat hump
+	var naked := perf and variant == 1
+	var faired := perf and variant == 2
+	var street := naked or faired
 	var travel: float = _p.front_travel
 	var wb: float = _r.z - _f.z
 	var seat_h: float = {"light": 0.83, "cruiser": 0.745, "perf": 0.875, "mx": 0.945}[style]
@@ -486,6 +521,12 @@ func _build_moto() -> void:
 	var seat_z := _pivot.z + (0.20 if not cruiser else 0.24)
 	var tail_z := _r.z + (0.26 if mx else (0.20 if perf else (0.16 if light else 0.24)))
 	var tail_h := seat_h + (0.07 if mx else (0.05 if perf else (0.03 if light else -0.02)))
+	if naked:
+		tail_z = _r.z + 0.02
+		tail_h = seat_h + 0.10
+	elif faired:
+		tail_z = _r.z + 0.10
+		tail_h = seat_h + 0.13
 	var seat_front_z := hb.z + (0.24 if not cruiser else 0.34)
 	var seat_front_h := seat_h + (0.10 if mx else (0.08 if perf else (0.04 if light else 0.0)))
 
@@ -643,7 +684,7 @@ func _build_moto() -> void:
 			_sec(seat_front_z + 0.13, lerpf(seat_front_h, seat_h, 0.4) - 0.045, b_top - 0.02, seat_hw * 0.6, batt_hw * 1.05, 0.02),
 		])
 		# shrouds flaring out beside the fork
-		var wing := 0.0 if light else (0.045 if perf else 0.06)
+		var wing := 0.0 if light or naked else (0.075 if faired else (0.045 if perf else 0.06))
 		for side: float in [-1.0, 1.0]:
 			_use(Bone.CHASSIS, M_PAINT)
 			var x0 := side * (batt_hw + 0.012)
@@ -655,19 +696,38 @@ func _build_moto() -> void:
 				_sec_at(_g(seat_front_z + 0.02, seat_front_h - 0.12, x0 + side * 0.012), Vector3.UP, 0.01, 0.01, 0.06, -0.10, 0.005),
 				_sec_at(_g(seat_front_z + 0.20, seat_h - 0.14, x0 + side * 0.004), Vector3.UP, 0.008, 0.008, 0.06, -0.06, 0.004),
 			])
-			if not light:
+			if faired:
+				# side fairing: from the shroud down to the belly pan
+				_use(Bone.CHASSIS, M_PAINT)
+				_loft([
+					_sec_at(_g(tip_z - 0.02, tip_h - 0.02, x0 + side * (wing + 0.004)), Vector3.UP, 0.008, 0.008, 0.07, -0.10, 0.004),
+					_sec_at(_g(tip_z + 0.10, tip_h - 0.04, x0 + side * (wing + 0.012)), Vector3.UP, 0.01, 0.01, 0.06, -0.26, 0.005),
+					_sec_at(_g(tip_z + 0.26, tip_h - 0.10, x0 + side * (wing * 0.7 + 0.012)), Vector3.UP, 0.01, 0.01, 0.04, -0.24, 0.005),
+					_sec_at(_g(_pivot.z - 0.14, belly + 0.16, x0 + side * 0.02), Vector3.UP, 0.008, 0.008, 0.05, -0.08, 0.004),
+				])
+			if not light and not naked:
 				_use(Bone.CHASSIS, M_ACCENT)
 				_panel([_g(tip_z + 0.06, tip_h + 0.06), _g(tip_z + 0.19, tip_h + 0.13), _g(tip_z + 0.21, tip_h + 0.01), _g(tip_z + 0.09, tip_h - 0.02)],
 						x0 + side * (wing * 0.8 + 0.022), 0.004)
 		# tail / rear guard and side number plates
 		_use(Bone.CHASSIS, M_PAINT)
 		var kick := 0.05 if mx else (0.03 if perf else 0.01)
+		if street:
+			kick = 0.07
+		if faired:
+			# seat hump (cowl) behind the rider
+			_loft([
+				_sec(seat_z + 0.19, seat_h + 0.02, seat_h - 0.05, seat_hw * 0.8, seat_hw * 1.0, 0.02),
+				_sec(seat_z + 0.26, lerpf(seat_h, tail_h, 0.7) + 0.035, seat_h - 0.03, seat_hw * 0.95, seat_hw * 1.05, 0.03),
+				_sec(tail_z + 0.02, tail_h + 0.03, tail_h - 0.05, seat_hw * 0.8, seat_hw * 0.9, 0.025),
+				_sec(tail_z + 0.16, tail_h + 0.045, tail_h + 0.0, seat_hw * 0.35, seat_hw * 0.4, 0.012),
+			])
 		_loft([
 			_sec(seat_z + 0.10, seat_h - 0.06, seat_h - 0.085, seat_hw * 1.0, seat_hw * 0.9, 0.01),
 			_sec(lerpf(seat_z, tail_z, 0.65), lerpf(seat_h, tail_h, 0.55) - 0.05, lerpf(seat_h, tail_h, 0.55) - 0.075, seat_hw * 1.05, seat_hw * 0.95, 0.01),
 			_sec(tail_z - 0.05, tail_h - 0.035, tail_h - 0.06, seat_hw * 0.95, seat_hw * 0.85, 0.01),
 			_sec(tail_z + 0.10, tail_h - 0.02 + kick * 0.5, tail_h - 0.04 + kick * 0.5, seat_hw * 0.8, seat_hw * 0.7, 0.008),
-			_sec(tail_z + (0.22 if not light else 0.15), tail_h - 0.015 + kick, tail_h - 0.03 + kick, seat_hw * 0.5, seat_hw * 0.45, 0.006),
+			_sec(tail_z + (0.15 if light or street else 0.22), tail_h - 0.015 + kick, tail_h - 0.03 + kick, seat_hw * 0.5, seat_hw * 0.45, 0.006),
 		])
 		for side: float in [-1.0, 1.0]:
 			_use(Bone.CHASSIS, M_ACCENT if not light else M_PAINT)
@@ -709,9 +769,15 @@ func _build_moto() -> void:
 	_use(Bone.FORK_LOWER, M_DARK)
 	_box(_f + Vector3(-(leg_x - 0.022), 0.03, 0.085), Basis.IDENTITY, Vector3(0.03, 0.07, 0.04))
 	# front guard
-	_use(Bone.STEER if not cruiser else Bone.FORK_LOWER, M_PAINT)
+	_use(Bone.STEER if not (cruiser or street) else Bone.FORK_LOWER, M_PAINT)
 	if cruiser:
 		_fender(Bone.FORK_LOWER, _f, _rf + 0.03, deg_to_rad(-55.0), deg_to_rad(65.0), _wf * 0.5 + 0.02, 9)
+	elif street:
+		# short guard hugging the tyre, on the fork lowers
+		_fender(Bone.FORK_LOWER, _f, _rf + 0.022, deg_to_rad(-48.0), deg_to_rad(40.0), _wf * 0.5 + 0.016, 8)
+		_use(Bone.FORK_LOWER, M_DARK)
+		for side: float in [-1.0, 1.0]:
+			_beam(_f + _axis * 0.09 + Vector3(side * leg_x, 0, 0), _f + Vector3(side * (_wf * 0.5 + 0.012), _rf + 0.02, 0.0), 0.012, 0.02, 0.02)
 	else:
 		var base := _f + _axis * (t_low - 0.035)
 		var fhw := 0.075 if not light else 0.065
@@ -724,11 +790,39 @@ func _build_moto() -> void:
 		])
 	# front plate / headlight
 	var plate_c := _f + _axis * ((t_low + t_top) * 0.5 + 0.01) + _perp * 0.085
-	if cruiser:
+	if cruiser or naked:
+		if naked:
+			plate_c += _axis * 0.03 + _perp * 0.02
 		_use(Bone.STEER, M_DARK)
 		_tube(plate_c + Vector3(0, 0, 0.05), plate_c + Vector3(0, 0, -0.05), 0.085, 0.095, 14, true)
 		_use(Bone.STEER, M_HEAD)
 		_tube(plate_c + Vector3(0, 0, -0.05), plate_c + Vector3(0, 0, -0.056), 0.082, 0.078, 14, true)
+		if naked:
+			# small instrument pod and a bikini plate in the accent colour over the lamp
+			_use(Bone.STEER, M_ACCENT)
+			_box(plate_c + Vector3(0, 0.115, 0.0), Basis(Vector3.RIGHT, -0.5), Vector3(0.17, 0.012, 0.13))
+			_use(Bone.STEER, M_DARK)
+			_box(plate_c + Vector3(0, 0.125, 0.075), Basis(Vector3.RIGHT, -0.9), Vector3(0.10, 0.05, 0.02))
+	elif faired:
+		# nose cowl on the fork: twin lamps, a raked dark screen above
+		var tilt := Basis(Vector3.RIGHT, _axis.rotated(Vector3.RIGHT, 0.30), Vector3.RIGHT.cross(_axis.rotated(Vector3.RIGHT, 0.30)))
+		var nose := plate_c + _perp * 0.05
+		_use(Bone.STEER, M_PAINT)
+		_loft([
+			_sec_at(nose - tilt.y * 0.17, -tilt.z, 0.07, 0.07, 0.03, -0.02, 0.01),
+			_sec_at(nose - tilt.y * 0.06, -tilt.z, 0.135, 0.135, 0.075, -0.03, 0.02),
+			_sec_at(nose + tilt.y * 0.07, -tilt.z, 0.15, 0.15, 0.06, -0.05, 0.02),
+			_sec_at(nose + tilt.y * 0.15, -tilt.z, 0.125, 0.125, 0.025, -0.05, 0.01),
+		])
+		_use(Bone.STEER, M_HEAD)
+		for side: float in [-1.0, 1.0]:
+			_box(nose - tilt.y * 0.035 - tilt.z * 0.078 + Vector3(side * 0.06, 0, 0), tilt, Vector3(0.075, 0.04, 0.008))
+		_use(Bone.STEER, M_SCREEN)
+		_loft([
+			_sec_at(nose + tilt.y * 0.13 - tilt.z * 0.01, -tilt.z, 0.115, 0.115, 0.012, -0.004, 0.004),
+			_sec_at(nose + tilt.y * 0.22 + tilt.z * 0.02, -tilt.z, 0.105, 0.105, 0.010, -0.002, 0.004),
+			_sec_at(nose + tilt.y * 0.31 + tilt.z * 0.07, -tilt.z, 0.075, 0.075, 0.008, 0.0, 0.003),
+		])
 	else:
 		_use(Bone.STEER, M_ACCENT if mx or (perf and variant > 0) else M_PLASTIC)
 		var tilt := Basis(Vector3.RIGHT, _axis.rotated(Vector3.RIGHT, 0.12), Vector3.RIGHT.cross(_axis.rotated(Vector3.RIGHT, 0.12)))
@@ -754,7 +848,7 @@ func _build_moto() -> void:
 	for side: float in [-1.0, 1.0]:
 		_tube(_f + _axis * (t_top + 0.01) + _perp * -0.012 + Vector3(side * 0.05, 0, 0), clamp_pt + Vector3(side * 0.05, 0, 0), 0.016, 0.018, 6, true)
 	_bars(clamp_pt, hw, rise, sweep, 0.0125 if bars != "bars_damper" else 0.015, mx or perf or bars == "bars_stunt")
-	if mx or (perf and variant == 2):
+	if mx or (perf and variant == 0):
 		# hand guards
 		_use(Bone.STEER, M_ACCENT if mx else M_PAINT)
 		for side: float in [-1.0, 1.0]:
@@ -796,7 +890,7 @@ func _build_moto() -> void:
 	_path([_g(_pivot.z - 0.02, belly + 0.01, -0.07), _g(_pivot.z + 0.20, belly - 0.01, -0.13), _g(_pivot.z + 0.24, belly - 0.015, -0.16)], 0.009, 5)
 
 	# --- wheels
-	var wheel_kind := "cast" if cruiser else "spoke_moto"
+	var wheel_kind := "cast" if cruiser or street else "spoke_moto"
 	var disc_f := 0.13 if mx or perf else 0.11
 	_wheel(Bone.FRONT_WHEEL, _f, _rf, _wf, int(_p.front_tire), wheel_kind, 0.0, disc_f, -1.0)
 	_wheel(Bone.REAR_WHEEL, _r, _rr, _wr, int(_p.rear_tire), wheel_kind, 0.11 if _p.hub_drive else 0.0, disc_f - 0.015, 1.0)

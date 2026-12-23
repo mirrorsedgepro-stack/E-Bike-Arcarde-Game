@@ -1,0 +1,32 @@
+[gd_resource type="Resource" script_class="EventDef" format=3]
+
+[ext_resource type="Script" path="res://events/event_def.gd" id="1_6eedx"]
+
+[resource]
+script = ExtResource("1_6eedx")
+id = &"tokyo_ledge_combo"
+title = "Ledge Line"
+description = "Best combo with a grind on the footpath ledge in it, in 60 seconds. Link tricks into and out of the grind."
+map_id = &"tokyo"
+type = 2
+order = 45
+marker_position = Vector3(-24.5, 0.17, -168.7)
+marker_radius = 1.3
+start_position = Vector3(-13.45, 0, -164)
+route = PackedVector3Array()
+spot_id = &"street_ledge_01"
+grind_metric = &"combo"
+medals = PackedFloat32Array(235, 155, 75)
+cash = PackedInt32Array(600, 250, 100)
+xp = PackedInt32Array(900, 400, 150)
+discipline = &"rail_spot"
+reference = {
+"factors": [1.2, 0.8, 0.4],
+"notes": "",
+"rider": "EventPilot, empty streets",
+"route_m": 0.0,
+"t1": 198.0,
+"t2": 198.0,
+"t3": 228.0,
+"t4": 198.0
+}

@@ -92,8 +92,11 @@ func _run() -> void:
 		_check(rig.mounts == first.get_rider_mounts() and rig.get_mounts() == rig.mounts, "the RiderRig uses the visual's mounts")
 		_check(_placeholder_hidden(bike), "placeholder boxes are hidden")
 	var silhouettes := {}
+	var perf_shapes := {}
 	for id in plain.bike_order:
 		garage.apply_to_bike(bike, id)
+		# rebuild() made a new placeholder capsule: with a RiderRig on the bike it is never drawn, not even for a frame
+		_check(_capsule_rider_hidden(bike), "%s: no placeholder capsule rider right after the bike was rebuilt" % id)
 		await physics_frame
 		await process_frame
 		await process_frame
@@ -108,6 +111,9 @@ func _run() -> void:
 		print("VISUAL %-16s style=%-7s tris=%d surfaces=%d mesh_instances=%d wheelbase=%.3f radii=%.3f/%.3f" % [id, v.style, tris,
 				v.get_surface_count(), _mesh_instances(v), bike.get_spec().geo.wheelbase, bike.get_wheel_radius(0), bike.get_wheel_radius(1)])
 		silhouettes[v.style] = true
+		if v.style == "perf":
+			var box := v.get_mesh().get_aabb()
+			perf_shapes[id] = [tris, snappedf(box.size.z, 0.01), snappedf(box.size.y, 0.01)]
 		# wheels on the physics wheels: at rest, and while the suspension / steering move
 		for w in 2:
 			var want: Vector3 = bike.get_wheel_transform(w).origin
@@ -136,6 +142,11 @@ func _run() -> void:
 		_check(m.grip_left.z < m.seat.z and m.tail_grab.z > m.seat.z and not m.grips_follow_front_axle, "%s: mounts fore / aft" % id)
 		_check(_placeholder_hidden(bike), "%s: placeholder hidden" % id)
 	_check(silhouettes.size() == 5, "five distinct styles in the roster: %s" % [silhouettes.keys()])
+	# the tier 3 bikes share the "perf" style but not a silhouette
+	var seen_shapes := {}
+	for id: StringName in perf_shapes:
+		seen_shapes[str(perf_shapes[id])] = true
+	_check(perf_shapes.size() >= 3 and seen_shapes.size() == perf_shapes.size(), "tier 3 'perf' bikes differ in shape [tris, length, height]: %s" % [perf_shapes])
 
 	# parts and wraps change the look
 	garage._bikes[&"quokka_lx6"] = {"parts": [] as Array[StringName], "loadout": {}}
@@ -197,8 +208,14 @@ func _run() -> void:
 				_check(d < 0.01, "%s: model wheel %d axle %.4f m from the physics wheel" % [id, w, d])
 			var spec: Dictionary = bike.get_spec()
 			var measured: Dictionary = mv.info.get("geometry", {})
-			_check(absf(float(spec.geo.wheelbase) - float(measured.wheelbase)) < 0.002, "%s: roster wheelbase = measured" % id)
-			_check(absf(bike.get_wheel_radius(0) - float(measured.front_wheel_radius)) < 0.002 and absf(bike.get_wheel_radius(1) - float(measured.rear_wheel_radius)) < 0.002, "%s: roster radii = measured" % id)
+			var k := float(row.get("model_scale", 1.0))      # the row may scale the model
+			_check(is_equal_approx(mv.model_scale, k), "%s: the visual uses the row's model_scale %.4f (%.4f)" % [id, k, mv.model_scale])
+			_check(absf(float(spec.geo.wheelbase) - float(measured.wheelbase) * k) < 0.002, "%s: roster wheelbase = measured x scale" % id)
+			_check(absf(bike.get_wheel_radius(0) - float(measured.front_wheel_radius) * k) < 0.002 and absf(bike.get_wheel_radius(1) - float(measured.rear_wheel_radius) * k) < 0.002, "%s: roster radii = measured x scale" % id)
+			var fit: Dictionary = row.get("fit", {})
+			if fit.get("handlebar", false):
+				_check(mv.find_child("Handlebar*", true, false) != null or mv.find_child("*Bar*", true, false) != null, "%s: a handlebar was built for the rider" % id)
+				_check(mm_has_bar_pivot(mv, fit), "%s: the bar turns about the row's bar_pivot" % id)
 			var mm := mv.get_rider_mounts()
 			_check(rig.mounts == mm and mm.grip_left.x < 0.0 and mm.grip_right.x > 0.0, "%s: rider on the model's mounts" % id)
 			var over: Dictionary = row.get("mounts", {})
@@ -235,6 +252,15 @@ func _mesh_instances(node: Node) -> int:
 	return n
 
 
+func _capsule_rider_hidden(bike: Node) -> bool:
+	for node in bike.get_children():
+		if node.get_node_or_null(^"WheelFront") != null and not node.is_queued_for_deletion():
+			var rider := node.get_node_or_null(^"Rider") as Node3D
+			if rider != null and rider.visible:
+				return false
+	return true
+
+
 func _placeholder_hidden(bike: Node) -> bool:
 	for node in bike.get_children():
 		if node.get_node_or_null(^"WheelFront") != null and not node.is_queued_for_deletion():
@@ -242,3 +268,14 @@ func _placeholder_hidden(bike: Node) -> bool:
 				if child is Node3D and child.name != &"Rider" and (child as Node3D).visible:
 					return false
 	return true
+
+
+func mm_has_bar_pivot(mv: ModelBikeVisual, fit: Dictionary) -> bool:
+	if not fit.has("bar_pivot"):
+		return true
+	var m := mv.get_rider_mounts()
+	var p: Array = fit.bar_pivot
+	# mounts are in the bike frame: the model frame (y = 0 ground) moved by the same offset as the seat
+	var seat: Array = (mv.mounts_override.get("seat", [0, 0, 0]) as Array)
+	var offset := m.seat - Vector3(seat[0], seat[1], seat[2])
+	return (m.steer_pivot - offset).distance_to(Vector3(p[0], p[1], p[2])) < 0.001 and not m.grips_follow_front_axle

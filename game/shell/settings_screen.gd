@@ -2,12 +2,14 @@ class_name SettingsScreen
 extends ShellScreen
 ## The settings menu, used by the main menu and the pause menu alike.
 ##
-##   GRAPHICS   quality preset (Quality autoload), resolution scale, upscaler
-##              (FSR 1 / bilinear), v-sync, fullscreen
-##   AUDIO      master / effects / music volume (buses created when missing)
+##   GRAPHICS   quality preset (the four Quality presets, lowest first),
+##              resolution scale, upscaler (FSR 1 / bilinear), v-sync, frame
+##              cap, fullscreen
+##   AUDIO      one volume per mixer bus: master, effects, ambience, music
 ##   GAMEPLAY   handling mode, rail highlight, Controls & key bindings (the
 ##              existing ControlsMenu)
-##   HUD        speed + bike HUD, stunt HUD, scoreboard, minimap, button prompts
+##   HUD        speed + bike HUD, stunt HUD, scoreboard, minimap, button
+##              prompts, riding hints, rider name tags, telemetry readout
 ##
 ## Every change applies and saves at once (GameSettings); there is no "apply"
 ## step. LB / RB or Q / E switch tabs.
@@ -80,7 +82,7 @@ func _build() -> void:
 		tabs.add_child(b)
 		_tab_buttons.append(b)
 	var stack := Control.new()
-	stack.custom_minimum_size = Vector2(0, 6 * 60)
+	stack.custom_minimum_size = Vector2(0, 8 * 60)
 	col.add_child(stack)
 	for i: int in TABS.size():
 		var page := VBoxContainer.new()
@@ -121,8 +123,8 @@ func _put(key: String, value: Variant) -> void:
 
 
 func _build_graphics() -> void:
-	_add(0, "quality", ShellOption.choice("Quality preset", GS.QUALITY_TITLES, 0),
-			"Mini PC: FSR at 77 % and the cheapest shadows, sized for a Radeon 680M. Balanced: 90 %. High: native resolution with MSAA.",
+	_add(0, "quality", ShellOption.choice("Quality preset", GS.QUALITY_TITLES, 1),
+			"Low: 60 % resolution, hard shadows, short draw distances, for weak integrated graphics. Mini PC: FSR at 77 %, sized for a Radeon 680M. Balanced: 90 %. High: native resolution with MSAA.",
 			func(v: int) -> void:
 				_put("render_scale", 0)          # a new preset brings its own scale
 				_put("quality", GS.QUALITY_IDS[v]))
@@ -135,19 +137,30 @@ func _build_graphics() -> void:
 	_add(0, "vsync", ShellOption.toggle("V-Sync", true),
 			"On: no tearing, frame rate locked to the display. Off: lowest input delay.",
 			func(v: int) -> void: _put("vsync", v == 1))
+	var caps := PackedStringArray()
+	for cap: int in GS.FRAME_CAPS:
+		caps.append("Off" if cap == 0 else "%d fps" % cap)
+	var cap_option := ShellOption.choice("Frame rate cap", caps, 0)
+	cap_option.wrap = false
+	_add(0, "frame_cap", cap_option,
+			"Limits the frame rate: a steadier picture and a cooler, quieter machine. Off: as fast as V-Sync or the hardware allows.",
+			func(v: int) -> void: _put("frame_cap", GS.FRAME_CAPS[v]))
 	_add(0, "fullscreen", ShellOption.toggle("Fullscreen", false),
 			"Fullscreen or a window.",
 			func(v: int) -> void: _put("fullscreen", v == 1))
 
 
 func _build_audio() -> void:
-	_add(1, "master_volume", ShellOption.slider("Master volume", 0, 100, 5, 100, " %", "Off"),
-			"Everything.", func(v: int) -> void: _put("master_volume", v))
-	_add(1, "sfx_volume", ShellOption.slider("Effects volume", 0, 100, 5, 100, " %", "Off"),
-			"Motor, tyres, crashes, grinds, traffic, sirens.", func(v: int) -> void: _put("sfx_volume", v))
-	_add(1, "music_volume", ShellOption.slider("Music volume", 0, 100, 5, 80, " %", "Off"),
-			"The Music bus. The game has no music tracks yet; the setting is kept for when it does.",
-			func(v: int) -> void: _put("music_volume", v))
+	var rows := [
+		["master_volume", "Master volume", "Everything."],
+		["sfx_volume", "Effects volume", "Motor, tyres, crashes, grinds, traffic, sirens and the menu sounds."],
+		["ambience_volume", "Ambience volume", "The background of the place: city hum, suburb, open country."],
+		["music_volume", "Music volume", "Menu, ride and pursuit music."],
+	]
+	for r: Array in rows:
+		var key := str(r[0])
+		_add(1, key, ShellOption.slider(str(r[1]), 0, 100, 5, int(GS.DEFAULTS[key]), " %", "Off"), str(r[2]),
+				func(v: int) -> void: _put(key, v))
 
 
 func _build_gameplay() -> void:
@@ -164,6 +177,13 @@ func _build_gameplay() -> void:
 				var s := _settings()
 				if s != null:
 					s.call(&"set_rail_highlight", GrindSettings.CHOICES[v]))
+	for r: Array in [
+		["vibration", "Controller vibration", "How hard the controller shakes for landings, crashes, kerbs, wheelspin, lock-ups and grinds. Off: never."],
+		["road_vibration", "Road feel vibration", "A constant light buzz from the road surface and motor while riding. Off by default."],
+	]:
+		var vkey := str(r[0])
+		_add(2, vkey, ShellOption.slider(str(r[1]), 0, 100, 10, int(GS.DEFAULTS[vkey]), " %", "Off"), str(r[2]),
+				func(v: int) -> void: _put(vkey, v))
 	_controls = ShellTheme.button("Controls and key bindings...", _open_controls, 52, ShellTheme.FONT_BODY + 2)
 	_controls.focus_entered.connect(func() -> void: _hint.text = "Sensitivity, mouse options and the key remap screen.")
 	_controls.mouse_entered.connect(func() -> void: _controls.grab_focus())
@@ -177,13 +197,14 @@ func _build_hud() -> void:
 		["hud_stunts", "Stunt and combo HUD", "Trick names, combo score and multiplier."],
 		["hud_scoreboard", "Scoreboard", "The best-combo board at the top right."],
 		["hud_minimap", "Minimap", "The small map in the corner. M still opens the big map."],
-		["hud_prompts", "Button prompts", "The row of button hints shown when a ride starts."],
+		["hud_prompts", "Button prompts", "The row of buttons shown for a few seconds when a ride starts."],
+		["hud_hints", "Riding hints", "Short how-to hints when something new happens: first wheelie, first air, a rail nearby, the power map holding the front wheel down."],
+		["hud_name_tags", "Rider name tags", "Name, level and title over other riders in LAN play."],
+		["hud_telemetry", "Telemetry readout", "Engineering numbers: power, volts, temperatures, lean, per-wheel suspension / slip / grip bars and the frame rate."],
 	]
-	if GS.DEFAULTS.has("hud_name_tags"):
-		rows.append(["hud_name_tags", "Rider name tags", "Name, level and title over other riders in LAN play."])
 	for r: Array in rows:
 		var key := str(r[0])
-		_add(3, key, ShellOption.toggle(str(r[1]), true), str(r[2]), func(v: int) -> void: _put(key, v == 1))
+		_add(3, key, ShellOption.toggle(str(r[1]), bool(GS.DEFAULTS[key])), str(r[2]), func(v: int) -> void: _put(key, v == 1))
 
 
 func _refresh() -> void:
@@ -196,17 +217,18 @@ func _sync() -> void:
 	var s := _settings()
 	if s == null:
 		return
-	(options["quality"] as ShellOption).set_value_quiet(int(s.call(&"quality_preset")))
+	(options["quality"] as ShellOption).set_value_quiet(int(s.call(&"quality_index")))
 	var scale := int(s.call(&"get_value", "render_scale"))
 	(options["render_scale"] as ShellOption).set_value_quiet(45 if scale <= 0 else scale)
 	(options["render_scale"] as ShellOption).lo_text = "Preset (%d %%)" % int(s.call(&"effective_scale")) if scale <= 0 else "Preset"
 	(options["render_scale"] as ShellOption)._refresh()
 	(options["upscaler"] as ShellOption).set_value_quiet(maxi(GS.UPSCALERS.find(str(s.call(&"get_value", "upscaler"))), 0))
-	for key: String in ["vsync", "fullscreen", "hud_speedo", "hud_stunts", "hud_scoreboard", "hud_minimap", "hud_prompts", "hud_name_tags"]:
-		if options.has(key):
+	(options["frame_cap"] as ShellOption).set_value_quiet(maxi(GS.FRAME_CAPS.find(int(s.call(&"get_value", "frame_cap"))), 0))
+	for key: String in options:
+		if GS.DEFAULTS.get(key) is bool:
 			(options[key] as ShellOption).set_value_quiet(1 if bool(s.call(&"get_value", key)) else 0)
-	for key: String in ["master_volume", "sfx_volume", "music_volume"]:
-		(options[key] as ShellOption).set_value_quiet(int(s.call(&"get_value", key)))
+		elif GS.VOLUME_BUSES.has(key) or key == "vibration" or key == "road_vibration":
+			(options[key] as ShellOption).set_value_quiet(int(s.call(&"get_value", key)))
 	(options["handling"] as ShellOption).set_value_quiet(int(s.call(&"handling")))
 	(options["rail_highlight"] as ShellOption).set_value_quiet(maxi(GrindSettings.CHOICES.find(str(s.call(&"rail_highlight"))), 0))
 

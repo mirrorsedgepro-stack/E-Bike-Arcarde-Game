@@ -16,6 +16,9 @@ extends Node3D
 
 signal settled
 
+## Test hook: false skips prewarm() (to measure the first-use cost).
+static var prewarm_enabled := true
+
 enum Point {
 	PELVIS, CHEST, NECK, HEAD_TOP,
 	SHOULDER_L, ELBOW_L, HAND_L, SHOULDER_R, ELBOW_R, HAND_R,
@@ -219,6 +222,53 @@ func build(points: PackedVector3Array, velocities: PackedVector3Array, total_mas
 		joint.node_b = NodePath("../" + str(seg[0]))
 		add_child(joint)
 		joints.append(joint)
+
+
+## First-use cost: the first ragdoll of a process cost one 21 - 29 ms frame
+## (docs/PERFORMANCE.md), most of it inside the physics server - the first
+## capsules, the first cone-twist and hinge constraints, the first island of
+## jointed bodies. This builds one throwaway ragdoll far below the world,
+## lets it take part in a few physics ticks and frees it, so that cost is
+## paid in the loading frames. Once per process; RiderRig calls it when its
+## first rendered rider enters the tree. Returns true when it started one.
+static var _prewarmed := false
+
+static func prewarm(host: Node) -> bool:
+	if _prewarmed or not prewarm_enabled or host == null or not host.is_inside_tree():
+		return false
+	_prewarmed = true
+	var doll := RiderRagdoll.new()
+	doll.name = "RiderRagdollPrewarm"
+	doll.body_layer = 0            # touches nothing, nothing touches it
+	doll.body_mask = 0
+	# A T-pose 4 km under the origin (same point layout as RiderRig's snapshot).
+	var o := Vector3(0.0, -4000.0, 0.0)
+	var pts := PackedVector3Array()
+	pts.resize(Point.COUNT_WITH_TOES)
+	pts[Point.PELVIS] = o + Vector3(0, 0.95, 0)
+	pts[Point.CHEST] = o + Vector3(0, 1.20, 0)
+	pts[Point.NECK] = o + Vector3(0, 1.48, 0)
+	pts[Point.HEAD_TOP] = o + Vector3(0, 1.74, 0)
+	for side: int in 2:
+		var x := -1.0 if side == 0 else 1.0
+		var base := 0 if side == 0 else 3
+		pts[Point.SHOULDER_L + base] = o + Vector3(x * 0.19, 1.43, 0)
+		pts[Point.ELBOW_L + base] = o + Vector3(x * 0.48, 1.40, 0.03)
+		pts[Point.HAND_L + base] = o + Vector3(x * 0.72, 1.36, -0.04)
+		pts[Point.HIP_L + base] = o + Vector3(x * 0.09, 0.93, 0)
+		pts[Point.KNEE_L + base] = o + Vector3(x * 0.10, 0.50, -0.05)
+		pts[Point.FOOT_L + base] = o + Vector3(x * 0.10, 0.08, 0.0)
+		pts[Point.TOE_L + side] = o + Vector3(x * 0.10, 0.03, -0.18)
+	var vel := PackedVector3Array()
+	vel.resize(Point.COUNT_WITH_TOES)
+	for i in vel.size():
+		vel[i] = Vector3(0.3 * (i % 3 - 1), 0.5, 0.2 * (i % 2))       # something to solve
+	host.get_tree().root.add_child.call_deferred(doll)
+	doll.ready.connect(func() -> void:
+		doll.build(pts, vel, 78.0, Vector3.RIGHT)
+		# Long enough for the solver and the joints to have run, then gone.
+		doll.get_tree().create_timer(0.12, true, true).timeout.connect(doll.queue_free), CONNECT_ONE_SHOT)
+	return true
 
 
 func get_body_count() -> int:

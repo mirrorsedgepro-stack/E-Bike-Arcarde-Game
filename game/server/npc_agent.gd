@@ -37,7 +37,8 @@ var roaming := false
 var record := PackedByteArray()## last encoded 19-byte record
 var changed_tick := -1         ## NpcWorld tick at which `record` last changed
 var sample_ms := 0             ## server-clock time of `record`
-var hibernated_s := 0.0
+var hibernated_s := 0.0         ## how long the agent slept, set by NpcWorld right before _wake()
+var sleep_from := 0.0          ## NpcWorld sleep clock when it went to sleep
 var _scratch := PackedByteArray()
 
 

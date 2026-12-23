@@ -21,6 +21,28 @@ const FONT_BODY := 21
 const FONT_SMALL := 18
 
 
+## Menu sounds asked for so far, by kind (tests; the sound itself is silent
+## in headless runs).
+static var sound_counts := {}
+
+
+static var _audio: GDScript
+
+
+## Menu feedback through the sound director: "move" (focus / value change),
+## "accept", "back", "deny", "purchase".
+static func sound(kind: StringName) -> void:
+	sound_counts[kind] = int(sound_counts.get(kind, 0)) + 1
+	# Bound late and never in a headless run: GameAudio needs the VFX scripts,
+	# which the dedicated server's pack leaves out, and this file is in it.
+	if DisplayServer.get_name() == "headless":
+		return
+	if _audio == null:
+		_audio = load("res://audio/game_audio.gd")
+	if _audio != null:
+		_audio.call(&"ui", kind)
+
+
 static func box(colour: Color, radius := 8, margin := 14) -> StyleBoxFlat:
 	var s := StyleBoxFlat.new()
 	s.bg_color = colour
@@ -49,6 +71,41 @@ static func panel(colour: Color = COL_PANEL, margin := 24) -> PanelContainer:
 	return p
 
 
+## A Theme for screens built from plain engine controls (the LAN browser):
+## the shell's panel, row buttons, text fields and list at a size that is
+## still readable at 1280x720 (the default 16 px font is 11 px there).
+##
+##   browser.theme = ShellTheme.control_theme()
+static func control_theme(font_size: int = FONT_SMALL + 2) -> Theme:
+	var t := Theme.new()
+	t.default_font_size = font_size
+	t.set_stylebox(&"panel", &"PanelContainer", box(COL_PANEL, 12, 10))
+	t.set_stylebox(&"normal", &"Button", box(COL_ROW))
+	t.set_stylebox(&"hover", &"Button", box(COL_ROW.lightened(0.10)))
+	t.set_stylebox(&"disabled", &"Button", box(Color(COL_ROW.darkened(0.3), 0.8)))
+	t.set_stylebox(&"focus", &"Button", box(COL_FOCUS))
+	t.set_stylebox(&"pressed", &"Button", box(COL_FOCUS.darkened(0.15)))
+	t.set_color(&"font_color", &"Button", COL_TEXT)
+	t.set_color(&"font_hover_color", &"Button", COL_TEXT)
+	t.set_color(&"font_focus_color", &"Button", Color(0.05, 0.05, 0.05))
+	t.set_color(&"font_pressed_color", &"Button", Color(0.05, 0.05, 0.05))
+	t.set_color(&"font_disabled_color", &"Button", Color(1, 1, 1, 0.35))
+	t.set_color(&"font_color", &"Label", COL_TEXT)
+	var field := box(COL_ROW.darkened(0.25), 6, 8)
+	var field_focus := box(COL_ROW.darkened(0.25), 6, 8)
+	field_focus.border_color = COL_FOCUS
+	field_focus.set_border_width_all(2)
+	for type: StringName in [&"LineEdit", &"ItemList"]:
+		t.set_stylebox(&"normal" if type == &"LineEdit" else &"panel", type, field)
+		t.set_stylebox(&"focus", type, field_focus)
+		t.set_color(&"font_color", type, COL_TEXT)
+	t.set_color(&"font_placeholder_color", &"LineEdit", Color(1, 1, 1, 0.4))
+	t.set_color(&"font_selected_color", &"ItemList", Color(0.05, 0.05, 0.05))
+	t.set_stylebox(&"selected", &"ItemList", box(COL_FOCUS.darkened(0.2), 4, 4))
+	t.set_stylebox(&"selected_focus", &"ItemList", box(COL_FOCUS, 4, 4))
+	return t
+
+
 ## The orange-on-focus row button every shell list uses.
 static func style_button(b: Button, font_size: int = FONT_ROW) -> void:
 	b.add_theme_font_size_override(&"font_size", font_size)
@@ -71,6 +128,7 @@ static func button(text: String, on_press: Callable = Callable(), min_height := 
 	b.custom_minimum_size = Vector2(0, min_height)
 	b.focus_mode = Control.FOCUS_ALL
 	style_button(b, font_size)
+	b.pressed.connect(func() -> void: sound(&"accept"))
 	if on_press.is_valid():
 		b.pressed.connect(on_press)
 	return b

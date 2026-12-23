@@ -1,0 +1,35 @@
+[gd_resource type="Resource" script_class="EventDef" format=3]
+
+[ext_resource type="Script" path="res://events/event_def.gd" id="1_moeix"]
+
+[resource]
+script = ExtResource("1_moeix")
+id = &"oran_circuit_lap"
+title = "Ironbark Hot Lap"
+description = "One lap of the full circuit from the grid."
+map_id = &"oran_park"
+order = 20
+marker_from_spawn = Vector3(9, 0, 6)
+venue_id = &"race_circuit"
+layout_id = &"main"
+route = PackedVector3Array()
+medals = PackedFloat32Array(102.4, 114, 131.9)
+medals_by_tier = {
+1: PackedFloat32Array(142.4, 158.6, 183.5),
+2: PackedFloat32Array(102.4, 114, 131.9),
+3: PackedFloat32Array(88.2, 98.2, 113.7),
+4: PackedFloat32Array(83.4, 92.9, 107.5)
+}
+cash = PackedInt32Array(1800, 750, 300)
+xp = PackedInt32Array(2200, 950, 380)
+discipline = &"street_balance"
+reference = {
+"factors": [0.97, 1.08, 1.25],
+"notes": "",
+"rider": "EventPilot",
+"route_m": 0.0,
+"t1": 146.76,
+"t2": 105.49,
+"t3": 90.89,
+"t4": 85.94
+}

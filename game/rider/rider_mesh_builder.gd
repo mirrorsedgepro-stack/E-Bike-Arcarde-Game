@@ -33,9 +33,38 @@ const KITS: Array[Dictionary] = [
 
 const SHADER_CODE := "shader_type spatial;
 // Rider kit: vertex colour = albedo (linear), vertex alpha = roughness.
+// Dirt: VfxDirtAccumulator pushes the instance parameters (0 = clean). Height
+// is taken in the bike's frame (coat_plane), so boots and shins coat first;
+// the breakup is a per-vertex hash, which stays put while the limbs move.
+uniform vec3 mud_color : source_color = vec3(0.27, 0.17, 0.11);
+uniform vec3 dust_color : source_color = vec3(0.62, 0.45, 0.33);
+instance uniform float mud_amount : hint_range(0.0, 1.0) = 0.0;
+instance uniform float dust_amount : hint_range(0.0, 1.0) = 0.0;
+instance uniform float wetness : hint_range(0.0, 1.0) = 0.0;
+instance uniform vec4 coat_plane = vec4(0.0, 1.0, 0.0, 0.0);
+varying vec2 coat;      // x = 1 low .. 0 high, y = breakup 0..1
+
+void vertex() {
+	float h = dot(coat_plane.xyz, VERTEX) + coat_plane.w;
+	coat = vec2(1.0 - smoothstep(-0.6, 0.45, h), fract(sin(float(VERTEX_ID) * 12.9898) * 43758.5453));
+}
+
 void fragment() {
-	ALBEDO = COLOR.rgb;
-	ROUGHNESS = COLOR.a;
+	vec3 col = COLOR.rgb;
+	float rough = COLOR.a;
+	if (mud_amount + dust_amount + wetness > 0.001) {
+		float mud = smoothstep(coat.y - 0.15, coat.y + 0.15, mud_amount * (0.25 + 1.3 * coat.x) * 1.1) * step(0.001, mud_amount);
+		float dust = clamp(dust_amount * (0.4 + 0.9 * coat.x) * (0.55 + 0.9 * coat.y), 0.0, 1.0) * (1.0 - mud) * (1.0 - 0.8 * wetness);
+		col = mix(col, dust_color, dust * 0.7);
+		rough = mix(rough, 0.95, dust * 0.8);
+		col = mix(col, mix(mud_color, mud_color * 0.6, wetness), mud);
+		rough = mix(rough, mix(0.95, 0.4, wetness), mud);
+		float wet_clean = wetness * (1.0 - mud);
+		col *= 1.0 - 0.15 * wet_clean;
+		rough = mix(rough, rough * 0.6, wet_clean);
+	}
+	ALBEDO = col;
+	ROUGHNESS = rough;
 	METALLIC = 0.0;
 	SPECULAR = 0.45;
 }

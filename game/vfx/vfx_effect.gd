@@ -83,6 +83,14 @@ func apply_grant(grant: float) -> void:
 			_applied[i] = 0.0
 
 
+## Forget what was last written to the emitters (after something else drove
+## them directly: the director's prewarm).
+func reset_applied() -> void:
+	_applied.fill(-1.0)
+	want.fill(0.0)
+	intensity = 0.0
+
+
 func active_emitter_count() -> int:
 	var c := 0
 	for e: GPUParticles3D in emitters:

@@ -6,6 +6,10 @@ extends VfxEffect
 ##           a body drift angle above 12 degrees while moving.
 ## Layers  : one soft curling smoke flipbook per wheel (few, short-lived).
 ## Marks   : VfxSkidMarks ring buffer (256 max), one quad per ~0.35 m of path.
+##           Laid on EVERY surface by the same triggers (the smoke stays on dry
+##           sealed ones): black rubber on asphalt / tarmac, a faint smear on
+##           wet road, paint and timber, a dark rut in the terrain's colour on
+##           hardpack, gravel, mud, sand and grass (VfxSurface.MARK_*).
 
 const SLIP_THRESHOLD := 0.25
 const DRIFT_THRESHOLD := deg_to_rad(12.0)
@@ -19,6 +23,7 @@ var _smoke: Array[int] = [0, 0]
 var _pm: Array[ParticleProcessMaterial] = []
 var _prev := PackedVector3Array([Vector3.ZERO, Vector3.ZERO])
 var _has_prev: Array[bool] = [false, false]
+var _mark_surface := PackedInt32Array([-1, -1])
 var _clock := 0.0
 
 
@@ -63,17 +68,22 @@ func update(s: VfxBikeState, dt: float) -> void:
 	_clock += dt
 	var strongest := 0.0
 	for i: int in 2:
-		var k := _wheel_strength(s, i)
+		var slide := _slide_strength(s, i)
+		var surf := s.surface[i]
+		var k := slide if VfxSurface.in_mask(surf, VfxSurface.BURNOUT_MASK) else 0.0
 		want[_smoke[i]] = k
 		strongest = maxf(strongest, k)
-		if k <= 0.0:
-			_has_prev[i] = false
-			continue
+		if slide <= 0.0 or surf != _mark_surface[i]:
+			_has_prev[i] = false       # a mark never bridges two surfaces
+			_mark_surface[i] = surf
+			if slide <= 0.0:
+				continue
 		var p := s.contact_point[i]
 		var n := s.contact_normal[i]
-		emitters[_smoke[i]].global_position = p + n * 0.3
-		_pm[i].direction = s.throw_direction(i, 1.2)
-		_lay_mark(i, p, n, k)
+		if k > 0.0:
+			emitters[_smoke[i]].global_position = p + n * 0.3
+			_pm[i].direction = s.throw_direction(i, 1.2)
+		_lay_mark(i, p, n, slide, surf)
 	intensity = strongest
 	marks.set_time(_clock)
 
@@ -84,8 +94,9 @@ func silence() -> void:
 	_has_prev[1] = false
 
 
-func _wheel_strength(s: VfxBikeState, i: int) -> float:
-	if not s.grounded[i] or not VfxSurface.in_mask(s.surface[i], VfxSurface.BURNOUT_MASK):
+# How hard wheel `i` slides over the ground, 0..1, on any surface.
+func _slide_strength(s: VfxBikeState, i: int) -> float:
+	if not s.grounded[i]:
 		return 0.0
 	var slip := absf(s.slip_ratio[i])
 	var k := 0.0
@@ -99,7 +110,7 @@ func _wheel_strength(s: VfxBikeState, i: int) -> float:
 	return clampf(k, 0.0, 1.0)
 
 
-func _lay_mark(i: int, p: Vector3, n: Vector3, k: float) -> void:
+func _lay_mark(i: int, p: Vector3, n: Vector3, k: float, surf: int) -> void:
 	if not _has_prev[i]:
 		_prev[i] = p
 		_has_prev[i] = true
@@ -109,5 +120,10 @@ func _lay_mark(i: int, p: Vector3, n: Vector3, k: float) -> void:
 		_prev[i] = p
 		return
 	if d2 >= SEGMENT_LENGTH * SEGMENT_LENGTH:
-		marks.add_segment(_prev[i], p, n, director.tire_width(i), 0.35 + 0.65 * k)
+		surf = clampi(surf, 0, VfxSurface.COUNT - 1)
+		var color := VfxSurface.RUBBER
+		if VfxSurface.in_mask(surf, VfxSurface.RUT_MASK):
+			color = director.terrain_tint(surf).darkened(0.55).srgb_to_linear()
+		marks.add_segment(_prev[i], p, n, director.tire_width(i) * VfxSurface.MARK_WIDTH[surf],
+				(0.35 + 0.65 * k) * VfxSurface.MARK_ALPHA[surf], color)
 		_prev[i] = p

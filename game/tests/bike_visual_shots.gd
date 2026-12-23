@@ -75,6 +75,7 @@ var _garage: Garage
 var _com := 0.7
 var _norider := false
 var _markers: Array[Node3D] = []
+var _extra_views: Array[PackedFloat64Array] = []
 
 
 func _ready() -> void:
@@ -85,6 +86,11 @@ func _ready() -> void:
 			_only = arg.trim_prefix("--only=").split(",")
 		elif arg == "--norider":
 			_norider = true
+		elif arg.begins_with("--view="):
+			# Extra sheet per bike: --view=x,y,z,target_h[,tx,tz] (camera offset from the target; repeatable).
+			var f := arg.trim_prefix("--view=").split_floats(",")
+			if f.size() >= 4:
+				_extra_views.append(f)
 		elif arg.begins_with("--kit="):
 			_kit = arg.trim_prefix("--kit=").to_int()
 	var save := get_node_or_null(^"/root/SaveGame")
@@ -160,6 +166,13 @@ func _run() -> void:
 		await _setup(id, {})
 		await _sheet(String(id), [Vector3(3.9, 0.35, -0.05), Vector3(-2.5, 0.85, -2.8), Vector3(-2.2, 1.0, 3.0)], 0.75)
 		await _closeups(String(id) + "_hands_feet")
+		if not _extra_views.is_empty():
+			var offs: Array = []
+			var tgts: Array = []
+			for f in _extra_views:
+				offs.append(Vector3(f[0], f[1], f[2]))
+				tgts.append(_bike.global_position * Vector3(1, 0, 1) + Vector3(f[4] if f.size() > 5 else 0.0, f[3], f[5] if f.size() > 5 else 0.0))
+			await _sheet(String(id) + "_views", offs, 0.0, 1.0, tgts)
 		var v := BikeVisuals.current(_bike)
 		print("BIKE %s visual=%s tris=%d surfaces=%d" % [id, v.get_class() if v == null else v.get_script().get_global_name(),
 				v.call(&"get_triangle_count") if v != null else 0,

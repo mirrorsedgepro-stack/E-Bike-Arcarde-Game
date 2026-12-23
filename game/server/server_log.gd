@@ -8,6 +8,9 @@ enum { DEBUG, INFO, WARN }
 
 static var level := INFO
 static var quiet := false          ## tests: suppress everything
+## Tests: `func(lvl: String, evt: String, fields: Dictionary)` that sees every
+## warn / info / debug event, also while `quiet`.
+static var tap := Callable()
 static var _t0 := Time.get_ticks_msec()
 
 
@@ -19,16 +22,22 @@ static func set_level(name: String) -> void:
 
 
 static func debug(evt: String, fields: Dictionary = {}) -> void:
+	if tap.is_valid():
+		tap.call("debug", evt, fields)
 	if level <= DEBUG and not quiet:
 		_emit("debug", evt, fields)
 
 
 static func info(evt: String, fields: Dictionary = {}) -> void:
+	if tap.is_valid():
+		tap.call("info", evt, fields)
 	if level <= INFO and not quiet:
 		_emit("info", evt, fields)
 
 
 static func warn(evt: String, fields: Dictionary = {}) -> void:
+	if tap.is_valid():
+		tap.call("warn", evt, fields)
 	if quiet:
 		return
 	_emit("warn", evt, fields)

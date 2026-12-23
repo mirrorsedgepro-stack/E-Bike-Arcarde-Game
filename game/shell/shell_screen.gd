@@ -23,6 +23,8 @@ var covered := false
 
 var _was_focus: Control
 var _stick_dir := 0
+## Focus changes up to this frame are the screen placing its own focus (no "move" sound).
+var _quiet_frame := 0
 
 
 func _init() -> void:
@@ -34,6 +36,7 @@ func _ready() -> void:
 	set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	mouse_filter = Control.MOUSE_FILTER_STOP
 	MouseCapture.watch_menu(self, is_open)
+	get_viewport().gui_focus_changed.connect(_on_focus_changed)
 	_build()
 
 
@@ -65,9 +68,15 @@ func open() -> void:
 
 
 func focus_first() -> void:
+	_quiet_frame = Engine.get_process_frames() + 2
 	var f := _first_focus()
 	if f != null:
 		f.grab_focus.call_deferred()
+
+
+func _on_focus_changed(control: Control) -> void:
+	if is_open() and not covered and control != null and is_ancestor_of(control) and Engine.get_process_frames() > _quiet_frame:
+		ShellTheme.sound(&"move")
 
 
 func close() -> void:
@@ -92,6 +101,7 @@ func cover_with(child: Object) -> void:
 		if is_open():
 			_refresh()
 			if _was_focus != null and is_instance_valid(_was_focus) and is_ancestor_of(_was_focus) and _was_focus.is_visible_in_tree():
+				_quiet_frame = Engine.get_process_frames() + 2
 				_was_focus.grab_focus.call_deferred()
 			else:
 				focus_first()
@@ -100,6 +110,12 @@ func cover_with(child: Object) -> void:
 
 func _on_back() -> void:
 	close()
+
+
+func _back_pressed() -> void:
+	ShellTheme.sound(&"back" if can_cancel else &"deny")
+	if can_cancel:
+		_on_back()
 
 
 ## Override in screens with tabs. direction = -1 / +1.
@@ -134,11 +150,12 @@ func _input(event: InputEvent) -> void:
 				get_viewport().set_input_as_handled()
 				if focus is BaseButton and not (focus as BaseButton).disabled:
 					(focus as BaseButton).pressed.emit()
+				elif focus is BaseButton:
+					ShellTheme.sound(&"deny")
 				return
 			JOY_BUTTON_B:
 				get_viewport().set_input_as_handled()
-				if can_cancel:
-					_on_back()
+				_back_pressed()
 				return
 			JOY_BUTTON_LEFT_SHOULDER:
 				get_viewport().set_input_as_handled()
@@ -150,8 +167,7 @@ func _input(event: InputEvent) -> void:
 				return
 	if event.is_action(&"ui_cancel"):
 		get_viewport().set_input_as_handled()
-		if can_cancel:
-			_on_back()
+		_back_pressed()
 	elif event is InputEventKey and not (focus is LineEdit):
 		match (event as InputEventKey).physical_keycode:
 			KEY_Q:

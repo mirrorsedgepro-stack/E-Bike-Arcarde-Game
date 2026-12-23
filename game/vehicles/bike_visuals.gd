@@ -60,7 +60,10 @@ static func _foreign_model(bike: Node) -> bool:
 
 
 static func refresh(bike: Node) -> void:
-	if not enabled or bike == null or not is_instance_valid(bike) or not (bike is Node3D) or not bike.has_method(&"get_spec"):
+	if bike == null or not is_instance_valid(bike) or not (bike is Node3D):
+		return
+	hide_placeholder_rider(bike)
+	if not enabled or not bike.has_method(&"get_spec"):
 		return
 	if _foreign_model(bike):
 		_drop(bike, current(bike))
@@ -77,9 +80,12 @@ static func refresh(bike: Node) -> void:
 			mv.set_meta(MANAGED, true)
 			mv.model_id = model
 			mv.mounts_override = def.get("mounts", {})
+			mv.model_scale = float(def.get("model_scale", 1.0))
+			mv.fit = def.get("fit", {})
 			bike.add_child(mv)
 		else:
 			mv.mounts_override = def.get("mounts", {})
+			mv.fit = def.get("fit", {})
 			mv.refit()
 		if mv.is_model_loaded():
 			push_mounts(bike, mv.get_rider_mounts())
@@ -136,6 +142,26 @@ static func release_mounts(bike: Node, mounts: RiderMounts) -> void:
 			(child as RiderRig).mounts = null
 			if child.is_node_ready() and not child.is_queued_for_deletion():
 				(child as RiderRig).rebuild_mounts()
+
+
+## PlayerBike.rebuild() makes a new placeholder "Rider" (capsule + ball) every
+## time, visible. A RiderRig on the bike hides it when it next ticks - which is
+## up to half a second later, and never while the tree is paused (the garage
+## at a safehouse rebuilds the bike under a paused tree). This hides it in the
+## same call, whenever a full-body rider is on the bike.
+static func hide_placeholder_rider(bike: Node) -> void:
+	var has_rig := false
+	for child in bike.get_children():
+		if child is RiderRig and (child as RiderRig).hide_bike_placeholder and not child.is_queued_for_deletion():
+			has_rig = true
+			break
+	if not has_rig:
+		return
+	for node in bike.get_children():
+		if node is Node3D and not node.is_queued_for_deletion() and not (node is RiderRig):
+			var rider := node.get_node_or_null(^"Rider") as Node3D
+			if rider != null and rider.visible and node.get_node_or_null(^"WheelFront") != null:
+				rider.visible = false
 
 
 ## Shows / hides PlayerBike's placeholder boxes (never its Rider node: the

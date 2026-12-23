@@ -284,6 +284,10 @@ func edges_in_chunk(chunk: int, kind_mask: int) -> PackedInt32Array:
 	return out
 
 
+## Edges expanded by the last find_path() (cost is about 2.5 us each in GDScript).
+var last_expansions := 0
+
+
 ## A* over lanes. Returns the edge sequence from `from_edge` to `to_edge`
 ## (both included) or an empty array. Consecutive entries are either joined
 ## end-to-start at a node, or (when `lane_changes`) are left/right neighbours:
@@ -294,6 +298,7 @@ func edges_in_chunk(chunk: int, kind_mask: int) -> PackedInt32Array:
 func find_path(from_edge: int, to_edge: int, kind_mask: int, lane_changes: bool = true, require_flags: int = 0,
 		max_expansions: int = 200000) -> PackedInt32Array:
 	var out := PackedInt32Array()
+	last_expansions = 0
 	var ne := _e_from.size()
 	if from_edge < 0 or to_edge < 0 or from_edge >= ne or to_edge >= ne:
 		return out
@@ -357,6 +362,7 @@ func find_path(from_edge: int, to_edge: int, kind_mask: int, lane_changes: bool 
 					_as_g[nb] = gl
 					_as_from[nb] = e
 					_heap_push(nb, gl + _e_len[nb] + _h(_node_pos[_e_to[nb]], goal))
+	last_expansions = guard
 	if not found:
 		return out
 	var e2 := to_edge

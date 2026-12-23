@@ -26,6 +26,12 @@ var wetness := 0.0           ## 0..1
 var world_time_s := 0.0      ## shared world clock in seconds (signals are a pure function of it)
 var signals: SignalControllerSet
 var agent_hash := SpatialHash.new(32.0)
+## Ambient path searches (a car picking a destination, a pedestrian planning a
+## stroll) still allowed in the current sim tick. One bounded search costs up
+## to ~3 ms, so WorldSim.pre_tick() refills this with a small number and an
+## agent that finds it empty simply plans on a later tick. Hosts that never
+## refill it (harnesses, unit tests) are not limited.
+var path_searches_left := 1 << 30
 ## Optional host override: func(a: Vector3, b: Vector3) -> bool
 var los_override := Callable()
 ## Recent events (ring, newest last) for consumers that poll instead of

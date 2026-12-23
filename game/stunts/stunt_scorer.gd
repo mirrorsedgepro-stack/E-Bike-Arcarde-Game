@@ -286,6 +286,27 @@ func forfeit(reason: StringName = &"forfeit") -> int:
 	return lost
 
 
+## Foam pit hook: the bike was caught in the air. With `pay` the flight is
+## closed like a landing graded `grade` (StuntDetector.soft_catch(): its air,
+## flips and spins go into the pot at that landing multiplier); without it the
+## flight and every air stunt held for the landing verdict are dropped, no
+## event, nothing paid. An unbanked pot from before the jump is kept either
+## way. Returns the number of stunts that went into the pot.
+func catch_flight(pay: bool = false, grade: StringName = &"sketchy") -> int:
+	if not pay:
+		detector.reset()
+		_flight.clear()
+		return 0
+	var air: Dictionary = detector.soft_catch()
+	if air.is_empty():
+		_flight.clear()
+		return 0
+	var before := engine.stunt_count()
+	_resolve_flight(grade, float(air.get("air_time", 0.0)))
+	_last_grade = grade
+	return engine.stunt_count() - before
+
+
 ## Traffic hook, forwarded to the detector: a pass closer than 1.2 m above
 ## 40 km/h adds the near-miss bonus XP to the pot.
 func report_near_miss(speed: float, distance: float) -> bool:

@@ -108,6 +108,7 @@ func _initialize() -> void:
 	_test_handshake()
 	_test_relay_and_interest()
 	_test_sanity()
+	_test_violation_log()
 	_test_events()
 	_test_npcs()
 	_test_agent_path()
@@ -311,8 +312,8 @@ func _test_relay_and_interest() -> void:
 	_join(3, "192.168.1.12", "Cy")
 	tr.sent.clear()
 	for i: int in 90:
-		_state(1, 500.0, 500.0 - i * 0.2, Vector3(0, 0, -12))       # chunk (8,8)
-		_state(2, 1500.0, 500.0 - i * 0.2, Vector3(0, 0, -12))      # chunk (9,8): neighbour
+		_state(1, 980.0, 500.0 - i * 0.2, Vector3(0, 0, -12))       # chunk (8,8)
+		_state(2, 1040.0, 500.0 - i * 0.2, Vector3(0, 0, -12))      # chunk (9,8): neighbour, 60 m away
 		_state(3, -6500.0, -6500.0, Vector3.ZERO)                   # chunk (1,1): far
 		_tick()
 	t.eq(_bike_ids_in(tr.of_type(1, P.MSG_BIKE_BATCH)), [2], "Ana receives only Bo")
@@ -328,6 +329,52 @@ func _test_relay_and_interest() -> void:
 	t.eq(NetCodec.batch_count(radar[0][1], P.MSG_RADAR), 1, "radar lists the one far player")
 	t.eq((radar[0][1] as PackedByteArray).decode_u16(P.BATCH_HEADER), 3, "it is Cy")
 	t.eq(NetCodec.batch_count(tr.of_type(3, P.MSG_RADAR)[0][1], P.MSG_RADAR), 2, "Cy's radar shows both others")
+
+	t.begin("relay: distance LOD - 200 m away every 2nd tick, 1 km away every 4th, a teleport flag is never lost")
+	var az := 500.0 - 89 * 0.2                                     # where Ana is
+	for case: Array in [[1180.0, 2, 44, 46], [1980.0, 4, 21, 24]]:
+		_state(2, case[0], 482.0, Vector3.ZERO, P.BF_TELEPORT)
+		for i: int in 70:                                          # > 1 s (teleport rate) and an interest pass
+			az -= 0.2
+			_state(1, 980.0, az, Vector3(0, 0, -12))
+			_tick()
+		tr.sent.clear()
+		for i: int in 90:
+			az -= 0.2
+			_state(1, 980.0, az, Vector3(0, 0, -12))
+			_state(2, case[0], 482.0 - i * 0.2, Vector3(0, 0, -12))
+			_tick()
+		var far_batches := tr.of_type(1, P.MSG_BIKE_BATCH)
+		t.check(far_batches.size() >= int(case[2]) and far_batches.size() <= int(case[3]),
+				"%.0f m: %d batches in 90 ticks (every %d. tick)" % [case[0] - 980.0, far_batches.size(), case[1]])
+		var back := tr.of_type(2, P.MSG_BIKE_BATCH).size()
+		t.check(back >= int(case[2]) and back <= int(case[3]), "the other direction too: %d" % back)
+		# The newest record goes out: the last one relayed is at most `div` ticks old.
+		var last_b: PackedByteArray = far_batches[far_batches.size() - 1][1]
+		var lod_snap := NetBikeSnapshot.new()
+		var lod_id := PackedInt32Array([0])
+		NetCodec.read_bike_record(last_b, P.BATCH_HEADER, NetCodec.batch_time(last_b), lod_snap, lod_id)
+		t.check(lod_snap.global_z() < 482.0 - (89 - int(case[1])) * 0.2 + 0.05, "newest position relayed (z %.2f)" % lod_snap.global_z())
+	# One teleport-flagged record, then ordinary ones, all inside one LOD period.
+	tr.sent.clear()
+	_state(2, 1980.0, 300.0, Vector3.ZERO, P.BF_TELEPORT)
+	now += 4
+	_state(2, 1980.0, 299.9, Vector3(0, 0, -6))
+	now += 4
+	_state(2, 1980.0, 299.8, Vector3(0, 0, -6))
+	_tick(5)
+	var tp_batches := tr.of_type(1, P.MSG_BIKE_BATCH)
+	t.eq(tp_batches.size(), 1, "one relay for the three records")
+	if tp_batches.size() == 1:
+		var tp_snap := NetBikeSnapshot.new()
+		var tp_id := PackedInt32Array([0])
+		var tb: PackedByteArray = tp_batches[0][1]
+		NetCodec.read_bike_record(tb, P.BATCH_HEADER, NetCodec.batch_time(tb), tp_snap, tp_id)
+		t.near(tp_snap.global_z(), 299.8, 0.02, "it is the newest record")
+		t.check((tp_snap.flags & P.BF_TELEPORT) != 0, "and it carries the skipped record's teleport flag")
+	_state(2, 1040.0, 482.0, Vector3.ZERO, P.BF_TELEPORT)
+	_tick(70)
+	tr.sent.clear()
 
 	t.begin("relay: nothing is re-sent while the source is silent")
 	tr.sent.clear()
@@ -363,6 +410,53 @@ func _test_relay_and_interest() -> void:
 	t.eq(snap.time_ms, stamp, "sample time survives the relay")
 	_state(1, 500.0, 500.0, Vector3.ZERO, 0, now + 5000)
 	t.eq(core.session_of_player(1).state_ms, now, "a stamp far from the server clock is replaced")
+
+
+# Every violation says which rule fired and for which peer (a LAN test once
+# ended with `violations=1` in the stats line and nothing else in the log).
+func _test_violation_log() -> void:
+	t.begin("violations: every one logs its rule and peer; the stats line has the per-rule tally")
+	_make(["--npc-mode=off"])
+	var seen: Array = []
+	ServerLog.tap = func(lvl: String, evt: String, fields: Dictionary) -> void:
+		if evt == "violation" or evt == "violations_summary" or evt == "rate_limited":
+			seen.append([lvl, evt, fields.duplicate()])
+	_join(1, "192.168.1.10", "Ana")
+	_state(1, 500.0, 500.0)
+	_tick(5)
+	_state(1, 500.0, 500.0, Vector3(200, 0, 0))            # speed
+	now += 16
+	_state(1, 900.0, 500.0)                                # teleport
+	t.eq(core.stat_violations, 2, "two violations counted")
+	t.eq(seen.size(), 2, "two violation lines")
+	if seen.size() == 2:
+		var a: Dictionary = seen[0][2]
+		t.eq([seen[0][0], seen[0][1], a.rule, a.peer, a.id, a.name, a.addr, a.count], ["warn", "violation", "sanity_speed", 1, 1, "Ana", "192.168.1.10", 1], "first line")
+		t.eq((seen[1][2] as Dictionary).rule, "sanity_teleport", "second rule")
+	t.eq(core.stat_violation_rules, {"sanity_speed": 1, "sanity_teleport": 1}, "per-rule counters")
+	t.eq(core.violation_rules_text(), "sanity_speed=1,sanity_teleport=1", "stats text")
+	var total := 0
+	for rule: String in core.stat_violation_rules:
+		total += int(core.stat_violation_rules[rule])
+	t.eq(total, core.stat_violations, "the rules add up to the total")
+	# A flood is thinned out, never silent: the first 20 of a rule, then every 60th.
+	seen.clear()
+	core.cfg.values["strike_limit"] = 100000
+	for i: int in 200:
+		now += 16
+		_state(1, 500.0, 500.0, Vector3(200, 0, 0))
+	var lines := 0
+	for e: Array in seen:
+		if e[1] == "violation":
+			lines += 1
+	t.eq(core.stat_violation_rules.get("sanity_speed"), 201, "all 201 counted")
+	t.eq(lines, 19 + 3, "19 more of the first 20, then #60, #120, #180")
+	seen.clear()
+	core.peer_disconnected(1)
+	t.eq(seen.size(), 1, "one summary when the session ends")
+	if seen.size() == 1:
+		t.eq([seen[0][1], seen[0][2].addr, seen[0][2].rules], ["violations_summary", "192.168.1.10", "sanity_speed=201,sanity_teleport=1"], "summary")
+	ServerLog.tap = Callable()
 
 
 func _test_sanity() -> void:

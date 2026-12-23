@@ -19,6 +19,8 @@ var handling: HandlingControl
 var scoreboard: ScoreboardHud
 ## Pause menu, controls screen, drone camera, Spot Builder, HUD prompts.
 var ride_controls: RideControls
+## The map's playable events (null on maps without any).
+var events: EventDirector
 
 var _garage_dirty := false
 
@@ -91,6 +93,7 @@ func _ready() -> void:
 			String(session.map_def.id) if session.map_def != null else "map", handling,
 			func() -> bool: return living != null and living.is_online())
 	ShellRide.attach(session, self)    # settings / garage / map rows of the pause menu, ride map, HUD toggles
+	events = EventDirector.attach_to_session(session, self)    # start rings, timed events, results (docs/EVENTS.md)
 
 
 # The living city (docs/INTEGRATION.md). Maps without sim data stay as they were.

@@ -19,30 +19,45 @@ extends Node
 signal changed(key: String)
 
 const SECTION := "settings"
-const QUALITY_IDS: PackedStringArray = ["minipc", "balanced", "high"]
-const QUALITY_TITLES: PackedStringArray = ["Mini PC", "Balanced", "High"]
+## Menu order: by quality, lowest first. Quality.Preset values are NOT in this
+## order (MINI_PC_LOW was appended as 3): QUALITY_PRESETS maps id -> preset.
+const QUALITY_IDS: PackedStringArray = ["low", "minipc", "balanced", "high"]
+const QUALITY_TITLES: PackedStringArray = ["Low", "Mini PC", "Balanced", "High"]
+const QUALITY_PRESETS := {"low": 3, "minipc": 0, "balanced": 1, "high": 2}
+## Frame caps offered by the menu (0 = no cap).
+const FRAME_CAPS: PackedInt32Array = [0, 30, 45, 60, 75, 90, 120, 144]
 const UPSCALERS: PackedStringArray = ["auto", "fsr", "bilinear"]
 const UPSCALER_TITLES: PackedStringArray = ["Preset default", "FSR 1 (sharp)", "Bilinear (soft)"]
 const BUS_SFX := &"SFX"
 const BUS_MUSIC := &"Music"
-const HUD_KEYS: PackedStringArray = ["hud_speedo", "hud_stunts", "hud_scoreboard", "hud_minimap", "hud_prompts"]
+const BUS_AMBIENCE := &"Ambience"
+## Volume setting -> mixer bus (res://default_bus_layout.tres).
+const VOLUME_BUSES := {"master_volume": &"Master", "sfx_volume": &"SFX", "ambience_volume": &"Ambience", "music_volume": &"Music"}
+const HUD_KEYS: PackedStringArray = ["hud_speedo", "hud_stunts", "hud_scoreboard", "hud_minimap", "hud_prompts", "hud_hints", "hud_telemetry"]
 
 const DEFAULTS := {
 	"quality": "minipc",
 	"render_scale": 0,          # percent 50..100; 0 = what the preset uses
 	"upscaler": "auto",
 	"vsync": true,
+	"frame_cap": 0,             # frames per second, one of FRAME_CAPS; 0 = no cap
 	"fullscreen": false,
 	"master_volume": 100,       # percent
 	"sfx_volume": 100,
+	"ambience_volume": 100,
 	"music_volume": 80,
+	"vibration": 60,            # percent, controller rumble strength; 0 = off (HapticsGate)
+	"road_vibration": 0,        # percent, continuous road texture and motor hum in the pad; 0 = events only
 	"hud_speedo": true,
 	"hud_stunts": true,
 	"hud_scoreboard": true,
 	"hud_minimap": true,
-	"hud_prompts": true,
+	"hud_prompts": true,        # the row of button prompts when a ride starts
+	"hud_hints": true,          # contextual how-to hints while riding (RideHints)
+	"hud_telemetry": false,     # engineering readout: volts, temperatures, per-wheel bars, frame rate
 	"hud_name_tags": true,      # name / level / title over other players (NetWorldView)
 	"first_run_done": false,
+	"tutorial_done": false,     # the riding tutorial was finished or skipped once
 	"player_name": "",          # LAN name typed in the main menu's server browser
 }
 
@@ -113,8 +128,10 @@ static func clean_value(key: String, value: Variant) -> Variant:
 		"render_scale":
 			var s := int(value) if (value is int or value is float) else 0
 			return 0 if s <= 0 else clampi(s, 50, 100)
-		"master_volume", "sfx_volume", "music_volume":
+		"master_volume", "sfx_volume", "music_volume", "ambience_volume", "vibration", "road_vibration":
 			return clampi(int(value), 0, 100) if (value is int or value is float) else d
+		"frame_cap":
+			return int(value) if (value is int or value is float) and FRAME_CAPS.has(int(value)) else d
 	if d is bool:
 		return value if value is bool else d
 	if d is String:
@@ -124,7 +141,7 @@ static func clean_value(key: String, value: Variant) -> Variant:
 
 func reset_to_defaults() -> void:
 	for key: String in DEFAULTS:
-		if key != "first_run_done" and key != "player_name":
+		if key != "first_run_done" and key != "tutorial_done" and key != "player_name":
 			set_value(key, DEFAULTS[key])
 
 
@@ -173,16 +190,22 @@ func apply_all() -> void:
 
 func _apply_key(key: String) -> void:
 	match key:
-		"quality", "render_scale", "upscaler", "vsync", "fullscreen":
+		"quality", "render_scale", "upscaler", "vsync", "fullscreen", "frame_cap":
 			apply_graphics()
-		"master_volume", "sfx_volume", "music_volume":
+		"master_volume", "sfx_volume", "music_volume", "ambience_volume":
 			apply_audio()
 		_:
 			if HUD_KEYS.has(key):
 				apply_hud()
 
 
+## The stored quality as a Quality.Preset value (not a menu row).
 func quality_preset() -> int:
+	return int(QUALITY_PRESETS.get(str(get_value("quality")), 0))
+
+
+## The stored quality as a row of QUALITY_IDS / QUALITY_TITLES.
+func quality_index() -> int:
 	return maxi(QUALITY_IDS.find(str(get_value("quality"))), 0)
 
 
@@ -207,8 +230,12 @@ func apply_graphics() -> void:
 				node.call(&"apply_quality", preset)
 	if not apply_window:
 		return
+	# `--max-fps` / `--disable-vsync` / `--fixed-fps` (benchmarks, recordings) win over the stored values.
+	var engine_args := OS.get_cmdline_args()
+	if not engine_args.has("--max-fps") and not engine_args.has("--fixed-fps"):
+		Engine.max_fps = int(get_value("frame_cap"))
 	var want_vsync := DisplayServer.VSYNC_ENABLED if bool(get_value("vsync")) else DisplayServer.VSYNC_DISABLED
-	if DisplayServer.window_get_vsync_mode() != want_vsync:
+	if not engine_args.has("--disable-vsync") and DisplayServer.window_get_vsync_mode() != want_vsync:
 		DisplayServer.window_set_vsync_mode(want_vsync)
 	var is_full := DisplayServer.window_get_mode() in [DisplayServer.WINDOW_MODE_FULLSCREEN, DisplayServer.WINDOW_MODE_EXCLUSIVE_FULLSCREEN]
 	if bool(get_value("fullscreen")) != is_full:
@@ -220,21 +247,16 @@ func effective_scale() -> int:
 	return roundi(get_viewport().scaling_3d_scale * 100.0)
 
 
-## Creates the SFX and Music buses when the project has none.
+## Creates whichever of the Music / SFX / Ambience buses the loaded bus layout
+## does not have (normally none: res://default_bus_layout.tres has them all).
 func ensure_buses() -> void:
-	for bus: StringName in [BUS_SFX, BUS_MUSIC]:
-		if AudioServer.get_bus_index(bus) < 0:
-			AudioServer.add_bus()
-			var i := AudioServer.bus_count - 1
-			AudioServer.set_bus_name(i, bus)
-			AudioServer.set_bus_send(i, &"Master")
+	AudioBuses.ensure()
 
 
 func apply_audio() -> void:
 	ensure_buses()
-	_set_bus(&"Master", int(get_value("master_volume")))
-	_set_bus(BUS_SFX, int(get_value("sfx_volume")))
-	_set_bus(BUS_MUSIC, int(get_value("music_volume")))
+	for key: String in VOLUME_BUSES:
+		_set_bus(VOLUME_BUSES[key], int(get_value(key)))
 
 
 static func volume_db(percent: int) -> float:
@@ -273,6 +295,12 @@ func apply_hud() -> void:
 		return
 	var session: Node = host.get(&"session") if host.get(&"session") is Node else host
 	_show(session.get(&"hud"), bool(get_value("hud_speedo")))
+	var bike_hud: Variant = session.get(&"hud")
+	if bike_hud is Node and &"telemetry" in (bike_hud as Node):       # BikeHud, duck-typed: no UI class in this autoload
+		(bike_hud as Node).set(&"telemetry", bool(get_value("hud_telemetry")))
+	var hints: Variant = host.get_meta(&"ride_hints") if host.has_meta(&"ride_hints") else null
+	if hints is Node:
+		(hints as Node).set(&"enabled", bool(get_value("hud_hints")))
 	_show(host.get(&"stunt_hud"), bool(get_value("hud_stunts")))
 	_show(host.get(&"scoreboard"), bool(get_value("hud_scoreboard")))
 	var ride_map: Variant = host.get_meta(&"ride_map") if host.has_meta(&"ride_map") else null

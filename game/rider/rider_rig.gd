@@ -406,6 +406,10 @@ func _ready() -> void:
 	if bike == null:
 		bike = get_tree().get_first_node_in_group(&"player_bike")
 	bind_bike(bike)
+	# The first ragdoll of a process is expensive: pay for it while loading.
+	# (Rendered runs only: a headless test may quit before the dummy is freed.)
+	if ragdoll_enabled and DisplayServer.get_name() != "headless":
+		RiderRagdoll.prewarm(self)
 
 
 # ------------------------------------------------------------- public API ---
@@ -1071,6 +1075,17 @@ func _housekeeping() -> void:
 			_tick_div = div
 			_tick_phase = 0
 			_dt_acc = 0.0
+
+
+## Meshes whose material takes the dirt instance parameters (VfxDirector
+## registers them with its VfxDirtAccumulator).
+func get_dirt_meshes() -> Array[GeometryInstance3D]:
+	var out: Array[GeometryInstance3D] = []
+	if _mesh != null:
+		out.append(_mesh)
+	if _mesh_far != null:
+		out.append(_mesh_far)
+	return out
 
 
 func _hide_placeholder() -> void:

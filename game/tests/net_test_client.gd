@@ -24,6 +24,14 @@ extends Node
 ##   --spot-expect=H:D:XP:SHOW at the end the banner data for the spot must be holder H
 ##                             ("YOU" = mine), D m, XP, shown (1) or not (0)
 ##   --spot-taken=N            record_taken must have fired exactly N times
+##   --uid=<hex byte>          player id (16 x that byte) sent in HELLO; unset = anonymous
+##   --piece-add=T:X:Y:Z[;...] Spot Builder: ask for these pieces (type index, GLOBAL metres), 0.25 s apart
+##   --piece-at=S              ... starting this many seconds after going online (default 3)
+##   --piece-remove=own|other  ask to remove my first piece / somebody else's first piece
+##   --piece-remove-at=S       ... at this time (default 6)
+##   --piece-count=N           the client's piece table must hold N pieces at the end
+##   --piece-mine=N            ... N of them owned by this client
+##   --piece-refusals=a,b      the refusals received, in order (P.SPR_NAMES)
 
 const P := preload("res://net/net_protocol.gd")
 const S := preload("res://tests/net_test_scenario.gd")
@@ -85,6 +93,10 @@ var records: SpotRecords
 var _spot_id := ""
 var _spot_sent := false
 var _spot_taken: Array = []
+var _piece_queue: PackedStringArray = []
+var _piece_next_s := 0.0
+var _piece_remove_sent := false
+var _piece_refusals: PackedStringArray = []
 
 
 func _ready() -> void:
@@ -109,6 +121,21 @@ func _ready() -> void:
 	client.source = src
 	if args.has("mode"):
 		client.handling_mode = HandlingMode.from_id(str(args["mode"]))
+	if args.has("uid"):
+		var uid := PackedByteArray()
+		uid.resize(NetProtocol.PLAYER_UID_BYTES)
+		uid.fill(str(args["uid"]).hex_to_int() & 0xFF)
+		client.player_uid = uid
+	if args.has("piece_add"):
+		_piece_queue = str(args["piece_add"]).split(";", false)
+		_piece_next_s = float(args.get("piece_at", 3.0))
+	client.spot_piece_refused.connect(func(reason: int, _text: String) -> void:
+		_piece_refusals.append(NetProtocol.SPR_NAMES[reason])
+		_log("piece_refused", {"reason": NetProtocol.SPR_NAMES[reason]}))
+	client.spot_pieces_added.connect(func(rows: Array, whole: bool) -> void:
+		_log("pieces_added", {"rows": rows.size(), "whole": whole, "total": client.spot_pieces.size()}))
+	client.spot_pieces_removed.connect(func(ids: PackedInt64Array) -> void:
+		_log("pieces_removed", {"ids": ids.size(), "total": client.spot_pieces.size()}))
 	add_child(client)
 	add_child(view)
 	view.set_client(client)
@@ -251,6 +278,11 @@ func _observe(delta: float) -> void:
 	var my_chunk := InterestManager.chunk_of(S.pos.x, S.pos.z)
 	var settled := me != "C" or (absf(now - S.C_NEAR_FROM_MS) > 2500.0 and absf(now - S.C_NEAR_UNTIL_MS) > 2500.0)
 	var live := 0
+	# A proxy that was removed (ENT_LEAVE) and is created again later has no
+	# previous position: its first frame is not a jump.
+	for id: int in _npc_prev.keys():
+		if not view.npcs.has(id):
+			_npc_prev.erase(id)
 	for id: int in view.npcs:
 		var n: NpcProxy = view.npcs[id]
 		if not n.visible or now - n.last_update_ms > 1500.0:
@@ -296,6 +328,21 @@ func _script_events() -> void:
 			# grind in it (the game sends combo_summary first, in this order).
 			client.send_combo_banked(g[2].to_int(), 0, dur, NetTestUtil.stunts_for(g[2].to_int(), dur))
 			records.submit_xp(StringName(_spot_id), dist, g[2].to_int())
+	if not _piece_queue.is_empty() and since > _piece_next_s:
+		_piece_next_s = since + 0.25
+		var f := _piece_queue[0].split(":")
+		_piece_queue.remove_at(0)
+		client.send_spot_piece_add(f[0].to_int(), Vector3(f[1].to_float(), f[2].to_float(), f[3].to_float()), Quaternion(Vector3.UP, 0.4))
+	if args.has("piece_remove") and not _piece_remove_sent and since > float(args.get("piece_remove_at", 6.0)):
+		_piece_remove_sent = true
+		var own := str(args["piece_remove"]) == "own"
+		var ids: Array = client.spot_pieces.keys()
+		ids.sort()
+		for pid: int in ids:
+			if (int(client.spot_pieces[pid].owner) == client.my_id) == own:
+				client.send_spot_piece_remove(pid)
+				_log("piece_remove_sent", {"piece": pid})
+				break
 	if me == "B" and not _sent_events and since > 5.0:
 		_sent_events = true
 		client.send_chat("/weather 3")
@@ -407,6 +454,17 @@ func _finish() -> void:
 		if args.has("spot_taken"):
 			_expect(_spot_taken.size() == int(args["spot_taken"]), "record_taken fired %d times (%s), want %s" % [_spot_taken.size(), _spot_taken, args["spot_taken"]])
 		_expect(client.malformed_in == 0, "received %d malformed packets" % client.malformed_in)
+	var piece_mine := 0
+	for piece: Dictionary in client.spot_pieces.values():
+		if int(piece.owner) == client.my_id:
+			piece_mine += 1
+	if args.has("piece_count"):
+		_expect(client.spot_pieces.size() == int(args["piece_count"]), "%d pieces in the table, want %s" % [client.spot_pieces.size(), args["piece_count"]])
+		_expect(client.malformed_in == 0, "received %d malformed packets" % client.malformed_in)
+	if args.has("piece_mine"):
+		_expect(piece_mine == int(args["piece_mine"]), "%d of the pieces are mine, want %s" % [piece_mine, args["piece_mine"]])
+	if args.has("piece_refusals"):
+		_expect(",".join(_piece_refusals) == str(args["piece_refusals"]), "refusals '%s', want '%s'" % [",".join(_piece_refusals), args["piece_refusals"]])
 	if args.has("discovery_port"):
 		_expect(not _beacon.is_empty(), "no discovery beacon received")
 		if not _beacon.is_empty():
@@ -434,6 +492,8 @@ func _finish() -> void:
 		"spot_holder": banner.get("holder", ""), "spot_dist": banner.get("distance_m", 0.0), "spot_xp": banner.get("xp", 0),
 		"spot_show": banner.get("show", false), "spot_tag": banner.get("tag", ""), "spot_heading": str(banner.get("heading", "")).replace(" ", "_"),
 		"spot_taken": _spot_taken.size(), "spot_rows": client.spot_table.size(),
+		"pieces": client.spot_pieces.size(), "pieces_mine": piece_mine, "piece_refusals": ",".join(_piece_refusals),
+		"piece_caps": "%d/%d" % [client.spot_piece_cap_player, client.spot_piece_cap_map],
 	})
 	if listener != null:
 		listener.stop()

@@ -206,7 +206,39 @@ func _unhandled_input(event: InputEvent) -> void:
 		"ceiling":
 			throttle_ceiling_changed.emit(filter.adjust_ceiling(step))
 		"power_map":
-			_bike.power_map = clampi(_bike.power_map + step, 0, EBikeBody3D.POWER_MAP_COUNT - 1) as EBikeBody3D.PowerMapMode
+			_step_power_map(step, false)
+
+
+## The power maps the rider can select: the fitted controller's (bike meta
+## `garage_flags.power_maps`, set by Garage.apply_to_bike), or all of them on
+## a bike the garage did not build.
+func selectable_power_maps() -> Array[int]:
+	var out: Array[int] = []
+	var flags: Variant = _bike.get_meta(&"garage_flags", null) if _bike != null else null
+	if flags is Dictionary and (flags as Dictionary).get(&"power_maps") is Array:
+		for m: Variant in (flags as Dictionary)[&"power_maps"]:
+			if int(m) >= 0 and int(m) < EBikeBody3D.POWER_MAP_COUNT and not out.has(int(m)):
+				out.append(int(m))
+		out.sort()
+	if out.is_empty():
+		for m: int in EBikeBody3D.POWER_MAP_COUNT:
+			out.append(m)
+	return out
+
+
+# One step up or down through the selectable maps (stops at the ends unless `wrap`).
+func _step_power_map(step: int, wrap: bool) -> void:
+	var maps := selectable_power_maps()
+	var at := maps.find(int(_bike.power_map))
+	if at < 0:
+		# On a map the controller does not have: the nearest one in the direction asked.
+		at = 0
+		for i: int in maps.size():
+			if maps[i] <= int(_bike.power_map):
+				at = i
+	var next := at + step
+	next = posmod(next, maps.size()) if wrap else clampi(next, 0, maps.size() - 1)
+	_bike.power_map = maps[next] as EBikeBody3D.PowerMapMode
 
 
 func _physics_process(delta: float) -> void:
@@ -237,11 +269,11 @@ func _physics_process(delta: float) -> void:
 		_update_tricks()
 
 	if Input.is_action_just_pressed(&"power_map_up"):
-		_bike.power_map = mini(_bike.power_map + 1, EBikeBody3D.POWER_MAP_COUNT - 1) as EBikeBody3D.PowerMapMode
+		_step_power_map(1, false)
 	if Input.is_action_just_pressed(&"power_map_down"):
-		_bike.power_map = maxi(_bike.power_map - 1, 0) as EBikeBody3D.PowerMapMode
+		_step_power_map(-1, false)
 	if InputMap.has_action(&"power_map_cycle") and Input.is_action_just_pressed(&"power_map_cycle"):
-		_bike.power_map = ((_bike.power_map + 1) % EBikeBody3D.POWER_MAP_COUNT) as EBikeBody3D.PowerMapMode
+		_step_power_map(1, true)
 	if Input.is_action_just_pressed(&"regen_up"):
 		_bike.regen_level = mini(_bike.regen_level + 1, 3)
 	if Input.is_action_just_pressed(&"regen_down"):

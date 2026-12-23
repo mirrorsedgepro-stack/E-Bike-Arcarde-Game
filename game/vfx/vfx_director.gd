@@ -72,6 +72,9 @@ var rain_wet_threshold := 0.3
 ## Optional camera override (replays, tests). Null = viewport's active camera.
 var camera_override: Node3D
 
+## Test hook: false skips the load-time prewarm (to measure first-use costs).
+static var prewarm_enabled := true
+
 var budget := VfxBudget.new()
 var state := VfxBikeState.new()
 var dirt: VfxDirtAccumulator
@@ -101,6 +104,9 @@ var _find_timer := 0.0
 var _stats: Dictionary = {}
 var _stats_effects: Dictionary = {}
 var _built := false
+var _dirt_sync := 0.0
+var _prewarm_state := 0          # 0 not started, 1 running, 2 done
+var _prewarm_left := 0.0
 
 
 func _ready() -> void:
@@ -142,6 +148,14 @@ func step(dt: float) -> void:
 	if _target == null or not state.read(_target, _wet_mask):
 		_idle(dt)
 		return
+	_dirt_sync -= dt
+	if _dirt_sync <= 0.0:
+		_dirt_sync = 0.5
+		_sync_dirt_meshes()
+	if _prewarm_state != 2:
+		_prewarm_step(dt)
+		if _prewarm_state == 1:
+			return
 
 	_camera_distance = _measure_camera_distance()
 	_culled = 0
@@ -249,6 +263,18 @@ func register_dirt_mesh(mesh: GeometryInstance3D) -> void:
 	dirt.register_mesh(mesh, get_target())
 
 
+# What is drawn on the bike changes at run time (garage, bike swap, a rider
+# added later): twice a second, register the meshes its visuals offer through
+# get_dirt_meshes() (ProceduralBikeVisual, RiderRig). Already known ones cost
+# one array lookup each.
+func _sync_dirt_meshes() -> void:
+	for child in _target.get_children():
+		if child.has_method(&"get_dirt_meshes") and not child.is_queued_for_deletion():
+			for mesh: GeometryInstance3D in child.call(&"get_dirt_meshes"):
+				if mesh != null and mesh.is_inside_tree():
+					dirt.register_mesh(mesh, _target)
+
+
 ## Budget slot for emitters that live outside the director (helicopter rotor
 ## wash, traffic effects): set `slot.demand` each frame, multiply your
 ## amount_ratio by `slot.grant`.
@@ -351,6 +377,43 @@ func _add_effect(e: VfxEffect, node_name: String) -> void:
 	e.slot = budget.add_slot(e.fx_name, e.priority, e.total_amount(), e.max_lifetime(), e.max_share)
 	_effects.append(e)
 	_by_name[e.fx_name] = e
+
+
+# First use of an emitter compiles its particle shader and draw pipeline: the
+# first skid, the first sparks, the first landing puff each cost a frame
+# (the "render" half of the first-crash hitch, docs/PERFORMANCE.md). So the
+# first third of a second after the bike is found, every emitter runs once,
+# 4 m under the bike at 5 % speed (nothing gets above the ground), and is
+# then cleared. Rendered runs of the local rider's director only.
+func _prewarm_step(dt: float) -> void:
+	if _prewarm_state == 0:
+		if not prewarm_enabled or not auto_find_target or DisplayServer.get_name() == "headless":
+			_prewarm_state = 2
+			return
+		_prewarm_state = 1
+		_prewarm_left = 0.35
+		var at := _target.global_position + Vector3(0.0, -4.0, 0.0)
+		for e: VfxEffect in _effects:
+			e.silence()
+			for p: GPUParticles3D in e.emitters:
+				p.global_position = at
+				p.speed_scale = 0.05
+				p.amount_ratio = 1.0
+				p.emitting = true
+		return
+	_prewarm_left -= dt
+	if _prewarm_left > 0.0:
+		return
+	_prewarm_state = 2
+	for e: VfxEffect in _effects:
+		for i: int in e.emitters.size():
+			var p := e.emitters[i]
+			p.emitting = false
+			p.speed_scale = 1.0
+			p.restart()
+			p.emitting = false
+		e.reset_applied()
+		e.slot.demand = 0.0
 
 
 func _idle(dt: float) -> void:

@@ -1,6 +1,6 @@
 # LAN multiplayer: network architecture and wire protocol
 
-Protocol version **2** (2: `WELCOME` carries the map id, `HEAT` the per-player pursuit view; see `INTEGRATION.md` §6). Implementation: `game/net/` (shared + client),
+Protocol version **5** (history: §6). See also `INTEGRATION.md` §6. Implementation: `game/net/` (shared + client),
 `game/server/` (dedicated server), tests in `game/tests/net_*`.
 Deployment: `deploy/README.md`.
 
@@ -144,6 +144,7 @@ there is no negotiation and no compatibility layer):
 | 2 | map id + lobby / map selection, handling modes, session scoreboard, `HEAT` pursuit view (extended in place, never deployed) |
 | 3 | rail spot records: `SPOT_RESULT` (0x17), `SPOT_RECORDS` (0x18) (§12b). No existing layout changed; the bump keeps a build that does not know the two messages off a server that sends them |
 | 4 | bike body 53 → 60 bytes (rider block: brakes, weight shift, bar input, crouch, kit, suspension speed, grind, wheelie stance, `stunting`, `covered`); `HELLO` + bike tier, level, title, player id; roster entry + level, title; `LOADOUT` + tier; `COMBO_BANKED` carries the stunt list (§12d); new `PLAYER_INFO` (0x19), `PROGRESSION` (0x1A) (§12c); at most 18 bikes per batch |
+| 5 | Spot Builder replication (§12f): `SPOT_PIECE_ADD` (0x1B), `SPOT_PIECE_REMOVE` (0x1C), `SPOT_PIECES` (0x1D), `SPOT_PIECE_GONE` (0x1E), `SPOT_PIECE_REFUSED` (0x1F). No existing layout changed. Not a wire change but new in the same build: the loadout spec JSON may carry a `look` block (§7.3), and the relay rate of far bikes / NPCs depends on distance (§10) |
 
 ### 6.1 Message table
 
@@ -175,6 +176,11 @@ there is no negotiation and no compatibility layer):
 | 0x18 | `SPOT_RECORDS` | S→C | 4 | 4 + ≤ 11 × (13 + spot id + 2 names) ≤ **1104** |
 | 0x19 | `PLAYER_INFO` | both | 3 | C→S: **4**; S→C: **6** |
 | 0x1A | `PROGRESSION` | S→C | 4 | **41** |
+| 0x1B | `SPOT_PIECE_ADD` | C→S | 3 | **23** (type u8, position 3 × i32 cm, rotation 4 × i16) |
+| 0x1C | `SPOT_PIECE_REMOVE` | C→S | 3 | **6** (piece id u32) |
+| 0x1D | `SPOT_PIECES` | S→C | 4 | 6 + **27** × pieces (≤ 40 per packet = 1086) |
+| 0x1E | `SPOT_PIECE_GONE` | S→C | 3 | 3 + 4 × ids (≤ 64) |
+| 0x1F | `SPOT_PIECE_REFUSED` | S→C | 3 | **3** (reason u8) |
 | 0x20 | `BIKE_STATE` | C→S | 1 | **68** (104 with raw IK block) |
 | 0x21 | `BIKE_BATCH` | S→C | 1 | 9 + **64** × bikes (≤ 18 per packet) |
 | 0x22 | `NPC_BATCH` | S→C, agent→S | 2 | 9 + **19** × NPCs (≤ 62 per packet) |
@@ -458,7 +464,59 @@ posture layer follows it); the telemetry's suspension velocities are scaled
 to the owner's real shaft speed (byte 58: the 8-bit travel alone is too
 coarse at relay rate to drive the body's landing compression); and
 `NetWorldView` hands `get_remote_state()` (trick, phase, mirror, leg-out,
-wheelie stance, kit) to **`RiderRig.apply_remote_state()`** every frame. `NpcProxy` does the same for vehicles: it shows head/brake lights from the
+wheelie stance, kit) to **`RiderRig.apply_remote_state()`** every frame.
+
+**The bike that is drawn.** A remote player is drawn as their real roster
+bike with the full-body rider, not as a placeholder. `RemoteBikeProxy` builds
+the same `BikeVisuals` the local bike uses (found by path, so the net code
+still loads without it) from the roster entry's bike id and the loadout spec.
+What the spec does not say (paint, wrap, bar and peg choices) rides in a
+**`look` block inside the spec JSON** that the owner's client adds from its
+garage (`NetClient._with_look`): `{ preset 0-3, frame/accent/wheel colour as
+html strings, wrap pattern, bars, pegs / scrape bar / stripped flags }`. It
+needs no wire change (the spec is already validated: ≤ 8192 bytes, numbers /
+bools / short strings, depth ≤ 4; the largest roster bike with its look is
+1821 bytes) and it is **read as hostile input**: colours through
+`Color.html_is_valid`, pattern and bar ids against allow-lists, flags only
+when they are the boolean `true`, the preset clamped; anything else is
+ignored and the bike is drawn in its catalogue colours. An unknown bike id,
+a missing `BikeVisuals`, or a headless process falls back to the box
+placeholder (`NetBikeVisual`), which still carries the named wheel / fork
+nodes the VFX and the rig need. `RemoteBikeProxy.real_visuals = false`
+forces the placeholder.
+
+**A remote crash looks like a crash.** The owner's client sets `BF_RAGDOLL`
+while its rider is a ragdoll and `BF_CRASHED` while the bike is down. The
+observer does not receive bones: `NetWorldView` calls `RiderRig.bail()` on
+the remote rig when the flag appears, the body is **simulated locally** from
+the bike's replicated velocity, and the rig recovers when the owner's flags
+clear (the remote rig's own auto-recover is off, so the two cannot disagree
+about when the rider is back on the bike). The ragdoll of a remote rider is
+on no collision layer (it cannot push the local bike) and collides with the
+world only. So two observers see the same crash at the same moment with the
+same start velocity, but not the same tumble limb for limb.
+
+**Cost bounds for eight players** (all in `NetWorldView`, re-evaluated at
+2 Hz from the camera distance):
+
+| Distance | What changes |
+|---|---|
+| > 22 m | rider LOD1 mesh (the rig's own switch) |
+| > 30 m / > 90 m | rig posed every 2nd / 4th frame (the rig's own tick divisor) |
+| > 90 m (`pose_distance`) | bike part animation (`_process` of the visual) off |
+| > 120 m (`ragdoll_distance`), or no ground under the bike on this client | no ragdoll: the rider stays in the crash pose (a body would fall through terrain that is not loaded here) |
+| > 400 m (`draw_distance`) | bike meshes not drawn (`visibility_range_end`) |
+
+Remote bikes cast no GI and get VFX directors only as in §7.4.
+**Measured** (`tests/net_remote_visual_shots.sh`, 1920×1080, vsync off,
+Radeon 680M, eight riders inside 45 m, the machine shared with other jobs):
+frame 2.65 ms average (p95 6.1) with real bikes and riders against 2.44 ms
+with the box placeholders and 1.42 ms for the empty scene: **eight remote
+riders cost about 1.2 ms of frame time**, 0.2 ms more than boxes; 69 draw
+calls and 208 k primitives (boxes: 405 draw calls, 38 k primitives - the
+roster bikes are merged meshes).
+
+`NpcProxy` does the same for vehicles: it shows head/brake lights from the
 flag bits and drives a `PoliceLightbar` (when that class exists) from the
 lights/siren bits; `flags`, `state`, `speed` and `npc_type` are public for
 audio and AI-debug layers.
@@ -514,6 +572,20 @@ drops the snapshot (the previous valid one stays current) and adds a strike.
   (flag set in the relayed record so observers snap) instead of freezing the
   player for everyone.
 * `strike_limit` (240) violations within 10 s → kick with a `NOTICE`.
+* **Every violation is logged with its rule and its peer.** Whatever raises
+  the `violations` counter of the stats line goes through one function and
+  prints `evt=violation rule=<rule> peer=<peer id> id=<player id> name=…
+  addr=<LAN address> count=<this rule, this peer> total=<this peer>` plus the
+  numbers that failed (position, speed, the claimed XP, …). Rules:
+  `sanity_<check>` (speed, teleport, chunk, accel, …), `combo_<reason>`,
+  `map_select`, `spot_<reason>`, `spot_xp_without_combo`, `npc_record`,
+  `spot_piece_<reason>`. A flood cannot fill the disk: per peer the first 20
+  lines are printed, then every 60th. When the peer leaves or is kicked,
+  `evt=violations_summary` lists its per-rule tally; the 30 s `stats` line
+  carries the server-wide tally as `violation_rules="rule=n,…"`. Rate-limited
+  messages print `evt=rate_limited what=<limiter>` (first 5 per peer, then
+  every 100th) and malformed packets `evt=packet_malformed` with name and
+  address. So a `violations=1` in the stats can always be traced to a line.
 * Banked combos go through `ComboBankValidator` with the server's own
   knowledge of the player (§12d); gate crossings are checked for order,
   player position near the gate, minimum segment time and timestamp sanity.
@@ -593,6 +665,19 @@ and by `net_server_logic_test.gd`.
   promptly); entering entities need no message, their first record creates
   the proxy and is force-sent.
 * Players outside the bubble appear only in the 1 Hz `RADAR` message.
+* **Rate by distance inside the bubble** (decided in the same 5 Hz pass, so
+  it costs nothing per record): a bike within `bike_lod_near_m` (120 m) of
+  the observer is relayed every tick (60 Hz), up to `bike_lod_far_m` (350 m)
+  every 2nd tick, beyond that every 4th. NPCs: within `npc_lod_near_m`
+  (150 m) every NPC tick (30 Hz), up to `npc_lod_far_m` (400 m) every
+  `npc_far_divisor`-th (15 Hz), beyond every 2 × that (7.5 Hz). Turns are
+  staggered by entity id; on its turn the newest record is sent (nothing is
+  queued), a record with the teleport flag that fell on a skipped tick has
+  the flag carried into the next one sent, and force-sent records (first
+  sight) ignore the divisor. `bike_lod_near_m = 0` / `npc_lod_near_m = 0`
+  switch it off (NPCs then use the old rule: own chunk every tick, the rest
+  every `npc_far_divisor`-th). The client's jitter buffer adapts to the
+  longer interval by itself (§7.2; the NPC buffer may now delay up to 170 ms).
 
 Verified in `net_integration.sh`: client C is far away (radar only), teleports
 next to A and B for 7 s (full state within one interest period), leaves
@@ -647,6 +732,15 @@ that all move every tick), protocol 4: 67.0 kB/s per player at ENet level +
 player). Both fit 100 Mbit Ethernet and ordinary 5 GHz Wi-Fi with a wide
 margin; this is the worst case, since players spread over the map see fewer
 bikes and the NPC budget is shared.
+
+**With the distance rates of §10** (defaults, same bench: the eight riders
+circle within ~130 m of each other, the 120 NPCs are spread over the chunk):
+**42.0 – 45.4 kB/s per player at ENet level** in three runs, against 66.4 –
+67.5 with `--bike-lod-near-m=0 --npc-lod-near-m=0` in the same session:
+about **−35 %**. Mean interpolation error of the remote bikes is the same in
+both (0.008 – 0.009 m). The table above is therefore the cost with the
+distance rates switched off; nearly all of the saving comes from NPCs beyond
+150 m.
 
 ### 11.3 Server cost
 
@@ -987,12 +1081,69 @@ server's manifest against a re-hash of its own `map_data/` (a file deleted
 or damaged there). `EBIKE_SERVER_HOST=local:<dir>` runs the data half
 against a local folder (`tests/server_pack_test.sh`).
 
+**Venue pads.** The clients level the terrain under the three venues
+(`WorldPad`, docs/WORLD_STREAMING.md §7) and stand the venue floor on it; the
+server's height fields are the ungraded ground (up to 8 m off under the race
+circuit). `WorldCollision.open()` therefore installs the same platforms from
+`ServerVenuePads` (`game/server/venue_pads.gd`), evaluated per query on top
+of the 15.6 m field:
+
+| Venue | Origin x, z | Footprint (x, z) | Floor (pad level + lift) | Blend margin |
+|---|---|---|---|---|
+| Pump track | 48, 152 | 10 … 86, 132.5 … 172.5 | 100.30 + 0.15 m | 12 m |
+| Race circuit | 572, −4292 | 272 … 812, −4697 … −3907 | 63.43 + 0.03 m | 60 m |
+| MX track | −4036, 820 | −4196 … −3884, 639 … 996 | 67.27 + 0.03 m | 30 m |
+
+Inside a footprint `height_at()` is the venue floor and `line_of_sight()`
+runs over it; in the margin the terrain blends back with the clients'
+smoothstep. The numbers are a copy of what `OranParkMap.venue_pads()`
+derives from the 513² height tiles (which the server does not have); a map
+data directory may override them with `server/venue_pads.json`
+(`{"pads": [{"id", "rect": [x, z, size_x, size_z], "y", "margin", "lift"}]}`).
+`tests/world_server_collision_test` checks the copy against the client's own
+pads whenever the full map data is installed (600 random points: 0.000 m).
+
+**Tick scheduling.** Three rules keep the worst server tick down with riders
+spread over the map (each has its own 126 NPCs; nothing is shared):
+
+* *Split NPC tick* (`ServerCore.npc_split`, used when the in-process world
+  runs at `tick_hz` ≥ 2 × `npc_hz`): the agents with an even id step and are
+  sent on the NPC tick, the odd ones on the following server tick
+  (`NpcWorld.tick(dt, now, part)`). Every agent still steps once per NPC
+  tick with the same `dt`; an odd agent's records are simply stamped 16.7 ms
+  later, which the client's jitter buffer absorbs.
+* *The interest pass waits one tick* when it would share a tick with the
+  start of an NPC tick.
+* *One ambient path search per sim tick* (`WorldSim.PATH_SEARCHES_PER_TICK`,
+  `WorldContext.path_searches_left`): a car choosing a destination or a
+  pedestrian planning a stroll that finds the budget used plans on a later
+  tick. Traffic searches are bounded to 1,500 expansions like the
+  pedestrians' (an unreachable goal used to flood the whole graph: 22 ms).
+  Police plan on their own one-per-tick budget.
+
+Also: sleep time of hibernated agents is a clock difference instead of a
+per-tick walk, and the spatial hash rebuild is inlined.
+
 Log events: `world_collision_ready`, `world_collision_missing`, `map_data`.
 There are 21 safehouses in the bundle. There are no protocol changes: NPC
 ids, chunks and records are as on every map, and world coordinates are the
 map's own (±8000 m, y 42-170 m).
 
-**Measured** on the x86 development machine while other test suites were
+**Measured, tick scheduling** (x86 development machine, `ServerCore` with a
+counting transport, 8 riders in 8 bubbles, 996 NPCs awake, 30-40 s after a
+10 s warm-up, before / after interleaved three times while other suites
+were running, load average 10-13 on 16 threads): worst tick 23.2-27.8 ms →
+13.5-17.7 ms, p99 13.2-17.9 → 9.6-12.7 ms, ticks over 12 ms 41-673 → 4-30
+of 1800; the mean is unchanged (4.9-6.7 → 5.0-6.5 ms: the same work, spread
+evenly). With real sockets and eight
+client processes on the same machine (`oran_net_loopback.sh bench`): before,
+on the idle machine (load 1), 4.1 ms average, per-second worst 7.0-14.4 ms;
+after, with the machine busy (load 13), 7.8 ms average, per-second worst
+10.1-19.9 ms, most of them 10-14 ms. **The after-state has not been
+measured on an idle machine** (the before-state at load 11-28 is the
+paragraph below); by the ratio above the worst tick should be 8-9 ms there.
+
+**Measured, earlier** on the x86 development machine while other test suites were
 running (load average 11-28 on 16 threads), `oran_net_loopback.sh bench`,
 8 riders in 8 separate bubbles (70 active chunks, about 1000 NPCs awake):
 tick 9.4 ms average, 67 ms worst (per-second maxima mostly 13-25 ms), 47 %
@@ -1006,16 +1157,90 @@ lower the per-chunk counts in the bundle's `config`.
 Tests: `tests/oran_sim_test.gd`, `tests/oran_net_loopback.sh [bench]`,
 `tests/oran_play_test.tscn`, `tests/server_pack_test.sh`.
 
-## 12f. Not replicated: Spot Builder objects
+## 12f. Spot Builder replication
 
-Placed Spot Builder objects (rails, ledges, ramps a player builds) are
-**local only** in protocol 4. Other players do not see them, the server does
-not know them, and grinds on them cannot set a rail record (the spot id is
-not in the server's table, so `SPOT_RESULT` is rejected as an unknown spot).
-A later version needs: a bounded per-player object list (type from an
-allow-list, transform inside the map bounds, count and rate limits), a
-reliable add / remove message pair with interest filtering, and a server
-rule for whether built rails may hold records.
+Since protocol 5 the pieces players place with the Spot Builder (ramps,
+rails, a ledge: `game/builder/`) are **the server's**: every player on the
+map sees them, they are solid and grindable for everyone, and they are kept
+per map across restarts. Code: `game/server/spot_piece_store.gd`,
+`ServerCore._on_piece_add/_remove`, `NetClient.send_spot_piece_add/_remove`,
+`SpotBuilder` (online half).
+
+**Flow.** A client only *asks*. `SPOT_PIECE_ADD` carries a type (index into
+`NetProtocol.SPOT_PIECE_IDS`, the same nine ids as `SpotCatalog`, checked
+equal by a test) and a transform (global position in cm, unit quaternion).
+The server checks it against its own state and either broadcasts the piece
+to everyone (`SPOT_PIECES`, one row: piece id, owner's player id or 0, type,
+transform) or answers the sender alone with `SPOT_PIECE_REFUSED` and a
+reason. Nothing appears on any client, the placer's included, before the
+server says so. `SPOT_PIECE_REMOVE` names a piece id; only the owner may.
+A joiner, and everybody when a map is loaded, gets the whole table in pages
+of 40 (`SPOT_FULL_BEGIN` / `_END` flags as for `SPOT_RECORDS`; the header
+also carries the two caps, 0 = the server has the builder switched off). The
+table is per map, not per interest bubble: at most 255 × 27 bytes.
+
+**What the server checks** (each with its `SPOT_PIECE_REFUSED` reason):
+
+| Reason | Rule |
+|---|---|
+| `disabled` | `spot_builder=false`, or a cap of 0 |
+| `no_map` | no map is loaded (lobby) |
+| `no_state` * | the server has not accepted a `BIKE_STATE` from this player yet |
+| `bounds` * | (decoder) type on the list, position inside the world, finite unit quaternion, else the packet is *malformed*; (server) where the server holds the terrain height field (§12e) the piece is not more than 3 m under it or 40 m above it |
+| `range` * | within 160 m of the player's last **validated** position (the builder's aim ray is 150 m) |
+| `tilt` * | the piece's up axis within 60° of vertical (the builder aligns to slopes up to that) |
+| `too_close` | no rider (anyone's last validated position, the placer's included) within 4.5 m horizontally: a ramp cannot be dropped into somebody's front wheel |
+| `overlap` | not within 25 cm of another piece's origin |
+| `player_cap` | `spot_pieces_per_player` (16, hard limit 64), counted per player id **and** per LAN address, so a new player id does not reset the share |
+| `map_cap` | `spot_pieces_per_map` (96, hard limit 255). When the map is full the oldest piece of a player who is **not connected** makes room (`SPOT_PIECE_GONE`); if everybody who owns a piece is here, the request is refused |
+| `rate` | one request a second, burst of 6 (add and remove share the bucket; a remove costs half) |
+| `not_owner`, `unknown` | removing a piece that is somebody else's / does not exist |
+
+The reasons marked * cannot come from the unmodified client (it checks them
+before sending) and are counted as **violations** (`rule=spot_piece_<reason>`,
+§8); the others are what an honest builder runs into and are only logged
+(`evt=spot_piece_refused`). The client applies the same rules to tint the
+placement ghost red, but that is a courtesy: the server decides.
+
+**Ownership.** A piece belongs to the player id of the `HELLO` (the 16-byte
+id of §12c; it is an unauthenticated claim, as everything else about a LAN
+peer, §14), and to the LAN address it was placed from where that address is
+not loopback. An anonymous player owns by address. The owner's *player id on
+the wire* (2 bytes in each row) is 0 while the owner is not connected; the
+stored id and address are never sent to other clients.
+
+**Persistence.** `<state_dir>/spots/<map id>.json` (atomic rename, written
+with the other state every `save_interval_s`, on shutdown and when the map is
+unloaded): `{ version, map, next_id, pieces: [{ id, type (string id), owner,
+addr, name, pos, rot, t }] }`. The file is read like a packet: unknown types,
+positions off the map, broken or upside-down rotations, duplicate ids and
+rows of the wrong shape are skipped, at most 255 rows are taken, names are
+sanitised. To clear a map, stop the server and delete its file; to switch
+the feature off, `spot_builder=false` (clients are told with a cap of 0 and
+their builder stays shut).
+
+**Client.** `SpotBuilder` finds the `NetClient` (group `net_client`), shows
+each row as the catalogue's node (`SpotCatalog.build`, collision on the world
+layer, `GrindRail3D` registered like a local piece) and turns place / delete
+into requests. The player's own **offline** pieces are taken out of the
+world while online and are never uploaded; they come back offline. The piece
+panel counts "your pieces / your share (n on the server)".
+
+**Limits, stated plainly.**
+* The server does not simulate bikes and its NPC paths do not know the
+  pieces: traffic and police drive through a ramp placed on a road (on the
+  clients the piece is solid for the local bike only, as every static
+  collider). The 4.5 m clearance and the per-player cap bound how much
+  griefing a piece can do; an operator can switch the builder off.
+* Grinds on built rails cannot set a rail record: their spot ids are not in
+  the server's table (§12b), so `SPOT_RESULT` is refused as an unknown spot.
+* There is no in-game moderation (no "remove anybody's piece" for an
+  operator, no expiry by age): delete the map's file, or let the map cap
+  evict pieces of absent players.
+* Positions are global; the builder assumes the client's floating origin
+  does not move while pieces stand (it does not move in this game today).
+
+Tests: `tests/net_spot_pieces_test.gd`, `tests/net_piece_loopback.sh` (§17).
 
 ## 13. Failure modes
 
@@ -1196,7 +1421,12 @@ What `deploy.sh` does, in order:
    `~/ebike-server/state`, log in `state/server.log`, graceful `stop`.
 7. Prints the root commands. `sudo-install.sh` runs
    `firewall-apply.sh --persist` (own nftables table scoped to the LAN
-   interface and subnet; `--uninstall` removes it) and `install-server.sh`
+   interface and subnet; `--uninstall` removes it; it writes
+   `/etc/nftables.d/ebike.nft` and prints how to load exactly that file at
+   boot with `ebike-firewall.service`, a oneshot unit shipped in `deploy/`
+   and printed by `firewall-apply.sh --print-unit` - never by enabling
+   `nftables.service`, whose `/etc/nftables.conf` normally starts with
+   `flush ruleset` and would wipe the host's other tables) and `install-server.sh`
    (user `ebike`, `/opt/ebike-server`, `/etc/ebike-server/server.cfg`,
    `/var/lib/ebike-server`, `ebike-server.service`).
 
@@ -1270,10 +1500,22 @@ Logs are one logfmt line per event on stdout (`t=… lvl=… evt=… k=v`), e.g.
 `progress_damaged`, `progress_full`,
 `rails_loaded`, `spot_result`, `spot_record`, `spot_rejected`,
 `spot_xp_dropped`,
+`violation`, `violations_summary`, `rate_limited`, `packet_malformed` (§8),
+`spot_pieces_loaded`, `spot_piece_added`, `spot_piece_removed`,
+`spot_piece_refused`, `spot_pieces_evicted`, `spot_pieces_saved` (§12f),
 `stats` (players, NPCs awake/hibernated, active chunks, wire
 bytes/s, tick ms, CPU %, violations, malformed, rate-limited, rejected,
 map, maps_loaded, top_score, spot_results, spot_rejected, spot_records,
-combos, combo_rejected, ledgers, ledger_saves).
+combos, combo_rejected, ledgers, ledger_saves, violation_rules,
+spot_pieces, spot_pieces_refused).
+
+Relay rate keys (§10): `bike_lod_near_m` (120), `bike_lod_far_m` (350),
+`npc_lod_near_m` (150), `npc_lod_far_m` (400), all 0–3000 m, 0 for the near
+distance = off; `npc_far_divisor` (1–6, default 2).
+
+Spot Builder keys (§12f): `spot_builder` (default true),
+`spot_pieces_per_player` (0–64, default 16), `spot_pieces_per_map` (0–255,
+default 96).
 
 Combo / progression keys (§12c, §12d): `combo_purse_cap` (0–1 000 000,
 default 5000), `progression` (default true), `progression_max_players`
@@ -1299,10 +1541,13 @@ a `fixed` server without a map, default none).
 | `tests/net_lobby_test.gd` | `ServerCore`, mock transport, `map_select=first_player`: lobby → picker → select → late joiner → empty server back to the lobby after the grace period; unknown ids, non-pickers, malformed, repeated and flooded `MAP_SELECT`; picker hand-over; `fixed`; mode relay; per-mode lap boards; scoreboard best-only, bounds, rate limit, leavers, resets | 12 cases pass |
 | `tests/net_spot_records_test.gd` | `ServerCore`, mock transport, hand-built `RailCatalog`: valid result accepted and broadcast; best-only on both boards; every rejection reason (unknown spot, distance, duration, speed, XP cap, position, no state) with its bounds; rate limit; Realistic / Arcade apart; paged table on join; persistence round trip and damaged files; protocol 2 refused; `rail_map` / `rail_dir`; catalog dropped with the map; catalog / chunk load cost | 15 cases pass |
 | `tests/net_spot_loopback.sh` | real server + real `NetClient`s with `SpotRecords` over loopback ENet: A sets a record (distance, then combo XP), B gets the banner data (holder A, value, `[SIM]`), B's claim from 1 km away is refused, a separate Arcade record, save, a second server on the same state directory sends the table to late joiners, a protocol-2 client is refused | 26 checks pass |
+| `tests/net_spot_pieces_test.gd` | protocol 5: the five Spot Builder messages (round trips, every truncation, trailing bytes, off-list types, off-map positions, broken quaternions, counts above the page size), `SPOT_PIECE_IDS` == `SpotCatalog.ids()`; `ServerCore` with a mock transport: broadcast, every refusal reason and which of them are violations, caps per player id and per address, map cap with eviction of absent owners, ownership across reconnects, rate limit, paged join table, persistence per map, a hostile piece file, lobby / disabled / agent peers; 40 000 mutated packets, 6000 hostile requests into a live core; `SpotBuilder` + `NetClient` on the client side (solid nodes, rails, requests in global coordinates, refusals, map change, disconnect) | 17 cases pass |
+| `tests/net_piece_loopback.sh` | real server + real clients over loopback ENet: place / refuse (too close, share, range, not owner) / remove, the same table on every client incl. one 1 km away, the range refusal logged as a violation with rule and peer, save on shutdown, restore + ownership on a second server, map-cap eviction, protocol 4 refused | 29 checks pass |
 | `tests/spot_records_client_test.tscn` | client side, no server: `SpotRecords` with a fake grind controller / scorer (what counts, per-mode personal records saved to and reloaded from `user://`, re-binding to a new bike), the online path against real `SPOT_RECORDS` packets (what is sent, when a record counts as taken, unique names, send throttle), `RailKingBanner` state, toast and layout | 12 cases pass |
 | `tests/net_lobby_loopback.sh` | real server + 4 real `NetClient`s over loopback ENet on map `tokyo`: the whole join flow above incl. the scoreboard and the return to the lobby | 19 checks pass |
 | `tests/join_ui_test.tscn` | client side, no server: `JoinFlow` steps, picker rows, map picker / mode picker driven with keyboard and pad events, `ScoreboardModel` sorting / highlight / 8-row truncation, `ScoreboardHud` personal best, handling-mode save, per-mode venue records | 11 cases pass |
 | `tests/net_client_smoke_test.gd` | no server: `LanBrowser` UI lists an injected beacon and ignores a non-LAN one, `NetWorldView` spawns/removes proxies, `RiderRig` attaches to a remote bike and adopts a replicated trick, `VfxDirector` pool targets the nearest remote bike (forced on in headless) | 7 cases pass |
+| `tests/net_remote_visual_test.tscn` (+ `net_remote_visual_shots.sh` for the rendered run) | a fake `NetClient` feeding `NetWorldView`: eight remote riders get real roster bikes; the `look` block paints / fits bars and pegs; a hostile `look` (wrong types, unknown ids, bad colours) is ignored; rider mounts; name tags and the `hud_name_tags` switch; air trick pose; `BF_RAGDOLL` → bail and recover; crash; no ragdoll and no bone posing far away; loadout swap; spec size bound; box fallback. Rendered: screenshots + the frame cost of §7.3 | 12 cases pass |
 | `tests/net_integration.sh` | real server + 4–5 real clients over loopback: handshake, version reject, interest/radar, interpolation error, NPC bubble/hibernation, in-process and agent modes, beacon, graceful shutdown, bandwidth; plus a real non-LAN source address if the machine has one, and `bind_ip=auto` on this multi-homed machine (LAN address answers; loopback and the Tailscale address do not) | 39 checks pass |
 | `tests/net_netns_test.sh` | two network namespaces over veth plus a Tailscale-like link (`tailscale0`, 100.x addresses): directed-broadcast discovery, LAN filter against real public and CGNAT source addresses, `lan-detect.sh`, generated and static nftables rules, own-table and uninstall, unrelated UDP traffic unaffected | 36 checks pass |
 | `tests/net_integration.sh bench` | 8 players + 120 NPCs measurements (§11) | |

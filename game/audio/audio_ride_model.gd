@@ -32,8 +32,22 @@ const L_CHAIN := 7
 const LAYER_COUNT := 8
 const LAYER_NAMES: PackedStringArray = ["motor", "pwm", "regen", "roll_a", "roll_b", "skid", "wind", "chain"]
 
-## Mix level of each layer at full intensity (linear).
-const LEVEL: PackedFloat32Array = [0.50, 0.10, 0.34, 0.42, 0.42, 0.50, 0.60, 0.45]
+## Mix level of each layer at full intensity (linear). Balanced from the
+## loudness table of tools/spectro_summary.py (nobody listened): flat out at
+## 100 km/h the bike sums to about -15 dBFS RMS, so the SFX limiter is only
+## reached by a skid, a siren or a crash on top of that.
+const LEVEL: PackedFloat32Array = [0.50, 0.05, 0.30, 0.32, 0.32, 0.40, 0.50, 0.38]
+## Pitch scale of the motor loops at standstill / at 115 % of the no-load rpm.
+const MOTOR_PITCH_MIN := 0.4
+const MOTOR_PITCH_MAX := 2.2
+## The motor is turned down by up to this much (linear) towards the top of its
+## pitch range: the ear is ~4 dB more sensitive at 2 kHz than at 500 Hz.
+const MOTOR_TOP_TRIM := 0.72
+const PWM_PITCH_MIN := 0.94
+const PWM_PITCH_MAX := 1.108
+## Tyre-roll pitch scale at standstill / at 140 km/h and above.
+const ROLL_PITCH_MIN := 0.7
+const ROLL_PITCH_MAX := 1.35
 ## Gain slew, 1/s (full scale per second), rising / falling.
 const SLEW_UP: PackedFloat32Array = [9.0, 9.0, 7.0, 6.0, 6.0, 14.0, 3.0, 12.0]
 const SLEW_DOWN: PackedFloat32Array = [6.0, 7.0, 6.0, 6.0, 6.0, 9.0, 2.5, 7.0]
@@ -119,24 +133,28 @@ func _init() -> void:
 ## only scaled down for hub motors.
 func set_spec(spec: Dictionary) -> void:
 	var power: Dictionary = spec.get("power", {})
-	var drive := int(power.get("drive", 1))
 	var volts := float(power.get("pack_voltage_nominal", 60.0))
 	var kv := float(power.get("motor_kv", 60.0))
 	gear_ratio = maxf(float(power.get("gear_ratio", 7.6)), 0.1)
 	ref_rpm = maxf(kv * volts, 60.0)
 	peak_kw = maxf(volts * float(power.get("battery_amps_max", 110.0)) / 1000.0, 0.2)
-	if drive == 0:
-		motor_kind = KIND_HUB
-		chain_amount = 0.55
-	else:
-		motor_kind = KIND_HV if volts >= 150.0 else KIND_MID
-		chain_amount = 1.0
+	motor_kind = kind_for_spec(spec)
+	chain_amount = 0.55 if motor_kind == KIND_HUB else 1.0
 	ids[L_MOTOR] = MOTOR_IDS[motor_kind]
+
+
+## KIND_HUB / KIND_MID / KIND_HV for a bike spec (also used for other
+## players' bikes).
+static func kind_for_spec(spec: Dictionary) -> int:
+	var power: Dictionary = spec.get("power", {})
+	if int(power.get("drive", 1)) == 0:
+		return KIND_HUB
+	return KIND_HV if float(power.get("pack_voltage_nominal", 60.0)) >= 150.0 else KIND_MID
 
 
 ## Pitch scale of the motor loop for a motor speed (monotonic in rpm).
 func motor_pitch_for(motor_rpm: float) -> float:
-	return lerpf(0.32, 2.5, pow(clampf(absf(motor_rpm) / ref_rpm, 0.0, 1.15) / 1.15, 0.8))
+	return lerpf(MOTOR_PITCH_MIN, MOTOR_PITCH_MAX, pow(clampf(absf(motor_rpm) / ref_rpm, 0.0, 1.15) / 1.15, 0.8))
 
 
 ## Sliding speed of wheel `i`'s contact patch, m/s (longitudinal spin/lock
@@ -168,12 +186,13 @@ func step(s: VfxBikeState, throttle: float, dt: float) -> void:
 	motor_load = clampf(maxf(power_frac, throttle * 0.55), 0.0, 1.0) if regen <= 0.0 else 0.0
 	var turning := clampf(motor_rpm / (ref_rpm * 0.03), 0.0, 1.0)
 	# A spinning motor is never silent (freewheel whirr), load makes it sing.
-	var motor_amp := (0.10 * sqrt(rpm_norm) + 0.90 * pow(motor_load, 0.7)) * (1.0 - 0.75 * regen)
+	var motor_amp := (0.16 * sqrt(rpm_norm) + 0.84 * pow(motor_load, 0.7)) * (1.0 - 0.75 * regen)
 	motor_amp *= maxf(turning, minf(1.0, throttle * 2.0))
+	motor_amp *= lerpf(1.0, MOTOR_TOP_TRIM, minf(rpm_norm, 1.0))
 	_targets[L_MOTOR] = motor_amp
 	pitches[L_MOTOR] = pitch
 	_targets[L_PWM] = motor_load * (0.35 + 0.65 * (1.0 if motor_kind == KIND_HV else 0.6))
-	pitches[L_PWM] = 0.94 + 0.14 * rpm_norm
+	pitches[L_PWM] = PWM_PITCH_MIN + (PWM_PITCH_MAX - PWM_PITCH_MIN) * rpm_norm / 1.2
 	_targets[L_REGEN] = regen * turning * (0.5 + 0.5 * sqrt(rpm_norm))
 	pitches[L_REGEN] = pitch * 0.9
 
@@ -197,7 +216,7 @@ func step(s: VfxBikeState, throttle: float, dt: float) -> void:
 	var other := L_ROLL_B if _roll_active == L_ROLL_A else L_ROLL_A
 	_targets[_roll_active] = roll_intensity
 	_targets[other] = 0.0
-	var roll_pitch := 0.6 + 0.9 * clampf(speed / 30.0, 0.0, 1.3)
+	var roll_pitch := lerpf(ROLL_PITCH_MIN, ROLL_PITCH_MAX, clampf(speed / 39.0, 0.0, 1.0))
 	pitches[L_ROLL_A] = roll_pitch
 	pitches[L_ROLL_B] = roll_pitch
 

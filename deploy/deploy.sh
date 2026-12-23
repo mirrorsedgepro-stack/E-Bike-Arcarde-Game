@@ -206,7 +206,7 @@ if [[ ${DRY} -eq 0 ]]; then
     for f in ebike-server-run.sh server-ctl.sh lan-detect.sh firewall-apply.sh ufw-ebike.sh install-server.sh; do
         install -m 0755 "${HERE}/${f}" "${STAGE}/deploy/${f}"
     done
-    for f in ebike-server.service server.cfg.example nftables-ebike.nft README.md; do
+    for f in ebike-server.service ebike-firewall.service server.cfg.example nftables-ebike.nft README.md; do
         install -m 0644 "${HERE}/${f}" "${STAGE}/deploy/${f}"
     done
     if [[ ${PROJECT_DIR} -eq 1 ]]; then

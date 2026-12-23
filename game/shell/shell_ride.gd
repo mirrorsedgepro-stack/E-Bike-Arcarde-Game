@@ -7,6 +7,7 @@ extends Node
 ##
 ##   * the pause menu's Garage / Map / Settings rows (RideControls signals)
 ##   * the ride map: minimap + big map on maps with road lines (RideMap)
+##   * the contextual riding hints (RideHints)
 ##   * the HUD toggles of the settings menu (GameSettings.register_ride)
 ##   * play time and "last map" of the active save slot (what Continue starts)
 ##
@@ -18,6 +19,7 @@ const SAVE_EVERY_S := 60.0
 var session: MapSession
 var host: Node
 var ride_map: RideMap
+var hints: RideHints
 
 var _unsaved := 0.0
 var _since_save := 0.0
@@ -34,6 +36,7 @@ static func attach(p_session: MapSession, p_host: Node) -> ShellRide:
 
 func _ready() -> void:
 	process_mode = Node.PROCESS_MODE_PAUSABLE       # play time does not run in the pause menu
+	add_to_group(&"shell_ride")
 	var controls := host.get(&"ride_controls") as RideControls
 	var garage_menu: Variant = host.get(&"garage_menu")
 	var living: Variant = host.get(&"living")
@@ -52,6 +55,12 @@ func _ready() -> void:
 		controls.map_requested.connect(func() -> void:
 			if ride_map != null:
 				ride_map.set_big_open(true))
+	if session.bike != null:
+		hints = RideHints.new()
+		hints.name = "RideHints"
+		host.add_child(hints)
+		hints.setup(session.bike, host.get(&"handling") as HandlingControl)
+		host.set_meta(&"ride_hints", hints)
 	var settings := get_node_or_null(^"/root/GameSettings")
 	if settings != null:
 		settings.call(&"register_ride", host)

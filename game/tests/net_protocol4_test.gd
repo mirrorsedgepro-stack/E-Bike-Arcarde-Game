@@ -135,7 +135,7 @@ func _initialize() -> void:
 
 func _test_wire() -> void:
 	t.begin("protocol 4 sizes: state packet, relay record, batch under the MTU budget")
-	t.eq(P.PROTOCOL_VERSION, 4, "version")
+	t.eq(P.PROTOCOL_VERSION, 5, "version")
 	var snap := NetBikeSnapshot.new()
 	var buf := PackedByteArray()
 	NetCodec.encode_bike_state(buf, snap)

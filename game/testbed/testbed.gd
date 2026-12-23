@@ -155,6 +155,7 @@ func _ready() -> void:
 	handling.setup(bike, scorer, hud)
 	garage_menu.handling = handling
 	GrindKit.attach(bike, "testbed", _world, stunt_layer)   # rails, grinds, spot records
+	EventDirector.attach(self, &"testbed", bike, {"scorer": scorer, "rider_input": rider_input, "world": _world})   # docs/EVENTS.md
 
 	# Physics-driven effects; the director finds the bike through the
 	# "player_bike" group on its own.
@@ -169,11 +170,13 @@ func _ready() -> void:
 		var feedback: Node = ClassDB.instantiate(&"EBikeFeedback")
 		feedback.name = "Feedback"
 		add_child(feedback)
+		feedback.add_child(HapticsGate.new())   # pad stays still unless a player is using it (res://feedback/haptics_gate.gd)
 		# Landing verdict, grind and rail-kink haptics (res://feedback/feel_events.gd).
 		var feel := FeelEvents.new()
 		feel.name = "FeelEvents"
 		add_child(feel)
 	hud.vfx = vfx
+	GameAudio.install(self)   # sound director (res://audio); null and silent when headless
 	_apply_dirt_materials()
 	_top_up_charge()
 	# Pause menu, controls screen, drone camera, Spot Builder, prompts (last: its _input runs first).
@@ -228,12 +231,15 @@ func _refit_bike() -> void:
 	reset_bike(_upright_here())
 
 
-## Swap the placeholder bike's plain materials for the mud/dust accumulation
-## shader (same tint), so off-road riding visibly coats the bike. The visuals
-## are rebuilt with the bike, so this runs after every rebuild.
+## Mud and dust on the bike. The real bike visual (ProceduralBikeVisual) and
+## the rider carry the dirt parameters in their own shaders and VfxDirector
+## registers them by itself (get_dirt_meshes), on every map. Only when the
+## placeholder boxes are what is drawn (BikeVisuals switched off) are their
+## plain materials swapped for the accumulation shader here; the visuals are
+## rebuilt with the bike, so this runs after every rebuild.
 func _apply_dirt_materials() -> void:
 	var visual := bike.get_node_or_null(^"Visual")
-	if visual == null:
+	if visual == null or BikeVisuals.current(bike) != null:
 		return
 	for node: Node in visual.find_children("*", "MeshInstance3D", true, false):
 		var mesh := node as MeshInstance3D
@@ -584,7 +590,12 @@ func _physics_process(delta: float) -> void:
 		_foam_time = 0.0
 		_foam_crash_detection = bike.crash_detection
 		bike.crash_detection = false
-		_foam_drop_flight()
+		# A stunt session (EventDirector) sets the pit's `scores` meta: the
+		# flight then counts, graded as a sketchy landing.
+		if scorer != null and bool(_foam_area.get_meta(&"scores", false)):
+			scorer.catch_flight(true)
+		else:
+			_foam_drop_flight()
 		hud.message = "FOAM PIT"
 	_foam_time += delta
 	if inside:
@@ -619,10 +630,7 @@ func is_in_foam_pit() -> bool:
 func _foam_drop_flight() -> void:
 	if scorer == null:
 		return
-	scorer.detector.reset()
-	var held: Variant = scorer.get(&"_flight")
-	if held is Array:
-		(held as Array).clear()
+	scorer.catch_flight(false)
 
 
 # --------------------------------------------------------------- builders ---

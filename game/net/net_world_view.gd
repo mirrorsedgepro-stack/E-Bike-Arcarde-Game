@@ -42,6 +42,11 @@ const NPC_STALE_MS := 4500.0
 @export var name_tag_full_m := 45.0        ## fully opaque up to here
 @export var name_tag_end_m := 70.0         ## gone from here on
 @export var name_tag_height := 2.15        ## m above the bike origin
+## A remote rider is thrown off as a ragdoll only this close to the camera and
+## only over loaded ground (a streamed chunk without collision would let the
+## body fall for ever); further away the rider stays on the fallen bike.
+@export var ragdoll_distance := 120.0
+@export_flags_3d_physics var ground_mask := 1
 
 var client: NetClient
 ## What drives the view: `client`, or a loopback source (see class comment).
@@ -65,6 +70,10 @@ var _rider_trick: Dictionary = {}      ## id -> last requested trick
 var _tags: Dictionary = {}             ## id -> Label3D
 var _tag_timer := 0.0
 var _tags_on := true
+var _lod_timer := 0.0
+var _ground_tick := 0
+var _ground_ray: PhysicsRayQueryParameters3D
+var _rag_ok: Dictionary = {}           ## id -> may this rider ragdoll here (ground under the bike, near the camera)
 
 
 func _ready() -> void:
@@ -160,6 +169,10 @@ func _process(delta: float) -> void:
 		_stale_timer = 0.5
 		_drop_stale(now)
 	frame_advanced.emit(delta)
+	_lod_timer -= delta
+	if _lod_timer <= 0.0:
+		_lod_timer = 0.5
+		_update_lod()
 	if not _tags.is_empty():
 		_tag_timer -= delta
 		if _tag_timer <= 0.0:
@@ -184,8 +197,7 @@ func _on_bike_snapshot(id: int, snap: NetBikeSnapshot) -> void:
 		var entry: Dictionary = client.roster.get(id, {})
 		p.player_name = str(entry.get("name", ""))
 		var sp: Variant = entry.get("spec")
-		if typeof(sp) == TYPE_DICTIONARY and not (sp as Dictionary).is_empty():
-			p.set_spec(sp)
+		p.set_loadout(str(entry.get("bike_id", "")), sp if typeof(sp) == TYPE_DICTIONARY else {})
 		add_child(p)
 		bikes[id] = p
 		far_players.erase(id)
@@ -219,13 +231,14 @@ func _on_entities_left(ids: PackedInt32Array) -> void:
 		_remove(id)
 
 
-func _on_player_loadout(id: int, _bike_id: String, spec: Dictionary) -> void:
+func _on_player_loadout(id: int, bike_id: String, spec: Dictionary) -> void:
 	var p: RemoteBikeProxy = bikes.get(id)
-	if p != null and not spec.is_empty():
-		p.set_spec(spec)
+	if p != null and (not spec.is_empty() or bike_id != p.bike_id):
+		p.set_loadout(bike_id, spec if not spec.is_empty() else p.spec)
 		var rig: Node = _riders.get(id)
 		if rig != null and rig.has_method(&"rebuild_mounts"):
 			rig.call(&"rebuild_mounts")
+		p.push_rider_mounts()
 
 
 func _on_radar(ids: PackedInt32Array, blips: PackedVector3Array, info: PackedInt32Array) -> void:
@@ -255,6 +268,7 @@ func _remove(id: int) -> void:
 		bikes.erase(id)
 		_tags.erase(id)
 		_riders.erase(id)
+		_rag_ok.erase(id)
 		_rider_trick.erase(id)
 	else:
 		node = npcs.get(id)
@@ -282,6 +296,13 @@ func _attach_rider(p: RemoteBikeProxy) -> void:
 	if not (rig is Node3D):
 		return
 	(rig as Node3D).name = "RiderRig"
+	# The owner's flags end a ragdoll (_drive_riders), not the rig's own timer:
+	# otherwise it would re-seat while the owner still lies on the road.
+	if &"auto_recover" in rig:
+		rig.set(&"auto_recover", false)
+	# World only: nothing (the local bike least of all) collides with a remote body.
+	if &"ragdoll_layer" in rig:
+		rig.set(&"ragdoll_layer", 0)
 	p.add_child(rig)
 	# The local player's rig owns the "player_rider" group (stunt scorer, HUD).
 	if (rig as Node).is_in_group(&"player_rider"):
@@ -289,6 +310,9 @@ func _attach_rider(p: RemoteBikeProxy) -> void:
 	if (rig as Node).has_method(&"bind_bike"):
 		(rig as Node).call(&"bind_bike", p)
 	p.visual.set_rider_placeholder_visible(false)
+	p.push_rider_mounts()
+	# The rig recovers by itself when the owner's bike is reset; a bail without
+	# a bike crash is ended by the owner's BF_RAGDOLL flag (see _drive_riders).
 	_riders[p.entity_id] = rig
 
 
@@ -299,6 +323,7 @@ func _drive_riders() -> void:
 		if p == null or not is_instance_valid(rig):
 			continue
 		if rig.has_method(&"apply_remote_state"):
+			_drive_ragdoll(id, rig, p)
 			rig.call(&"apply_remote_state", p.get_remote_state())
 			continue
 		var want: StringName = p.trick if (p.trick_phase == 1 or p.trick_phase == 2) else &""
@@ -311,6 +336,62 @@ func _drive_riders() -> void:
 				rig.call(&"request_trick", want, p.trick_mirror)
 		if rig.has_method(&"set_manual_leg_out"):
 			rig.call(&"set_manual_leg_out", p.rider_leg_out if absf(p.rider_leg_out) > 0.05 else 0.0)
+
+
+# The replicated ragdoll: BF_RAGDOLL says the owner's rider is off the bike
+# (crash, bad trick landing, hit by a car), BF_CRASHED that the bike is down.
+# The body itself is simulated here from the pose and velocity at that moment
+# (17 bones of ragdoll state at 60 Hz would cost more than the bike); it ends
+# when the owner is back on the bike.
+func _drive_ragdoll(id: int, rig: Node, p: RemoteBikeProxy) -> void:
+	if not rig.has_method(&"is_ragdolled"):
+		return
+	var allowed: bool = _rag_ok.get(id, false)
+	if &"ragdoll_enabled" in rig and rig.get(&"ragdoll_enabled") != allowed:
+		rig.set(&"ragdoll_enabled", allowed)
+	var down := (p.flags & (P.BF_RAGDOLL | P.BF_CRASHED)) != 0
+	var ragdolled: bool = rig.call(&"is_ragdolled")
+	if ragdolled:
+		if not down or p.buffer.out_snapped:
+			rig.call(&"recover")
+	elif allowed and p.visible and (p.flags & P.BF_RAGDOLL) != 0 and rig.has_method(&"bail"):
+		# A bike crash reaches the rig through the telemetry; this is the bail
+		# the bike did not cause.
+		rig.call(&"bail", &"crash" if (p.flags & P.BF_CRASHED) != 0 else &"remote")
+
+
+# Twice a second: how far every remote bike is from the camera (bone posing
+# LOD) and whether its rider may ragdoll there.
+func _update_lod() -> void:
+	var cam := get_viewport().get_camera_3d() if is_inside_tree() and get_viewport() != null else null
+	for id: int in bikes:
+		var p: RemoteBikeProxy = bikes[id]
+		var d := cam.global_position.distance_to(p.global_position) if cam != null else 0.0
+		p.set_view_distance(d)
+
+
+func _physics_process(_delta: float) -> void:
+	if _riders.is_empty():
+		return
+	_ground_tick += 1
+	if _ground_tick % 30 != 0:
+		return
+	var space := get_world_3d().direct_space_state if get_world_3d() != null else null
+	if _ground_ray == null:
+		_ground_ray = PhysicsRayQueryParameters3D.new()
+		_ground_ray.collision_mask = ground_mask
+	for id: int in _riders:
+		var p: RemoteBikeProxy = bikes.get(id)
+		if p == null or not p.visible or space == null:
+			_rag_ok[id] = false
+			continue
+		if p.view_distance > ragdoll_distance:
+			_rag_ok[id] = false
+			continue
+		var pos := p.global_position
+		_ground_ray.from = pos + Vector3(0.0, 1.0, 0.0)
+		_ground_ray.to = pos - Vector3(0.0, 30.0, 0.0)
+		_rag_ok[id] = not space.intersect_ray(_ground_ray).is_empty()
 
 
 # The nearest `max_vfx_directors` remote bikes each get a VfxDirector.

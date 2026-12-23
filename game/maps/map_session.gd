@@ -118,6 +118,7 @@ func _assemble_player() -> void:
 		feedback = ClassDB.instantiate(&"EBikeFeedback")
 		feedback.name = "Feedback"
 		add_child(feedback)
+		feedback.add_child(HapticsGate.new())   # pad stays still unless a player is using it (res://feedback/haptics_gate.gd)
 		# Landing verdict, grind and rail-kink haptics (res://feedback/feel_events.gd).
 		var feel := FeelEvents.new()
 		feel.name = "FeelEvents"

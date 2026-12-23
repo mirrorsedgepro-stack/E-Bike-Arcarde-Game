@@ -66,7 +66,9 @@ for arg in "$@"; do
     esac
 done
 
-say() { echo "==> $*"; }
+# Every step line carries the time since the start, so a log shows where it went.
+T0="$(date +%s.%N)"
+say() { printf '==> [%6.1f s] %s\n' "$(awk -v a="${T0}" -v b="$(date +%s.%N)" 'BEGIN { print b - a }')" "$*"; }
 die() { echo "package: $*" >&2; exit 1; }
 
 # ---- prerequisites ----------------------------------------------------------
@@ -160,7 +162,10 @@ cat >"${STAGE}/game/build_info.json" <<EOF
 {"version": "${VERSION}", "commit": "${COMMIT}", "dirty": ${DIRTY}, "date": "${BUILD_DATE}", "flavour": "${FLAVOUR}"}
 EOF
 
-mkdir -p "${OUT}.tmp"
+# The build is assembled in NAME.tmp and renamed at the end; a failed run
+# must not leave that half-made folder among the finished packages.
+cleanup_tmp() { rm -rf "${OUT}.tmp"; }
+trap cleanup_tmp EXIT
 rm -rf "${OUT}.tmp"; mkdir -p "${OUT}.tmp"
 sed -e "s|@EXPORT_PATH@|${OUT}.tmp/${APP}.x86_64|" -e "s|@TEMPLATE_RELEASE@|${TEMPLATE}|" \
     "${ROOT}/scripts/export_presets.client.cfg" >"${STAGE}/game/export_presets.cfg"
@@ -207,6 +212,7 @@ rm -f "${OUT}.tmp"/libebike.linux.template_debug.*.so
 # an exported build falls back to plain files relative to the working
 # directory, so they ship loose next to the binary (the launcher cds there).
 if [[ ${WITH_USER} -eq 1 ]]; then
+    say "copying raw map tiles (.gdignore folders) next to the binary"
     while IFS= read -r -d '' marker; do
         rel="$(dirname "${marker#"${STAGE}/game/"}")"
         mkdir -p "${OUT}.tmp/$(dirname "${rel}")"
@@ -215,6 +221,7 @@ if [[ ${WITH_USER} -eq 1 ]]; then
 fi
 
 # ---- launcher, icon, licences -----------------------------------------------
+say "writing the launcher, icon and licence texts"
 cat >"${OUT}.tmp/${APP}.sh" <<EOF
 #!/usr/bin/env bash
 # Starts the game from wherever this folder is.

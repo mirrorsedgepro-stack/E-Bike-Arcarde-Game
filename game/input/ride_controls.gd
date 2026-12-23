@@ -32,7 +32,7 @@ const BLOCKED: Array[StringName] = [
 const RIDE_PROMPTS := [
 	[&"throttle", "Throttle"], [&"front_brake", "Front brake"], [&"rear_brake", "Rear brake"],
 	[&"body_back", "Wheelie"], [&"crouch", "Hop"], [&"stunt_modifier", "Stunt"],
-	[&"camera_cycle", "Camera"], [&"spot_builder", "Builder"], [&"pause", "Pause"],
+	[&"power_map_up", "Power map"], [&"camera_cycle", "Camera"], [&"pause", "Pause, help"],
 ]
 const BUILDER_PROMPTS := [
 	[&"builder_place", "Place"], [&"builder_delete", "Delete"], [&"builder_rotate_right", "Rotate"],
@@ -51,6 +51,7 @@ var is_online: Callable
 var pause_menu: PauseMenu
 var controls_menu: ControlsMenu
 var settings_menu: SettingsScreen
+var help_screen: HelpScreen
 var builder: SpotBuilder
 var prompts: InputPromptBar
 ## Seconds the riding prompts stay up after the scene starts / the device changes.
@@ -107,6 +108,7 @@ func setup(p_bike: Node3D, p_input: RiderInput, p_camera: ChaseCamera, world: No
 	pause_menu.controls_requested.connect(_open_controls)
 	pause_menu.handling_toggled.connect(_toggle_handling)
 	pause_menu.settings_requested.connect(_open_settings)
+	pause_menu.help_requested.connect(open_help)
 	pause_menu.garage_requested.connect(func() -> void:
 		resume()
 		garage_requested.emit())
@@ -114,7 +116,7 @@ func setup(p_bike: Node3D, p_input: RiderInput, p_camera: ChaseCamera, world: No
 		resume()
 		map_requested.emit())
 	pause_menu.quit_to_menu.connect(_quit_to_menu)
-	pause_menu.quit_to_desktop.connect(func() -> void: get_tree().quit())
+	pause_menu.quit_to_desktop.connect(func() -> void: Shell.quit_game(get_tree()))
 	controls_menu = ControlsMenu.new()
 	controls_menu.name = "ControlsMenu"
 	add_child(controls_menu)
@@ -123,6 +125,8 @@ func setup(p_bike: Node3D, p_input: RiderInput, p_camera: ChaseCamera, world: No
 			pause_menu.set_covered(false))
 	settings_menu = SettingsScreen.in_layer(self)
 	settings_menu.closed.connect(func() -> void: pause_menu.set_covered(false))
+	help_screen = HelpScreen.in_layer(self)
+	help_screen.closed.connect(func() -> void: pause_menu.set_covered(false))
 	settings_menu.controls_requested.connect(func() -> void:
 		settings_menu.cover_with(controls_menu)
 		controls_menu.open())
@@ -218,6 +222,8 @@ func resume() -> void:
 		controls_menu.close()
 	if settings_menu != null and settings_menu.is_open():
 		settings_menu.close()
+	if help_screen != null and help_screen.is_open():
+		help_screen.close()
 	pause_menu.close()
 	_leave_mode()
 
@@ -278,6 +284,20 @@ func _open_controls() -> void:
 	controls_menu.open()
 
 
+## The "How to ride" screen over the pause menu (pauses first when riding).
+## `page_id`: a HelpContent page ("power", "grind", ...), "" = where it was.
+func open_help(page_id := "") -> void:
+	if mode == RIDE:
+		open_pause()
+	if mode != PAUSED:
+		return
+	pause_menu.set_covered(true)
+	if page_id.is_empty():
+		help_screen.open()
+	else:
+		help_screen.open_page(page_id)
+
+
 func _open_settings() -> void:
 	pause_menu.set_covered(true)
 	settings_menu.open()
@@ -298,7 +318,8 @@ func _quit_to_menu() -> void:
 ## True while a screen this node does not own has the pointer (garage, LAN
 ## browser, pickers): their Esc is theirs.
 func _foreign_menu_open() -> bool:
-	if pause_menu.is_open() or controls_menu.is_open() or (settings_menu != null and settings_menu.is_open()):
+	if pause_menu.is_open() or controls_menu.is_open() or (settings_menu != null and settings_menu.is_open()) \
+			or (help_screen != null and help_screen.is_open()):
 		return false
 	var mouse := MouseCapture.instance()
 	return mouse != null and mouse.menu_open()

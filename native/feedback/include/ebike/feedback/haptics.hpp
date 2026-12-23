@@ -73,6 +73,8 @@ struct HapticsConfig {
     float rumble_gain = 1.0f;       // scales low/high/trigger rumble
     float trigger_gain = 1.0f;      // scales adaptive-trigger strength
     float texture_gain = 1.0f;      // scales surface texture only
+    float hum_gain = 1.0f;          // scales the continuous motor hum only
+    float ambient_floor = 0.0f;     // subtracted from texture + hum, so faint constant buzz is silence
     // Thresholds
     double wheelspin_slip = 0.15;   // rear slip_ratio where the R2 buzz starts
     double wheelspin_slip_full = 0.80;

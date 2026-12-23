@@ -583,7 +583,7 @@ func _test_map_mode_board() -> void:
 
 func _test_spot_records() -> void:
 	t.begin("SPOT_RESULT round trip, quantisation, strict id / length / mode")
-	t.eq(P.PROTOCOL_VERSION, 4, "protocol version")
+	t.eq(P.PROTOCOL_VERSION, 5, "protocol version")
 	var pkt := NetMessages.encode_spot_result("oran_podium_kink_01", 42.537, 12400, 3.2504, 11.23, 14.87, P.MODE_ARCADE)
 	t.eq(pkt.size(), 20 + 19, "size = 20 + id")
 	t.eq([pkt[0], pkt[1]], [P.PROTOCOL_VERSION, P.MSG_SPOT_RESULT], "header")

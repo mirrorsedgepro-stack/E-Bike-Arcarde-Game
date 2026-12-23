@@ -1,0 +1,36 @@
+[gd_resource type="Resource" script_class="EventDef" format=3]
+
+[ext_resource type="Script" path="res://events/event_def.gd" id="1_3ftlp"]
+
+[resource]
+script = ExtResource("1_3ftlp")
+id = &"oran_pump_laps"
+title = "Pump Track: Three Laps"
+description = "Three laps of the pump track loop from a standing start."
+map_id = &"oran_park"
+order = 10
+marker_from_spawn = Vector3(-9, 0, 2)
+venue_id = &"pump_track"
+layout_id = &"main"
+laps = 3
+route = PackedVector3Array()
+medals = PackedFloat32Array(86.4, 96.2, 111.4)
+medals_by_tier = {
+1: PackedFloat32Array(94.9, 105.7, 122.3),
+2: PackedFloat32Array(86.4, 96.2, 111.4),
+3: PackedFloat32Array(85.1, 94.8, 109.7),
+4: PackedFloat32Array(84.5, 94.1, 108.9)
+}
+cash = PackedInt32Array(500, 210, 80)
+xp = PackedInt32Array(800, 350, 140)
+discipline = &"mx_air"
+reference = {
+"factors": [0.97, 1.08, 1.25],
+"notes": "",
+"rider": "EventPilot",
+"route_m": 0.0,
+"t1": 97.78,
+"t2": 89.06,
+"t3": 87.71000000000001,
+"t4": 87.07000000000001
+}

@@ -4,9 +4,36 @@ An electric-bike / e-moto riding simulator for Linux mini PCs (developed on a
 Ryzen 7 7735HS with Radeon 680M, Arch / CachyOS). An engine-independent C++20
 two-wheel physics core drives a Godot 4.8 game through a thin GDExtension.
 
-This repository is at **Phase 1**: physics core, Godot binding, and a playable
-physics testbed. Design, budgets and the roadmap are in
-[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+What is in it:
+
+- **Riding**: a simulated e-bike (battery, controller, motor heat, suspension,
+  tyres on ten surface types) with two handling modes, Realistic and Arcade;
+  wheelies, jumps, air tricks, grinds, crashes with a ragdoll rider.
+- **Maps**: Tokyo streets and a 1:1 Oran Park with a pump track, a race circuit
+  and a motocross track, both with traffic, pedestrians and police; a physics
+  testbed that needs no downloaded data.
+- **A game around it**: main menu, three save slots, tutorial, cash and XP,
+  a garage with bikes, parts and wraps, events with medals, a Spot Builder.
+- **LAN multiplayer** against a headless dedicated server (UDP 42421, private
+  networks only): shared traffic and police, best-combo board, spot records.
+- Keyboard + mouse and controllers; a packaged standalone build; about 80
+  automated suites and CI.
+
+How to play: [docs/PLAYING.md](docs/PLAYING.md). What is known not to work:
+[docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md). Design and budgets:
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). The map models and map data are
+not in the repository ([docs/ASSETS.md](docs/ASSETS.md),
+[docs/USER_MODELS.md](docs/USER_MODELS.md)); without them only the testbed loads.
+
+| Topic | Document |
+|---|---|
+| Playing, modes, garage, LAN | [docs/PLAYING.md](docs/PLAYING.md) |
+| Controls and remapping | [docs/CONTROLS.md](docs/CONTROLS.md) |
+| Menus, saves, settings | [docs/SHELL.md](docs/SHELL.md) |
+| Packaging, tests, CI | [docs/PACKAGING.md](docs/PACKAGING.md) |
+| Performance and quality presets | [docs/PERFORMANCE.md](docs/PERFORMANCE.md) |
+| Network protocol and server | [docs/NETWORK.md](docs/NETWORK.md), `deploy/README.md` |
+| Known issues | [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md) |
 
 ## Quick start (Arch Linux / CachyOS)
 
@@ -20,6 +47,8 @@ scripts/build.sh
 
 # 3. Ride
 godot --path game            # opens the main menu (docs/SHELL.md); or: tools/godot --path game
+godot --path game -- --map=tokyo            # straight onto a map (testbed, tokyo, oran_park)
+godot --path game -- --join=192.168.1.20    # and join a LAN server (docs/PLAYING.md)
 ```
 
 `scripts/build.sh` fetches godot-cpp on the first run (needs network), builds
@@ -64,10 +93,17 @@ is used when present (`GODOT=/path/to/godot` overrides both).
 ### Tests
 
 - `scripts/test_all.sh` — every automated suite (native ctest, python unit
-  tests, shellcheck and about 55 headless Godot suites) in parallel with a
+  tests, shellcheck and about 80 headless Godot suites) in parallel with a
   summary table; `--ci` is the subset CI runs (no git-ignored assets, no GPU),
   `--list` shows the plan. Suites are listed in `scripts/tests.manifest`.
   Details, CI and packaging: [docs/PACKAGING.md](docs/PACKAGING.md).
+- `game/tests/e2e_play.sh <map> <kbm|pad> <realistic|arcade>` — a whole play
+  session driven by input events (menu, ride, stunts, police, garage, save,
+  relaunch) with screenshots; `game/tests/e2e_lan.sh` does the same for a
+  server and three clients; `game/tests/soak_test.sh` runs the long rides.
+  Rendered runs use a private virtual compositor, never the desktop.
+- `scripts/record_demo.sh` — records the 30 s demo video to
+  `build/demo/ebike_demo.mp4` without opening a window.
 - `ctest --test-dir build/template_release` — native core and feedback tests.
 - `scripts/test_headless.sh` — the quick core set: loads the testbed without a
   display, rides 20 simulated seconds on scripted inputs and checks the binding
@@ -89,7 +125,10 @@ build/dist/ebike-sim-*/install-desktop.sh --desktop      # menu entry and deskto
 ```
 
 `package.sh` prints the command to fetch the Godot export templates when they
-are missing (`scripts/fetch_export_templates.sh`, no sudo). See
+are missing (`scripts/fetch_export_templates.sh`, no sudo). The result is a
+folder that runs on its own (`./ebike-sim.sh`); `scripts/test_packaging.sh`
+checks it. `scripts/desktop-shortcut.sh final` installs the newest private
+package under `~/Games/ebike-sim/final` with one desktop entry. See
 [docs/PACKAGING.md](docs/PACKAGING.md).
 
 ## Controls

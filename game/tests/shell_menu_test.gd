@@ -155,10 +155,13 @@ func _run() -> void:
 	await _test_map_select()
 	await _test_settings()
 	await _test_slots()
+	await _test_events()
+	await _test_help()
 	await _test_garage_and_browser()
 	await _test_pause_rows()
 	await _test_loading_shot()
 	await _test_continue_and_launch()
+	await _test_event_launch()
 	await _test_venue_keys()
 	for map_id: String in _ride_map.split(",", false):
 		await _ride_shots(map_id)
@@ -191,17 +194,25 @@ func _test_home() -> void:
 	var home := _menu.home
 	_check(home.is_open(), "home screen is open")
 	_check(_menu.bike != null and _menu.camera != null and _menu.camera.current, "turntable: bike and camera")
-	_check(home.buttons.size() == 7, "seven rows (%d)" % home.buttons.size())
+	_check(home.buttons.size() == 9, "nine rows (%d)" % home.buttons.size())
+	_check(home.buttons.has("events") and home.buttons.has("help"), "Events and Help rows")
+	var version_shown := false
+	for l: Node in home.find_children("*", "Label", true, false):
+		if (l as Label).text == BuildInfo.version_string():
+			version_shown = true
+	_check(version_shown and not BuildInfo.version_string().is_empty(), "the menu shows BuildInfo.version_string() ('%s')" % BuildInfo.version_string())
+	var moves := int(ShellTheme.sound_counts.get(&"move", 0))
 	_check((home.buttons["continue"] as Button).disabled, "Continue is greyed without a save")
 	_check(home.focused_id() == "play", "focus starts on Play without a save (%s)" % home.focused_id())
 	var mouse := MouseCapture.instance()
 	_check(mouse != null and mouse.menu_open() and mouse.evaluate() == MouseCapture.VISIBLE, "the pointer is free in the menu")
 	await _action(&"ui_down")
-	_check(home.focused_id() == "multiplayer", "ui_down -> Multiplayer (%s)" % home.focused_id())
+	_check(home.focused_id() == "events", "ui_down -> Events (%s)" % home.focused_id())
+	_check(int(ShellTheme.sound_counts.get(&"move", 0)) == moves + 1, "moving the focus asks for the 'move' sound once (%d -> %d)" % [moves, int(ShellTheme.sound_counts.get(&"move", 0))])
 	await _joy(JOY_BUTTON_DPAD_DOWN)
-	_check(home.focused_id() == "garage", "D-pad down -> Garage (%s)" % home.focused_id())
+	_check(home.focused_id() == "multiplayer", "D-pad down -> Multiplayer (%s)" % home.focused_id())
 	await _key(KEY_DOWN)
-	_check(home.focused_id() == "settings", "arrow down -> Settings (%s)" % home.focused_id())
+	_check(home.focused_id() == "garage", "arrow down -> Garage (%s)" % home.focused_id())
 	await _action(&"ui_up")
 	await _action(&"ui_up")
 	await _action(&"ui_up")
@@ -210,8 +221,10 @@ func _test_home() -> void:
 	_check(home.focused_id() == "quit", "up from the first live row wraps to Quit, skipping the greyed Continue (%s)" % home.focused_id())
 	await _action(&"ui_down")
 	_check(home.focused_id() == "play", "and wraps back (%s)" % home.focused_id())
+	var denies := int(ShellTheme.sound_counts.get(&"deny", 0))
 	await _joy(JOY_BUTTON_B)
 	_check(home.is_open() and home.focused_id() == "play", "B does nothing on the home screen")
+	_check(int(ShellTheme.sound_counts.get(&"deny", 0)) == denies + 1, "...but the 'deny' sound")
 	await _shot("01_main_menu")
 
 
@@ -230,7 +243,7 @@ func _test_first_run() -> void:
 	await _joy(JOY_BUTTON_A)
 	_check(fr.page == 1 and _gs.handling() == HandlingMode.ARCADE, "A chooses Arcade and shows the primer (page %d, mode %d)" % [fr.page, _gs.handling()])
 	_check(str(_save.get_section("settings").get("handling", "")) == "arcade", "the choice is stored in the save slot")
-	_check(fr.focused() == fr._start, "Start has the focus on the primer")
+	_check(fr.focused() == fr._start, "'Ride the tutorial' has the focus on the primer")
 	await _shot("03_first_run_controls_kbm")
 	var mgr := root.get_node(^"/root/InputDeviceManager")
 	mgr.set_device(mgr.PAD_LETTERS)
@@ -240,9 +253,23 @@ func _test_first_run() -> void:
 	_check(fr.page == 0 and fr.focused() == fr._mode_buttons[HandlingMode.ARCADE], "Esc on the primer goes back to the handling page")
 	await _key(KEY_ENTER)
 	_check(fr.page == 1, "Enter confirms again")
+	# The tutorial button: the flow ends and asks for the tutorial (not launched in this test).
+	var asked := [0]
+	fr.tutorial_requested.disconnect(_menu.start_tutorial)
+	fr.tutorial_requested.connect(func() -> void: asked[0] += 1)
 	await _key(KEY_ENTER)
 	await _frames(2)
-	_check(not fr.is_open() and bool(_gs.get_value("first_run_done")), "Start closes the flow and remembers it")
+	_check(not fr.is_open() and bool(_gs.get_value("first_run_done")) and asked[0] == 1, "'Ride the tutorial' closes the flow, remembers it and asks for the tutorial (%d)" % asked[0])
+	_gs.set_value("first_run_done", false)
+	_menu._open_first_run()
+	await _frames(3)
+	await _key(KEY_ENTER)                       # handling page
+	await _action(&"ui_down")
+	_check(fr.focused() == fr._skip, "down -> Skip to the menu")
+	await _key(KEY_ENTER)
+	await _frames(2)
+	_check(not fr.is_open() and bool(_gs.get_value("first_run_done")) and asked[0] == 1, "Skip closes the flow without the tutorial")
+	_check(not bool(_gs.get_value("tutorial_done")), "...and the tutorial is not marked done")
 	_check(not _menu.home.covered and _menu.home.focused_id() == "play", "home is back with its focus (%s)" % _menu.home.focused_id())
 
 
@@ -342,6 +369,7 @@ func _test_settings() -> void:
 	_check(st.is_open() and st.tab == 0, "A on Settings opens the Graphics tab")
 	_check(st.focused() == st.options["quality"], "focus on the quality preset")
 	_check((st.options["quality"] as ShellOption).value_text() == "Mini PC", "quality shows Mini PC")
+	_check((st.options["quality"] as ShellOption).choices == PackedStringArray(["Low", "Mini PC", "Balanced", "High"]), "four presets, ordered by quality (%s)" % [(st.options["quality"] as ShellOption).choices])
 	await _shot("07_settings_graphics")
 	await _joy(JOY_BUTTON_DPAD_RIGHT)
 	_check(_gs.get_value("quality") == "balanced" and (st.options["quality"] as ShellOption).value_text() == "Balanced", "D-pad right -> Balanced (%s)" % _gs.get_value("quality"))
@@ -351,6 +379,12 @@ func _test_settings() -> void:
 	await _action(&"ui_left")
 	await _action(&"ui_left")
 	_check(_gs.get_value("quality") == "minipc", "left twice -> Mini PC")
+	await _action(&"ui_left")
+	var quality := root.get_node(^"/root/Quality")
+	_check(_gs.get_value("quality") == "low" and int(quality.current) == 3 and is_equal_approx(root.get_viewport().scaling_3d_scale, 0.6),
+			"left again -> Low = Quality.MINI_PC_LOW, 60 %% (%s, preset %d)" % [_gs.get_value("quality"), int(quality.current)])
+	await _action(&"ui_right")
+	_check(_gs.get_value("quality") == "minipc" and int(quality.current) == 0, "right -> Mini PC again (preset %d)" % int(quality.current))
 	await _action(&"ui_down")
 	_check(st.focused() == st.options["render_scale"] and (st.options["render_scale"] as ShellOption).value_text().begins_with("Preset"), "resolution scale row, on Preset")
 	await _action(&"ui_right")
@@ -369,6 +403,17 @@ func _test_settings() -> void:
 	_check(not bool(_gs.get_value("vsync")), "Enter toggles V-Sync off")
 	await _key(KEY_ENTER)
 	_check(bool(_gs.get_value("vsync")), "and on again")
+	await _action(&"ui_down")
+	_check(st.focused() == st.options["frame_cap"] and (st.options["frame_cap"] as ShellOption).value_text() == "Off", "frame rate cap row, Off")
+	await _action(&"ui_right")
+	await _action(&"ui_right")
+	await _action(&"ui_right")
+	_check(int(_gs.get_value("frame_cap")) == 60 and (st.options["frame_cap"] as ShellOption).value_text() == "60 fps", "three steps -> 60 fps (%s)" % _gs.get_value("frame_cap"))
+	if DisplayServer.get_name() != "headless":
+		_check(Engine.max_fps == 60, "...applied to the engine (%d)" % Engine.max_fps)
+	_gs.set_value("frame_cap", 0)
+	await _action(&"ui_down")
+	_check(st.focused() == st.options["fullscreen"], "fullscreen row")
 	# Tabs: RB / LB and Q / E.
 	await _joy(JOY_BUTTON_RIGHT_SHOULDER)
 	_check(st.tab == 1 and st.focused() == st.options["master_volume"], "RB -> Audio, focus on master volume")
@@ -377,6 +422,17 @@ func _test_settings() -> void:
 	await _action(&"ui_right")
 	await _action(&"ui_right")
 	_check(int(_gs.get_value("master_volume")) == 100, "the slider stops at 100 %")
+	for key: String in ["master_volume", "sfx_volume", "ambience_volume", "music_volume"]:
+		_check(st.options.has(key), "audio page has %s" % key)
+	await _action(&"ui_down")
+	await _action(&"ui_down")
+	_check(st.focused() == st.options["ambience_volume"], "third row: ambience")
+	await _action(&"ui_left")
+	await _action(&"ui_left")
+	var amb := AudioServer.get_bus_index(&"Ambience")
+	_check(int(_gs.get_value("ambience_volume")) == 90 and amb >= 0 and absf(AudioServer.get_bus_volume_db(amb) - linear_to_db(0.9)) < 0.01,
+			"ambience 90 %% reaches the Ambience bus (%s)" % _gs.get_value("ambience_volume"))
+	_gs.set_value("ambience_volume", 100)
 	await _shot("08_settings_audio")
 	await _key(KEY_E)
 	_check(st.tab == 2 and st.focused() == st.options["handling"], "E -> Gameplay")
@@ -387,6 +443,13 @@ func _test_settings() -> void:
 	await _action(&"ui_right")
 	_check(_gs.rail_highlight() == "on", "rail highlight -> On (%s)" % _gs.rail_highlight())
 	await _shot("09_settings_gameplay")
+	await _action(&"ui_down")
+	_check(st.focused() == st.options["vibration"], "down -> Controller vibration")
+	await _action(&"ui_left")
+	_check(int(_gs.get_value("vibration")) == 50, "left -> vibration 50 %% (%s)" % _gs.get_value("vibration"))
+	_gs.set_value("vibration", 60)
+	await _action(&"ui_down")
+	_check(st.focused() == st.options["road_vibration"] and int(_gs.get_value("road_vibration")) == 0, "down -> Road feel vibration, off by default")
 	await _action(&"ui_down")
 	_check(st.focused() == st._controls, "down -> Controls and key bindings")
 	await _joy(JOY_BUTTON_A)
@@ -401,6 +464,14 @@ func _test_settings() -> void:
 	await _joy(JOY_BUTTON_A)
 	_check(not bool(_gs.get_value("hud_speedo")), "A toggles the speed readout off")
 	await _joy(JOY_BUTTON_A)
+	for key: String in ["hud_speedo", "hud_stunts", "hud_scoreboard", "hud_minimap", "hud_prompts", "hud_hints", "hud_name_tags", "hud_telemetry"]:
+		_check(st.options.has(key), "HUD page has %s" % key)
+	(st.options["hud_name_tags"] as ShellOption).grab_focus()
+	await _frames(2)
+	await _joy(JOY_BUTTON_A)
+	_check(not bool(_gs.get_value("hud_name_tags")), "A toggles rider name tags off")
+	await _joy(JOY_BUTTON_A)
+	_check(bool(_gs.get_value("hud_name_tags")), "and on again")
 	await _shot("11_settings_hud")
 	await _joy(JOY_BUTTON_RIGHT_SHOULDER)
 	_check(st.tab == 0, "RB wraps to Graphics")
@@ -465,6 +536,125 @@ func _test_slots() -> void:
 	_check(not sp.is_open() and home.focused_id() == "slots", "Esc back to home")
 
 
+func _test_events() -> void:
+	var home := _menu.home
+	var ev := _menu.events
+	# The real catalogue, whatever it holds (none: an empty page, not an error).
+	var real := EventsAdapter.rows()
+	for r: Dictionary in real:
+		_check(not str(r.id).is_empty() and not str(r.title).is_empty() and r.has("map_title") and r.has("installed"), "event row %s is complete" % r.get("id"))
+	(home.buttons["events"] as Button).grab_focus()
+	await _frames(2)
+	await _joy(JOY_BUTTON_A)
+	await _frames(2)
+	_check(ev.is_open() and home.covered and ev.rows.size() == real.size(), "A on Events opens the page with the catalogue's rows (%d)" % ev.rows.size())
+	if real.is_empty():
+		_check(ev._empty.visible and ev.focused() == ev._back, "no events: the page says so and Back has the focus")
+	await _shot("12a_events")
+	await _joy(JOY_BUTTON_B)
+	_check(not ev.is_open() and home.focused_id() == "events", "B goes back to the home screen (%s)" % home.focused_id())
+	# No API at all: an empty list.
+	EventsAdapter.source_override = func() -> Variant: return null
+	_check(EventsAdapter.rows().is_empty(), "an absent API gives an empty list")
+	# A known list: listing, details, blocked rows, launch.
+	var fake := [
+		{"id": &"t_tt", "title": "Harbour Sprint", "description": "A lap of the harbour roads.", "map_id": &"testbed", "type_title": "Time trial",
+			"best": 44.21, "best_text": "0:44.210", "medal": 2, "runs": 3, "finishes": 2, "target_texts": PackedStringArray(["0:41.300", "0:47.000", "0:55.000"]),
+			"cash": PackedInt32Array([600, 250, 100]), "xp": PackedInt32Array([900, 400, 150]), "locked": false, "min_level": 1},
+		{"id": &"t_stunt", "title": "Yard Session", "description": "Sixty seconds of stunts.", "map_id": &"testbed", "type_title": "Stunt session",
+			"best": 0.0, "best_text": "", "medal": 0, "runs": 0, "target_texts": PackedStringArray(["9000", "5000", "2000"]), "locked": true, "min_level": 7},
+		{"id": &"g_run", "title": "Valley Run", "description": "", "map_id": &"ghost_valley", "type_title": "Delivery", "runs": 1},
+		{"title": "no id: dropped"}, "not a row",
+	]
+	EventsAdapter.source_override = func() -> Variant: return fake
+	var rows := EventsAdapter.rows()
+	_check(rows.size() == 3 and str(rows[0].map_title) == "Physics testbed" and bool(rows[0].installed) and not bool(rows[2].installed), "adapter: bad rows dropped, map title and installed flag added (%d)" % rows.size())
+	_check(EventsAdapter.best_text(rows[0]) == "Best 0:44.210 (Silver), 3 runs" and EventsAdapter.best_text(rows[1]) == "Not ridden yet" and EventsAdapter.best_text(rows[2]) == "No finish yet, 1 run",
+			"best text ('%s', '%s', '%s')" % [EventsAdapter.best_text(rows[0]), EventsAdapter.best_text(rows[1]), EventsAdapter.best_text(rows[2])])
+	_check(EventsAdapter.targets_text(rows[0]).contains("Gold 0:41.300") and EventsAdapter.rewards_text(rows[0]).contains("Gold $600 + 900 XP") and EventsAdapter.targets_text(rows[2]) == "", "targets and rewards text")
+	_check(EventsAdapter.blocked_reason(rows[0]) == "" and EventsAdapter.blocked_reason(rows[1]).contains("level 7") and EventsAdapter.blocked_reason(rows[2]).contains("not installed"), "blocked reasons")
+	await _key(KEY_ENTER)
+	await _frames(2)
+	_check(ev.is_open() and ev._buttons.size() == 3 and ev.focused_id() == "t_tt", "the page lists the three events, focus on the first (%s)" % ev.focused_id())
+	_check(ev._title.text == "Harbour Sprint" and ev._best.text.contains("Silver") and ev._targets.text.contains("0:47.000") and ev._kind.text.contains("TIME TRIAL"), "detail panel of the focused event")
+	_check((ev._buttons[0] as Button).text.contains("SILVER"), "the row shows the medal (%s)" % (ev._buttons[0] as Button).text)
+	await _shot("12b_events_list")
+	var chosen: Array[String] = []
+	ev.event_chosen.disconnect(_menu._on_event_chosen)
+	ev.event_chosen.connect(func(row: Dictionary) -> void: chosen.append(str(row.id)))
+	await _joy(JOY_BUTTON_DPAD_DOWN)
+	_check(ev.focused_id() == "t_stunt" and ev._state.text.contains("level 7") and ev._best.text == "Not ridden yet", "down -> the locked event explains itself")
+	await _joy(JOY_BUTTON_A)
+	_check(chosen.is_empty() and ev._message.text.contains("level 7"), "A on a locked event does not start it")
+	await _joy(JOY_BUTTON_DPAD_DOWN)
+	await _joy(JOY_BUTTON_A)
+	_check(chosen.is_empty() and ev._message.text.contains("not installed"), "nor one on a map that is not installed")
+	await _joy(JOY_BUTTON_DPAD_DOWN)
+	_check(ev.focused() == ev._back, "down again -> Back")
+	await _joy(JOY_BUTTON_DPAD_DOWN)
+	await _joy(JOY_BUTTON_A)
+	_check(chosen == ["t_tt"], "A on the first event starts it (%s)" % [chosen])
+	_check(not EventsAdapter.launch(self, rows[1]) and EventsAdapter.pending_event == "", "launch() refuses a blocked event")
+	await _key(KEY_ESCAPE)
+	_check(not ev.is_open(), "Esc closes the page")
+	ev.event_chosen.connect(_menu._on_event_chosen)
+	EventsAdapter.source_override = Callable()
+
+
+func _test_help() -> void:
+	var home := _menu.home
+	var help := _menu.help
+	(home.buttons["help"] as Button).grab_focus()
+	await _frames(2)
+	await _key(KEY_ENTER)
+	await _frames(2)
+	_check(help.is_open() and home.covered and help.page == 0, "Enter on Help opens How to ride on its first page")
+	_check(help._topics.size() == HelpContent.PAGES.size() and help._tutorial.visible, "one topic per page and the tutorial button")
+	_check(help.page_text().contains("Throttle and front brake"), "the riding page is shown")
+	await _shot("12c_help_riding")
+	await _joy(JOY_BUTTON_DPAD_DOWN)
+	_check(help.page == 1 and help.page_text().contains("LIFT CONTROL") and help.page_text().contains("STREET"), "down -> power maps and lift control")
+	var mgr := root.get_node(^"/root/InputDeviceManager")
+	mgr.set_device(mgr.KBM)
+	await _frames(2)
+	await _shot("12d_help_power")
+	var keys: HelpScreen.Keys = null
+	for n: Node in help._rows.find_children("*", "", true, false):
+		if n is HelpScreen.Keys and keys == null:
+			keys = n
+	mgr.set_device(mgr.KBM)
+	await _frames(2)
+	var first := (keys.get_child(0) as InputGlyph).get_glyph()
+	_check(str(first.kind) == "key" and str(first.text) == "Z", "keyboard glyph for power map down (%s)" % [first])
+	mgr.set_device(mgr.PAD_SHAPES)
+	await _frames(2)
+	first = (keys.get_child(0) as InputGlyph).get_glyph()
+	_check(str(first.kind) == "pad" and bool(first.shapes_pad), "the same row on a shapes pad (%s)" % [first])
+	await _shot("12e_help_power_pad")
+	mgr.set_device(mgr.KBM)
+	# Rebinding shows at once.
+	var old: String = mgr.bindings.get_binding(&"power_map_down", 0)
+	mgr.bindings.set_binding(&"power_map_down", 0, "key:K")
+	await _frames(2)
+	first = (keys.get_child(0) as InputGlyph).get_glyph()
+	_check(str(first.text) == "K", "a rebound key shows on the help page (%s)" % [first])
+	mgr.bindings.set_binding(&"power_map_down", 0, old)
+	for id: String in ["handling", "wheelie", "air", "grind", "camera"]:
+		help.open_page(id)
+		await _frames(2)
+		_check(str(HelpContent.PAGES[help.page].id) == id and help.focused() == help._topics[help.page], "open_page('%s')" % id)
+		await _shot("12f_help_%s" % id)
+	var asked := [0]
+	help.tutorial_requested.disconnect(_menu.start_tutorial)
+	help.tutorial_requested.connect(func() -> void: asked[0] += 1)
+	help._tutorial.grab_focus()
+	await _frames(2)
+	await _joy(JOY_BUTTON_A)
+	_check(asked[0] == 1, "'Play the tutorial' asks for the tutorial")
+	await _joy(JOY_BUTTON_B)
+	_check(not help.is_open() and home.focused_id() == "help", "B closes Help (%s)" % home.focused_id())
+
+
 func _test_garage_and_browser() -> void:
 	var home := _menu.home
 	(home.buttons["garage"] as Button).grab_focus()
@@ -496,12 +686,15 @@ func _test_pause_rows() -> void:
 	root.add_child(pause)
 	await _frames(1)
 	pause.handling_text = "Handling: Arcade"
-	_check(pause.row_texts() == PackedStringArray(["Resume", "Settings", "Controls", "Handling: Arcade", "Return to main menu", "Quit to desktop"]),
+	_check(pause.row_texts() == PackedStringArray(["Resume", "Settings", "Controls", "How to ride", "Handling: Arcade", "Return to main menu", "Quit to desktop"]),
 			"pause rows without garage / map (%s)" % [pause.row_texts()])
 	pause.has_garage = true
 	pause.has_map = true
-	_check(pause.row_texts() == PackedStringArray(["Resume", "Map", "Garage", "Settings", "Controls", "Handling: Arcade", "Return to main menu", "Quit to desktop"]),
+	_check(pause.row_texts() == PackedStringArray(["Resume", "Map", "Garage", "Settings", "Controls", "How to ride", "Handling: Arcade", "Return to main menu", "Quit to desktop"]),
 			"pause rows with garage and map (%s)" % [pause.row_texts()])
+	pause.has_tutorial = true
+	_check(pause.row_texts().slice(0, 3) == PackedStringArray(["Resume", "Skip this step", "End tutorial"]), "tutorial rows after Resume (%s)" % [pause.row_texts()])
+	pause.has_tutorial = false
 	var got: Array[String] = []
 	pause.settings_requested.connect(func() -> void: got.append("settings"))
 	pause.garage_requested.connect(func() -> void: got.append("garage"))
@@ -583,6 +776,42 @@ func _test_continue_and_launch() -> void:
 	_check(root.get_tree().get_first_node_in_group(&"map_session") == null, "the map is gone")
 
 
+# Events page -> A on an event -> its map loads -> the map's director runs it.
+func _test_event_launch() -> void:
+	var id := ""
+	for r: Dictionary in EventsAdapter.rows():
+		if str(r.map_id) == "testbed" and EventsAdapter.blocked_reason(r).is_empty() and id.is_empty():
+			id = str(r.id)
+	if id.is_empty() or not ClassDB.class_exists(&"EBikeBody3D"):
+		print("SKIP event launch: no startable testbed event in the catalogue")
+		return
+	_menu.events.open()
+	await _frames(3)
+	var button: Button = null
+	for i: int in _menu.events.rows.size():
+		if str(_menu.events.rows[i].id) == id:
+			button = _menu.events._buttons[i]
+	_check(button != null, "the events page lists %s" % id)
+	if button == null:
+		return
+	button.grab_focus()
+	await _frames(2)
+	await _joy(JOY_BUTTON_A)
+	_check(_find("LoadingScreen") != null, "A on an event starts the loading screen")
+	await _wait_for(func() -> bool: return root.get_tree().get_first_node_in_group(&"event_director") != null, 60.0, "the event's map is up with an event director")
+	var director := root.get_tree().get_first_node_in_group(&"event_director")
+	if director != null:
+		await _wait_for(func() -> bool: return bool(director.call(&"is_active")), 25.0, "the director is running an event")
+		var def: Variant = director.get(&"active_def")
+		_check(def != null and str(def.get(&"id")) == id, "...the one chosen in the menu (%s)" % [def.get(&"id") if def != null else null])
+		_check(EventsAdapter.pending_event == "", "the pending event is used up")
+		await _shot("19a_event_started")
+	Shell.return_to_menu(root.get_tree())
+	await _wait_for(func() -> bool: return current_scene != null and current_scene is MainMenu and (current_scene as MainMenu).home != null and (current_scene as MainMenu).home.is_open(), 30.0, "back in the menu after the event")
+	_menu = current_scene as MainMenu
+	await _frames(3)
+
+
 func _test_venue_keys() -> void:
 	_check(InputMap.has_action(&"venue_next_layout") and InputMap.has_action(&"venue_next_spawn") and InputMap.has_action(&"toggle_map"), "the new actions are registered")
 	var bindings := InputHub.bindings()
@@ -652,16 +881,48 @@ func _ride_shots(p_map: String) -> void:
 	_check(ride_map != null, "%s has a ride map" % _ride_map)
 	_check(ride_controls.pause_menu.has_map == (ride_map != null) and ride_controls.pause_menu.has_garage, "pause menu rows follow")
 	await _shot("20_ride_%s_minimap" % _ride_map)
+	var hints: RideHints = gameplay.get_meta(&"ride_hints") if gameplay.has_meta(&"ride_hints") else null
+	_check(hints != null and hints.enabled, "%s has riding hints, on by default" % _ride_map)
+	if hints != null:
+		hints.show_hint("wheelie")
+		await _frames(3)
+		_check(hints._panel.visible and not hints._text.text.is_empty(), "a hint shows its text")
+		await _shot("20b_ride_%s_hint" % _ride_map)
+		_gs.set_value("hud_hints", false)
+		await _frames(2)
+		_check(not hints.enabled and not hints._panel.visible, "Settings, Riding hints off hides and stops them")
+		_gs.set_value("hud_hints", true)
 	if ride_map != null:
-		_check(ride_map.model.roads.size() > 0, "roads on the map (%d)" % ride_map.model.roads.size())
+		# Roads: polylines in the model (Tokyo) or, on a streamed map, one mesh pair per chunk.
+		var chunks: Variant = ride_map.get(&"_chunk_meshes")
+		var chunk_count: int = (chunks as Dictionary).size() if chunks is Dictionary else 0
+		_check(ride_map.model.roads.size() > 0 or chunk_count > 0, "%s: roads on the map (%d polylines, %d chunk meshes)" % [_ride_map, ride_map.model.roads.size(), chunk_count])
 		await _key(KEY_M)
 		_check(ride_map.is_big_open(), "M opens the big map")
 		await create_timer(0.6).timeout
 		await _shot("21_ride_%s_big_map" % _ride_map)
 		await _key(KEY_ESCAPE)
 		_check(not ride_map.is_big_open() and ride_controls.mode == RideControls.RIDE, "Esc closes the map without pausing")
+	# The pointer: captured while riding, free on pause and without window focus.
+	var mgr := root.get_node(^"/root/InputDeviceManager")
+	var mouse: MouseCapture = mgr.mouse
+	var rendered := DisplayServer.get_name() != "headless"
+	await _frames(3)
+	_check(mouse.wanted() == MouseCapture.CAPTURED and (not rendered or Input.mouse_mode == Input.MOUSE_MODE_CAPTURED), "riding: the pointer is captured (os mode %d)" % Input.mouse_mode)
+	mgr.notification(NOTIFICATION_APPLICATION_FOCUS_OUT)
+	_check(Input.mouse_mode == Input.MOUSE_MODE_VISIBLE, "focus lost: the pointer is free at once")
+	await _frames(4)
+	_check(Input.mouse_mode == Input.MOUSE_MODE_VISIBLE and mouse.mode == MouseCapture.VISIBLE, "...and stays free while the window has no focus")
+	mgr.notification(NOTIFICATION_APPLICATION_FOCUS_IN)
+	await _frames(3)
+	_check(not rendered or Input.mouse_mode == Input.MOUSE_MODE_CAPTURED, "focus back: captured again (os mode %d)" % Input.mouse_mode)
 	await _key(KEY_ESCAPE)
 	_check(ride_controls.mode == RideControls.PAUSED, "Esc pauses")
+	_check(Input.mouse_mode == Input.MOUSE_MODE_VISIBLE and mouse.menu_open(), "paused: the pointer is free")
+	mgr.notification(NOTIFICATION_APPLICATION_FOCUS_OUT)
+	mgr.notification(NOTIFICATION_APPLICATION_FOCUS_IN)
+	await _frames(3)
+	_check(Input.mouse_mode == Input.MOUSE_MODE_VISIBLE and ride_controls.mode == RideControls.PAUSED, "focus lost and back while paused: still paused, pointer still free")
 	await _shot("22_ride_%s_pause" % _ride_map)
 	ride_controls.pause_menu.settings_requested.emit()
 	await _frames(3)
@@ -670,6 +931,7 @@ func _ride_shots(p_map: String) -> void:
 	_gs.set_value("hud_scoreboard", false)
 	ride_controls.resume()
 	await _frames(3)
+	_check(not rendered or Input.mouse_mode == Input.MOUSE_MODE_CAPTURED, "resumed: the pointer is captured again (os mode %d)" % Input.mouse_mode)
 	_check(ride_map == null or not ride_map._mini.visible, "HUD toggle hides the minimap")
 	_check(not session.hud.visible and not scoreboard.visible, "HUD toggles hide the speed readout and the scoreboard")
 	await _shot("23_ride_%s_hud_off" % _ride_map)

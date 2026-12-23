@@ -19,6 +19,8 @@ enum { ST_PENDING, ST_READY }
 
 const VIOLATION_RESYNC := 30       ## consecutive rejected snapshots before the baseline is re-accepted
 const STRIKE_WINDOW_MS := 10000
+const VIOLATION_LOG_FIRST := 20        ## violations of one rule by one session that are each logged
+const VIOLATION_LOG_EVERY := 60        ## after that: every n-th
 const RADAR_INTERVAL_S := 1.0
 const COMBO_WINDOW_SLACK_MS := 3000    ## how far before a combo's own start the server looks for its heat / air time
 const ESCAPE_GRANT_MS := 15000         ## a pursuit-escape reward may show up in a combo banked this long after it
@@ -45,6 +47,7 @@ class Session:
 	var level := 0                     ## rider level shown on the name tag (client claim, 0 = unknown)
 	var title := 0                     ## P.TITLE_IDS index shown on the name tag (allow-listed)
 	var progress: PlayerProgressStore.Record   ## this server's ledger of the player id (null for agents)
+	var uid_hex := ""                  ## the HELLO's player id as hex, "" = anonymous (owner key of Spot Builder pieces)
 	# what the server itself saw of the rider, for the combo validator
 	var heat_log := PackedInt64Array() ## (ms, heat) pairs, oldest first
 	var air_start_ms := -1             ## sample time the current flight began (-1 = on the ground)
@@ -81,6 +84,10 @@ class Session:
 	var observer: InterestManager.Observer
 	var rel_players: Array[Session] = []
 	var rel_npcs: Array[NpcAgent] = []
+	var rel_player_div := PackedByteArray()    ## relay every n-th tick, parallel to rel_players (distance LOD)
+	var rel_npc_div := PackedByteArray()       ## send every n-th NPC tick, parallel to rel_npcs
+	var teleport_tick := -1000000              ## record_tick of the last teleport-flagged record
+	var sent_rec: Dictionary = {}              ## player id -> record_tick of the record last relayed to this session
 	var force_npc: Dictionary = {}
 	var last_relay_tick := -1
 	var batch_seq := 0
@@ -93,9 +100,12 @@ class Session:
 	var lim_bulk := NetRateLimiter.new(0.5, 3.0)
 	var lim_npc := NetRateLimiter.new(400.0, 200.0)
 	var lim_spot := NetRateLimiter.new(2.0, 4.0)       ## SPOT_RESULT: one per 0.5 s, burst 4
+	var lim_piece := NetRateLimiter.new(1.0, 6.0)      ## SPOT_PIECE_ADD / _REMOVE: one a second, burst 6
 	var strikes := 0
 	var strike_window_ms := 0
 	var consecutive_violations := 0
+	var violations: Dictionary = {}    ## rule -> how often this session broke it
+	var rate_limited := 0
 	var malformed := 0
 	# stats (application payload bytes)
 	var bytes_in := 0
@@ -119,6 +129,9 @@ var boards := Leaderboards.new()
 ## at <state_dir>/players; unopened = in memory only.
 var progress := PlayerProgressStore.new()
 var validator := ComboBankValidator.new()
+## Spot Builder pieces of the loaded map (docs/NETWORK.md 12f). The host points
+## `pieces.dir` at <state_dir>/spots; unset = in memory only.
+var pieces := SpotPieceStore.new()
 ## Living world (traffic, pedestrians, police + heat) when a map with a road
 ## graph is configured (`map`, `sim_bundle`); null = demo cars only.
 var sim: WorldSim
@@ -154,6 +167,7 @@ var shutting_down := false
 var stat_rejected_non_lan := 0
 var stat_rejected_handshake := 0
 var stat_violations := 0
+var stat_violation_rules: Dictionary = {}  ## rule -> count; the sum is stat_violations
 var stat_malformed := 0
 var stat_rate_limited := 0
 var stat_kicks := 0
@@ -189,6 +203,16 @@ var _inprocess := false
 ## connecting from it is on this machine (loopback is not served then).
 var local_address := ""
 var _far_div := 2
+## Spread each NPC tick over two server ticks (NpcWorld.tick `part`): the
+## agents with an even id and their batches on the NPC tick, the odd ones on
+## the next. Used when the in-process world runs at tick_hz >= 2 x npc_hz;
+## halves the cost of the server's most expensive tick. false = one tick.
+var npc_split := true
+var _npc_second := false
+var _bike_near2 := 0.0                 ## squared LOD distances (0 = distance LOD off)
+var _bike_far2 := 0.0
+var _npc_near2 := 0.0
+var _npc_far2 := 0.0
 var _empty_s := 0.0                    ## how long a loaded first_player server has had no players
 var _join_counter := 0
 var _score_rows: Array = []
@@ -204,6 +228,10 @@ func _init(p_cfg: ServerConfig, p_transport: Object) -> void:
 	world.set_weather(cfg.i("weather"))
 	_inprocess = cfg.s("npc_mode") == "inprocess"
 	_far_div = cfg.i("npc_far_divisor")
+	_bike_near2 = cfg.f("bike_lod_near_m") * cfg.f("bike_lod_near_m")
+	_bike_far2 = maxf(cfg.f("bike_lod_far_m"), cfg.f("bike_lod_near_m")) ** 2
+	_npc_near2 = cfg.f("npc_lod_near_m") * cfg.f("npc_lod_near_m")
+	_npc_far2 = maxf(cfg.f("npc_lod_far_m"), cfg.f("npc_lod_near_m")) ** 2
 	_configure_world()
 	# The lobby needs the sim in this process: an agent worker (npc_mode=agent)
 	# or npc_mode=off keeps the configured map.
@@ -221,6 +249,9 @@ func _init(p_cfg: ServerConfig, p_transport: Object) -> void:
 			default_map = map_id
 	gates.max_speed = cfg.f("max_speed")
 	progress.max_players = cfg.i("progression_max_players")
+	pieces.enabled = cfg.b("spot_builder")
+	pieces.per_player = cfg.i("spot_pieces_per_player")
+	pieces.per_map = cfg.i("spot_pieces_per_map")
 	if map_state == P.MAP_LOADED and rails == null:
 		_load_rails()
 
@@ -290,6 +321,7 @@ func _unload_map(reason: String) -> void:
 	map_id = ""
 	rails = null
 	rail_map_id = ""
+	pieces.open_map("")                # saves the map's pieces, empties the table
 	map_state = P.MAP_LOBBY
 	picker_id = 0
 	_empty_s = 0.0
@@ -369,6 +401,7 @@ func peer_disconnected(peer_id: int) -> void:
 	sessions.erase(peer_id)
 	if s.state == ST_READY:
 		_drop_player(s, 0)
+	_log_violation_summary(s)
 	ServerLog.info("peer_disconnected", {"peer": peer_id, "id": s.player_id, "name": s.name})
 
 
@@ -390,7 +423,12 @@ func _drop_player(s: Session, reason: int) -> void:
 		progress.mark(s.progress)
 		progress.save_dirty()
 	for o: Session in players.values():
-		o.rel_players.erase(s)
+		var at := o.rel_players.find(s)
+		if at >= 0:
+			o.rel_players.remove_at(at)
+			if at < o.rel_player_div.size():
+				o.rel_player_div.remove_at(at)
+		o.sent_rec.erase(s.player_id)
 	_broadcast(NetMessages.encode_player_leave(s.player_id, reason), P.CH_EVENT)
 	if s.role == P.ROLE_PLAYER:
 		# The picker left before choosing: the next player gets the picker.
@@ -402,6 +440,19 @@ func _drop_player(s: Session, reason: int) -> void:
 		_broadcast_scoreboard()
 	ServerLog.info("player_left", {"id": s.player_id, "name": s.name, "role": s.role,
 			"players": player_count()})
+
+
+# One line per ending session that broke any rule: what and how often.
+func _log_violation_summary(s: Session) -> void:
+	if s.violations.is_empty() and s.malformed == 0 and s.rate_limited == 0:
+		return
+	var parts := PackedStringArray()
+	for rule: String in s.violations:
+		parts.append("%s=%d" % [rule, s.violations[rule]])
+	parts.sort()
+	ServerLog.warn("violations_summary", {"peer": s.peer_id, "id": s.player_id, "name": s.name, "addr": s.address,
+			"rules": ",".join(parts) if not parts.is_empty() else "none", "malformed": s.malformed,
+			"rate_limited": s.rate_limited})
 
 
 func _reject(s: Session, reason: int) -> void:
@@ -417,6 +468,7 @@ func kick(s: Session, text: String) -> void:
 	stat_kicks += 1
 	ServerLog.warn("player_kicked", {"id": s.player_id, "name": s.name, "reason": text})
 	_send(s, NetMessages.encode_notice(P.NOTICE_KICK, text), P.CH_EVENT, true)
+	_log_violation_summary(s)
 	sessions.erase(s.peer_id)
 	if s.state == ST_READY:
 		_drop_player(s, P.REJECT_KICKED)
@@ -497,6 +549,10 @@ func packet(peer_id: int, data: PackedByteArray) -> void:
 			_on_spot_result(s, data)
 		P.MSG_PLAYER_INFO:
 			_on_player_info(s, data)
+		P.MSG_SPOT_PIECE_ADD:
+			_on_piece_add(s, data)
+		P.MSG_SPOT_PIECE_REMOVE:
+			_on_piece_remove(s, data)
 		_:
 			_malformed(s, "type_%d" % type)
 
@@ -505,13 +561,18 @@ func _malformed(s: Session, why: String) -> void:
 	stat_malformed += 1
 	s.malformed += 1
 	if s.malformed <= 3 or s.malformed % 100 == 0:
-		ServerLog.warn("packet_malformed", {"peer": s.peer_id, "id": s.player_id, "why": why, "count": s.malformed})
+		ServerLog.warn("packet_malformed", {"peer": s.peer_id, "id": s.player_id, "name": s.name, "addr": s.address,
+				"why": why, "count": s.malformed})
 	if s.malformed > 200:
 		kick(s, "too many malformed packets")
 
 
-func _limited(s: Session) -> void:
+func _limited(s: Session, what: String = "") -> void:
 	stat_rate_limited += 1
+	s.rate_limited += 1
+	if s.rate_limited <= 5 or s.rate_limited % 100 == 0:
+		ServerLog.warn("rate_limited", {"peer": s.peer_id, "id": s.player_id, "name": s.name, "addr": s.address,
+				"limiter": what, "count": s.rate_limited})
 	_strike(s, 1)
 
 
@@ -522,6 +583,40 @@ func _strike(s: Session, n: int) -> void:
 	s.strikes += n
 	if s.strikes > cfg.i("strike_limit"):
 		kick(s, "too many protocol violations")
+
+
+## Counts one protocol / plausibility violation and logs WHICH rule fired and
+## for WHOM: every one of the first VIOLATION_LOG_FIRST per session and rule,
+## after that every VIOLATION_LOG_EVERY-th (a client that streams bad
+## snapshots at 60 Hz must not fill the disk). `stat_violations` in the stats
+## line is the sum of `stat_violation_rules`; a session's own tally is logged
+## when it ends (`violations_summary`).
+func _violation(s: Session, rule: String, detail: Dictionary = {}) -> void:
+	stat_violations += 1
+	stat_violation_rules[rule] = int(stat_violation_rules.get(rule, 0)) + 1
+	var n := 1
+	var who := {"peer": 0, "id": 0, "name": "", "addr": ""}
+	if s != null:
+		n = int(s.violations.get(rule, 0)) + 1
+		s.violations[rule] = n
+		who = {"peer": s.peer_id, "id": s.player_id, "name": s.name, "addr": s.address}
+	if n <= VIOLATION_LOG_FIRST or n % VIOLATION_LOG_EVERY == 0:
+		var line := {"rule": rule}
+		line.merge(who)
+		line["count"] = n
+		line["total"] = stat_violations
+		line.merge(detail)
+		ServerLog.warn("violation", line)
+
+
+## "rule=count,rule=count" of everything counted so far (stats line).
+func violation_rules_text() -> String:
+	var parts := PackedStringArray()
+	for rule: String in stat_violation_rules:
+		parts.append("%s=%d" % [rule, stat_violation_rules[rule]])
+	parts.sort()
+	return ",".join(parts) if not parts.is_empty() else "none"
+
 
 
 # ---------------------------------------------------------------- HELLO -----
@@ -564,6 +659,8 @@ func _on_hello(s: Session, data: PackedByteArray) -> void:
 	s.bike_tier = bike_tier_of(s.bike_id, h.tier)
 	s.level = h.level
 	s.title = h.title
+	if s.role == P.ROLE_PLAYER:
+		s.uid_hex = PlayerProgressStore.uid_hex(h.uid)
 	if s.role == P.ROLE_PLAYER and cfg.b("progression"):
 		s.progress = progress.load_player(h.uid, s.name, int(Time.get_unix_time_from_system()))
 	_join_counter += 1
@@ -595,6 +692,7 @@ func _on_hello(s: Session, data: PackedByteArray) -> void:
 		_send(s, NetMessages.encode_leaderboard(board, boards.top(board, P.MAX_LEADERBOARD_ENTRIES)), P.CH_EVENT, true)
 	if s.role == P.ROLE_PLAYER:
 		_send_spot_table(s)
+		_send_piece_table(s)
 		if s.progress != null:
 			_send(s, NetMessages.encode_progression(PlayerProgressStore.to_wire(s.progress)), P.CH_BULK, true)
 			s.progress.first_visit = false
@@ -665,7 +763,7 @@ func _on_bike_state(s: Session, data: PackedByteArray) -> void:
 		_malformed(s, "state_from_agent")
 		return
 	if not s.lim_state.allow(now_ms):
-		_limited(s)
+		_limited(s, "state")
 		return
 	var snap := _snap
 	if not NetCodec.decode_bike_state(data, snap):
@@ -707,8 +805,9 @@ func _on_bike_state(s: Session, data: PackedByteArray) -> void:
 			elif (snap.flags & P.BF_CRASHED) == 0 and (v - s.vel).length() > cfg.f("max_accel") * maxf(dt, 0.05):
 				why = "accel"
 	if not why.is_empty():
-		stat_violations += 1
 		s.consecutive_violations += 1
+		_violation(s, "sanity_" + why, {"speed": speed, "seq": snap.seq, "chunk": snap.chunk,
+				"consecutive": s.consecutive_violations})
 		if s.consecutive_violations == 1 or s.consecutive_violations % 60 == 0:
 			ServerLog.warn("sanity_violation", {"id": s.player_id, "name": s.name, "check": why,
 					"speed": speed, "count": s.consecutive_violations})
@@ -742,6 +841,8 @@ func _on_bike_state(s: Session, data: PackedByteArray) -> void:
 		var fo := P.BIKE_RECORD_PREFIX + 35
 		s.record.encode_u16(fo, s.record.decode_u16(fo) | P.BF_TELEPORT)
 	s.record_tick = tick_count + 1     # first relayed by the next tick
+	if teleport:
+		s.teleport_tick = s.record_tick
 	if not s.has_state:
 		s.has_state = true
 		interest.set_entity(s.player_id, gx, gz)
@@ -829,7 +930,7 @@ func _server_covered(_gx: float, _gy: float, _gz: float) -> bool:
 
 func _on_loadout(s: Session, data: PackedByteArray) -> void:
 	if not s.lim_bulk.allow(now_ms):
-		_limited(s)
+		_limited(s, "bulk")
 		return
 	var d := NetMessages.decode_loadout(data)
 	if d.is_empty():
@@ -858,7 +959,7 @@ func _on_combo(s: Session, data: PackedByteArray) -> void:
 		_malformed(s, "combo_from_agent")
 		return
 	if not s.lim_event.allow(now_ms, 4.0):
-		_limited(s)
+		_limited(s, "event_combo")
 		return
 	var d := NetMessages.decode_combo_banked(data)
 	if d.is_empty():
@@ -882,7 +983,7 @@ func _on_combo(s: Session, data: PackedByteArray) -> void:
 		r.ok = false
 		why = "out_of_range"
 	if not r.ok:
-		stat_violations += 1
+		_violation(s, "combo_" + why, {"xp": d.xp, "cash": d.cash})
 		stat_combo_rejected += 1
 		s.combo_rejected += 1
 		ServerLog.warn("combo_rejected", {"id": s.player_id, "name": s.name, "reason": why, "detail": r.detail,
@@ -926,7 +1027,7 @@ func _on_combo(s: Session, data: PackedByteArray) -> void:
 # Name-tag data changed (level up, another title picked).
 func _on_player_info(s: Session, data: PackedByteArray) -> void:
 	if not s.lim_event.allow(now_ms):
-		_limited(s)
+		_limited(s, "event")
 		return
 	var d := NetMessages.decode_player_info_c2s(data)
 	if d.is_empty() or s.role != P.ROLE_PLAYER:
@@ -942,7 +1043,7 @@ func _on_player_info(s: Session, data: PackedByteArray) -> void:
 
 func _on_gate(s: Session, data: PackedByteArray) -> void:
 	if not s.lim_event.allow(now_ms):
-		_limited(s)
+		_limited(s, "event")
 		return
 	var d := NetMessages.decode_gate_cross(data)
 	if d.is_empty() or not s.has_state:
@@ -981,7 +1082,7 @@ static func lap_board(venue: int, mode: int) -> String:
 
 func _on_map_select(s: Session, data: PackedByteArray) -> void:
 	if not s.lim_event.allow(now_ms):
-		_limited(s)
+		_limited(s, "event")
 		return
 	var d := NetMessages.decode_map_select(data)
 	if d.is_empty():
@@ -1010,19 +1111,20 @@ func _on_map_select(s: Session, data: PackedByteArray) -> void:
 			for o: Session in players.values():
 				if o.role == P.ROLE_PLAYER:
 					_send_spot_table(o)
+					_send_piece_table(o)
 			ServerLog.info("map_selected", {"map": map_id, "by": s.player_id, "name": s.name,
 					"load_ms": Time.get_ticks_msec() - t0, "players": player_count()})
 			return
 		why = "the map data could not be loaded"
 		map_list.remove_at(map_list.find(want))
-	stat_violations += 1
+	_violation(s, "map_select", {"map": want, "reason": why})
 	ServerLog.warn("map_select_rejected", {"id": s.player_id, "name": s.name, "map": want, "reason": why})
 	_send(s, NetMessages.encode_notice(P.NOTICE_INFO, "Map selection refused: " + why), P.CH_EVENT, true)
 
 
 func _on_player_mode(s: Session, data: PackedByteArray) -> void:
 	if not s.lim_event.allow(now_ms):
-		_limited(s)
+		_limited(s, "event")
 		return
 	var d := NetMessages.decode_player_mode_c2s(data)
 	if d.is_empty() or s.role != P.ROLE_PLAYER:
@@ -1044,6 +1146,12 @@ func _load_rails() -> void:
 	var id := map_id if not map_id.is_empty() else cfg.s("rail_map")
 	rails = null
 	rail_map_id = ""
+	# The placed pieces are filed under the same map id as the rail records.
+	if pieces.map_id != id or pieces.count() == 0:
+		var restored := pieces.open_map(id)
+		if not id.is_empty() and pieces.enabled:
+			ServerLog.info("spot_pieces_loaded", {"map": id, "pieces": restored, "per_player": pieces.per_player,
+					"per_map": pieces.per_map, "file": pieces.path_of(id) if not pieces.dir.is_empty() else "memory"})
 	if id.is_empty():
 		return
 	var t0 := Time.get_ticks_usec()
@@ -1096,7 +1204,7 @@ func _on_spot_result(s: Session, data: PackedByteArray) -> void:
 		_malformed(s, "spot_from_agent")
 		return
 	if not s.lim_spot.allow(now_ms):
-		_limited(s)
+		_limited(s, "spot")
 		return
 	var d := NetMessages.decode_spot_result(data)
 	if d.is_empty():
@@ -1112,14 +1220,14 @@ func _on_spot_result(s: Session, data: PackedByteArray) -> void:
 	# which has its own checks above, still stands.
 	if why == SpotRecordStore.OK and int(d.xp) > 0 \
 			and (now_ms - s.combo_ms > SPOT_COMBO_MS or not s.combo_grind or int(d.xp) > s.combo_xp):
-		stat_violations += 1
+		_violation(s, "spot_xp_without_combo", {"spot": spot, "xp": d.xp})
 		stat_spot_xp_dropped += 1
 		ServerLog.warn("spot_xp_dropped", {"id": s.player_id, "name": s.name, "spot": spot,
 				"reason": SpotRecordStore.REASON_NAMES[SpotRecordStore.REASON_COMBO], "xp": d.xp,
 				"combo_xp": s.combo_xp if now_ms - s.combo_ms <= SPOT_COMBO_MS else 0, "count": stat_spot_xp_dropped})
 		d.xp = 0
 	if why != SpotRecordStore.OK:
-		stat_violations += 1
+		_violation(s, "spot_" + SpotRecordStore.REASON_NAMES[why], {"spot": spot})
 		stat_spot_rejected += 1
 		boards.spots.rejected += 1
 		ServerLog.warn("spot_rejected", {"id": s.player_id, "name": s.name, "spot": spot,
@@ -1141,6 +1249,126 @@ func _on_spot_result(s: Session, data: PackedByteArray) -> void:
 	for board: StringName in changed:
 		ServerLog.info("spot_record", {"key": SpotRecordStore.key(rail_map_id, spot, mode, board), "holder": s.name,
 				"value": d.distance_cm if board == SpotRecordStore.BOARD_DISTANCE else d.xp})
+
+
+# --------------------------------------------------- Spot Builder pieces ----
+# docs/NETWORK.md 12f. A client asks; the server checks the request against
+# what it knows itself and tells everyone the result.
+
+func _piece_owner(s: Session) -> String:
+	return s.uid_hex
+
+
+# uid hex and "addr:<address>" of everyone connected -> their player id.
+func _piece_owner_ids() -> Dictionary:
+	var out := {}
+	for o: Session in players.values():
+		if o.role != P.ROLE_PLAYER:
+			continue
+		var hex := _piece_owner(o)
+		if not hex.is_empty():
+			out[hex] = o.player_id
+		out["addr:" + o.address] = o.player_id
+	return out
+
+
+func _pieces_have_map() -> bool:
+	return map_state == P.MAP_LOADED and not pieces.map_id.is_empty()
+
+
+# The whole piece table in pages (an empty table is still one packet, so the
+# client forgets the previous map's pieces).
+func _send_piece_table(s: Session) -> void:
+	var rows: Array = pieces.rows(_piece_owner_ids()) if (pieces.enabled and _pieces_have_map()) else []
+	var cap_player := pieces.per_player if pieces.enabled else 0
+	var i := 0
+	while true:
+		var n := mini(rows.size() - i, P.MAX_SPOT_PIECES_PER_PACKET)
+		var flags := (P.SPOT_FULL_BEGIN if i == 0 else 0) | (P.SPOT_FULL_END if i + n >= rows.size() else 0)
+		_send(s, NetMessages.encode_spot_pieces(flags, cap_player, pieces.per_map, rows, i, n), P.CH_BULK, true)
+		i += n
+		if i >= rows.size():
+			break
+
+
+func _broadcast_pieces_gone(ids: PackedInt64Array) -> void:
+	var i := 0
+	while i < ids.size():
+		var n := mini(ids.size() - i, P.MAX_SPOT_PIECE_GONE)
+		_broadcast(NetMessages.encode_spot_piece_gone(ids, i, n), P.CH_EVENT)
+		i += n
+
+
+func _piece_refused(s: Session, reason: int, what: String, detail: Dictionary = {}) -> void:
+	pieces.stat_refused += 1
+	_send(s, NetMessages.encode_spot_piece_refused(reason), P.CH_EVENT, true)
+	# Caps, range and "too close" are what an honest builder runs into; they
+	# are logged but only the ones a correct client never sends are violations.
+	var fields := {"id": s.player_id, "name": s.name, "addr": s.address, "what": what, "reason": P.SPR_NAMES[reason]}
+	fields.merge(detail)
+	ServerLog.info("spot_piece_refused", fields)
+	if reason == P.SPR_BOUNDS or reason == P.SPR_RANGE or reason == P.SPR_TILT or reason == P.SPR_NO_STATE:
+		_violation(s, "spot_piece_" + P.SPR_NAMES[reason], detail)
+
+
+func _on_piece_add(s: Session, data: PackedByteArray) -> void:
+	if s.role != P.ROLE_PLAYER:
+		_malformed(s, "piece_from_agent")
+		return
+	var d := NetMessages.decode_spot_piece_add(data)
+	if d.is_empty():
+		_malformed(s, "spot_piece_add")
+		return
+	if not s.lim_piece.allow(now_ms):
+		_limited(s, "piece")
+		_send(s, NetMessages.encode_spot_piece_refused(P.SPR_RATE), P.CH_EVENT, true)
+		return
+	var riders: Array = []
+	for o: Session in players.values():
+		if o.role == P.ROLE_PLAYER and o.has_state:
+			riders.append(Vector3(o.gx, o.gy, o.gz))
+	var owner_ids := _piece_owner_ids()
+	var pos: Vector3 = d.pos
+	var ground := NAN
+	if world_collision != null and world_collision.is_loaded(WorldCollision.chunk_id_at(pos.x, pos.z)):
+		ground = world_collision.height_at(pos)
+	var owner := _piece_owner(s)
+	var why := pieces.check_add(d, _pieces_have_map(), s.has_state, Vector3(s.gx, s.gy, s.gz), owner, s.address,
+			riders, ground, owner_ids)
+	if why != P.SPR_OK:
+		_piece_refused(s, why, "add", {"type": String(P.SPOT_PIECE_IDS[int(d.type)]), "x": pos.x, "y": pos.y, "z": pos.z})
+		return
+	var res := pieces.add(d, owner, s.address, s.name, int(Time.get_unix_time_from_system()), owner_ids)
+	var piece: SpotPieceStore.Piece = res.piece
+	if not (res.evicted as PackedInt64Array).is_empty():
+		_broadcast_pieces_gone(res.evicted)
+		ServerLog.info("spot_pieces_evicted", {"map": pieces.map_id, "count": (res.evicted as PackedInt64Array).size(),
+				"reason": "map cap reached, owners not connected"})
+	_broadcast(NetMessages.encode_spot_pieces(0, pieces.per_player, pieces.per_map, [pieces.row(piece, owner_ids)]), P.CH_BULK)
+	ServerLog.info("spot_piece_added", {"id": s.player_id, "name": s.name, "piece": piece.id, "map": pieces.map_id,
+			"type": String(P.SPOT_PIECE_IDS[piece.type]), "x": pos.x, "y": pos.y, "z": pos.z,
+			"mine": pieces.owned(owner, s.address), "total": pieces.count()})
+
+
+func _on_piece_remove(s: Session, data: PackedByteArray) -> void:
+	if s.role != P.ROLE_PLAYER:
+		_malformed(s, "piece_from_agent")
+		return
+	var d := NetMessages.decode_spot_piece_remove(data)
+	if d.is_empty():
+		_malformed(s, "spot_piece_remove")
+		return
+	if not s.lim_piece.allow(now_ms, 0.5):
+		_limited(s, "piece")
+		_send(s, NetMessages.encode_spot_piece_refused(P.SPR_RATE), P.CH_EVENT, true)
+		return
+	var why := pieces.remove(int(d.id), _piece_owner(s), s.address) if _pieces_have_map() else P.SPR_NO_MAP
+	if why != P.SPR_OK:
+		_piece_refused(s, why, "remove", {"piece": d.id})
+		return
+	_broadcast_pieces_gone(PackedInt64Array([int(d.id)]))
+	ServerLog.info("spot_piece_removed", {"id": s.player_id, "name": s.name, "piece": d.id, "map": pieces.map_id,
+			"total": pieces.count()})
 
 
 # -------------------------------------------------------- session scores ----
@@ -1169,7 +1397,7 @@ func _reset_scores() -> void:
 
 func _on_chat(s: Session, data: PackedByteArray) -> void:
 	if not s.lim_chat.allow(now_ms):
-		_limited(s)
+		_limited(s, "chat")
 		return
 	var d := NetMessages.decode_chat_c2s(data)
 	if d.is_empty() or (d.text as String).is_empty():
@@ -1207,7 +1435,7 @@ func _on_npc_batch(s: Session, data: PackedByteArray) -> void:
 		_malformed(s, "npc_batch_from_player")
 		return
 	if not s.lim_npc.allow(now_ms):
-		_limited(s)
+		_limited(s, "npc")
 		return
 	var count := NetCodec.batch_count(data, P.MSG_NPC_BATCH)
 	if count < 0 or P.BATCH_HEADER + count * P.NPC_RECORD_SIZE != data.size():
@@ -1220,7 +1448,7 @@ func _on_npc_batch(s: Session, data: PackedByteArray) -> void:
 	var off := P.BATCH_HEADER
 	for i: int in count:
 		if not npc_world.ingest_record(data, off, s.player_id, t):
-			stat_violations += 1
+			_violation(s, "npc_record", {"npc": data.decode_u16(off)})
 		off += P.NPC_RECORD_SIZE
 
 
@@ -1259,18 +1487,37 @@ func tick(dt: float, p_now_ms: int) -> void:
 		world.mark_sent()
 		_broadcast(NetMessages.encode_world_state(now_ms, world.to_dict()), P.CH_EVENT)
 
+	# The interest pass (relevance of every entity for every player, 1 - 2 ms
+	# with eight spread riders) never shares a tick with the NPC simulation
+	# when the next tick is free of it (tick_hz >= 2 x npc_hz): it waits one
+	# tick. Both in one tick were the worst case of the tick budget.
+	var npc_dt := 1.0 / cfg.i("npc_hz")
+	var npc_due := _npc_accum + dt >= npc_dt - 0.0001
 	_interest_timer -= dt
-	if _interest_timer <= 0.0:
+	if _interest_timer <= 0.0 and not (_inprocess and npc_due and _npc_accum + dt - npc_dt + dt < npc_dt - 0.0001):
 		_interest_timer = 1.0 / cfg.i("interest_hz")
 		_update_interest(1.0 / cfg.i("interest_hz"))
 
 	# NPC simulation + replication at npc_hz.
 	var npc_tick := false
+	var npc_part := -1                 # which half of the agents this tick stepped (-1 = all)
 	_npc_accum += dt
-	var npc_dt := 1.0 / cfg.i("npc_hz")
-	if _npc_accum >= npc_dt - 0.0001:
+	if _npc_second and _npc_accum < npc_dt - 0.0001:
+		# The second half of the NPC tick that began on the previous server tick.
+		_npc_second = false
+		npc_tick = true
+		npc_part = 1
+		npc_world.players = _npc_players
+		npc_world.tick(npc_dt, now_ms, 1)
+	elif _npc_accum >= npc_dt - 0.0001:
+		if _npc_second:
+			# The server fell behind (or the rates changed): finish the open half first.
+			_npc_second = false
+			npc_world.tick(npc_dt, now_ms, 1)
 		_npc_accum = minf(_npc_accum - npc_dt, npc_dt)
 		npc_tick = true
+		_npc_second = npc_split and _inprocess and _npc_accum + dt < npc_dt - 0.0001
+		npc_part = 0 if _npc_second else -1
 		npc_world.players = _npc_players
 		if sim != null:
 			sim.time_of_day = world.time_of_day / 3600.0
@@ -1282,7 +1529,7 @@ func tick(dt: float, p_now_ms: int) -> void:
 					s.sim_state[&"in_venue"] = now_ms - s.busted_ms < BUSTED_HOLD_MS
 					sim.set_player(s.player_id, Vector3(s.gx, s.gy, s.gz), s.vel, s.sim_state)
 			sim.pre_tick(npc_dt, now_ms)
-		npc_world.tick(npc_dt, now_ms)
+		npc_world.tick(npc_dt, now_ms, npc_part)
 
 	_radar_timer -= dt
 	var radar := _radar_timer <= 0.0
@@ -1292,7 +1539,7 @@ func tick(dt: float, p_now_ms: int) -> void:
 	for s: Session in players.values():
 		_relay_bikes(s)
 		if npc_tick and s.role == P.ROLE_PLAYER:
-			_send_npcs(s)
+			_send_npcs(s, npc_part)
 		if radar and s.role == P.ROLE_PLAYER and s.has_state:
 			_send_radar(s)
 
@@ -1345,15 +1592,46 @@ func _update_interest(dt: float) -> void:
 		var o := interest.update_relevance(s.player_id)
 		s.rel_players.clear()
 		s.rel_npcs.clear()
+		s.rel_player_div.clear()
+		s.rel_npc_div.clear()
+		# Rate LOD by distance, decided here (5 Hz) and not per record per tick:
+		# what is near the rider gets every tick, the middle distance every 2nd
+		# (`npc_far_divisor`-th for NPCs), the far end of the bubble every 4th.
+		var ox := s.gx
+		var oz := s.gz
+		var anchor := o.anchor
 		for id: int in o.relevant:
 			if id <= P.ID_PLAYER_LAST:
 				var src: Session = players.get(id)
 				if src != null:
 					s.rel_players.append(src)
+					var bd := 1
+					if _bike_near2 > 0.0 and s.has_state and src.has_state:
+						var bx := src.gx - ox
+						var bz := src.gz - oz
+						var b2 := bx * bx + bz * bz
+						if b2 > _bike_far2:
+							bd = 4
+						elif b2 > _bike_near2:
+							bd = 2
+					s.rel_player_div.append(bd)
 			else:
 				var a := npc_world.get_agent(id)
 				if a != null:
 					s.rel_npcs.append(a)
+					var nd := 1
+					if _npc_near2 <= 0.0 or not s.has_state:
+						# Distance LOD off: the player's own chunk at full rate.
+						nd = 1 if a.record[4] == anchor else _far_div
+					else:
+						var nx := a.gx - ox
+						var nz := a.gz - oz
+						var n2 := nx * nx + nz * nz
+						if n2 > _npc_far2:
+							nd = _far_div * 2
+						elif n2 > _npc_near2:
+							nd = _far_div
+					s.rel_npc_div.append(nd)
 		for id: int in o.entered:
 			if id > P.ID_PLAYER_LAST:
 				s.force_npc[id] = true
@@ -1375,10 +1653,26 @@ func _update_interest(dt: float) -> void:
 func _relay_bikes(s: Session) -> void:
 	var buf := _buf
 	var n := 0
-	var since := s.last_relay_tick
+	var divs := s.rel_player_div
+	var have_div := divs.size() == s.rel_players.size()
+	var sent := s.sent_rec
+	var idx := -1
 	for src: Session in s.rel_players:
-		if src.record_tick <= since or not src.has_state:
+		idx += 1
+		if not src.has_state:
 			continue
+		# Distance LOD: a far bike is relayed every 2nd / 4th tick (staggered by
+		# id); the newest record goes out on its turn, if this observer has not
+		# had it yet.
+		var div := divs[idx] if have_div else 1
+		if div > 1 and (tick_count + src.player_id) % div != 0:
+			continue
+		var last: int = sent.get(src.player_id, -1)
+		if src.record_tick <= last:
+			continue
+		sent[src.player_id] = src.record_tick
+		# A teleport flag in a record this observer skipped must not be lost.
+		var patch_teleport := src.teleport_tick > last
 		if n == 0:
 			NetCodec.begin_batch(buf, P.MSG_BIKE_BATCH, s.batch_seq, now_ms)
 		elif n >= P.MAX_BIKES_PER_BATCH or buf.size() + src.record.size() > P.MAX_PAYLOAD:
@@ -1389,6 +1683,9 @@ func _relay_bikes(s: Session) -> void:
 			n = 0
 		src.record.encode_s16(2, clampi(NetCodec.time_diff(now_ms, src.state_ms), -32767, 32767))
 		buf.append_array(src.record)
+		if patch_teleport:
+			var fo := buf.size() - src.record.size() + P.BIKE_RECORD_PREFIX + 35
+			buf.encode_u16(fo, buf.decode_u16(fo) | P.BF_TELEPORT)
 		n += 1
 	if n > 0:
 		NetCodec.set_batch_count(buf, n)
@@ -1397,7 +1694,9 @@ func _relay_bikes(s: Session) -> void:
 	s.last_relay_tick = tick_count
 
 
-func _send_npcs(s: Session) -> void:
+# `part` >= 0: only the agents of that id parity (the half NpcWorld.tick(part)
+# just stepped); -1 = all.
+func _send_npcs(s: Session, part: int = -1) -> void:
 	if s.rel_npcs.is_empty():
 		return
 	var buf := _buf
@@ -1407,20 +1706,23 @@ func _send_npcs(s: Session) -> void:
 	var key := w.keyframe_ticks
 	var force := s.force_npc
 	var any_force := not force.is_empty()
-	# Rate LOD: NPCs in the player's own chunk go out every NPC tick, those in
-	# the eight neighbouring chunks every `_far_div`-th tick (staggered by id).
-	var anchor := s.observer.anchor if s.observer != null else -1
-	var div := _far_div
+	# Rate LOD by distance (decided at the interest rate, see _update_interest):
+	# near NPCs go out every NPC tick, the others every `div`-th (staggered by id).
+	var divs := s.rel_npc_div
+	var have_div := divs.size() == s.rel_npcs.size()
+	var idx := -1
 	# One batch time per packet (in-process: this tick; agent mode: the agent's stamp).
 	var batch_ms := now_ms
 	for a: NpcAgent in s.rel_npcs:
-		if not a.awake:
+		idx += 1
+		if not a.awake or (part >= 0 and (a.id & 1) != part):
 			continue
+		var div := divs[idx] if have_div else 1
 		# Idle slots (dormant traffic, ABSENT pedestrians) are never drawn: the
 		# change to idle goes out once, no keyframes after that.
 		if a.changed_tick < t - div and NpcWorld.is_idle_slot(a.record[2] & P.NPC_TYPE_MASK, a.record[18]):
 			continue
-		if a.record[4] == anchor or div <= 1:
+		if div <= 1:
 			if a.changed_tick < t and ((t + a.id) % key) != 0 and not (any_force and force.has(a.id)):
 				continue
 		elif ((t + a.id) % div) != 0 or (a.changed_tick <= t - div and ((t + a.id) % key) >= div):
@@ -1438,11 +1740,13 @@ func _send_npcs(s: Session) -> void:
 			n = 0
 		buf.append_array(a.record)
 		n += 1
+		if part >= 0 and any_force:
+			force.erase(a.id)          # sent; the other half keeps its entries for its own tick
 	if n > 0:
 		NetCodec.set_batch_count(buf, n)
 		_send(s, buf, P.CH_NPC, false)
 		s.npc_seq = (s.npc_seq + 1) & 0xFFFF
-	if any_force:
+	if any_force and part < 0:
 		force.clear()
 
 

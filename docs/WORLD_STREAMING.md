@@ -337,7 +337,8 @@ edge) so the venue's own ground grid lies on top without z-fighting; outside it 
 terrain over the margin with a smoothstep. The venue floor is lifted 0.03 m above the pad level (pump track
 0.15 m: its lawn is at −0.1). The pad is a pure function of position and natural height, so the heights
 agree across chunk borders, in both terrain backends, in the colliders and on the server
-(`WorldCollision.set_pads(OranParkMap.venue_pads(world_data))`).
+(`WorldCollision.open()` installs the same three platforms from `ServerVenuePads`, a checked copy of
+`OranParkMap.venue_pads()`; inside a footprint the server height is the venue floor, pad level + lift).
 
 Inside the footprint grown by 2 m, building / road meshes and their collision triangles are removed
 (`_strip_mesh`, `_split_faces`). With the chosen sites nothing is removed today; the code path is there for
@@ -512,7 +513,7 @@ No physics server, no scene tree, works on the ARM64 headless build.
 ```gdscript
 var wc := WorldCollision.new()
 wc.open("res://assets/map_data")                       # false when the subset is missing
-wc.set_pads(OranParkMap.venue_pads(world_data))        # optional: same graded pads as the clients
+# open() has already installed the venue pads (ServerVenuePads); wc.set_pads([...]) replaces them
 wc.set_active_chunks(interest.active_chunks())         # loads new ids, drops the rest
 wc.height_at(pos) -> float                             # bilinear; NAN outside the active chunks
 wc.surface_at(pos) -> int                              # ebike::Surface 0..9 (water = Mud)
@@ -557,7 +558,7 @@ Server (`game/server/server_core.gd`):
 var world_collision := WorldCollision.new()                       # field
 # _init(), after npc_world is configured:
 if world_collision.open(MapRegistry.ORAN_PARK_DIR):
-	world_collision.set_pads(OranParkMap.venue_pads(_world_data))  # optional; needs a WorldData.open() on the server
+	# venue pads: installed by open() from ServerVenuePads (no WorldData needed on the server)
 	if npc_world.ctx != null:
 		npc_world.ctx.los_override = world_collision.line_of_sight
 # where the active chunk list changes (next to npc_world.set_active_chunks(active)):

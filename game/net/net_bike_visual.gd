@@ -11,6 +11,9 @@ const SAG := 0.3                   ## fraction of travel taken as the drawn rest
 var frame_color := Color(0.1, 0.55, 0.9)
 var rider_color := Color(0.5, 0.15, 0.15)
 var show_rider_placeholder := true
+## False after build(false): only the named nodes exist (a real bike visual
+## draws the bike), no box meshes.
+var has_meshes := false
 
 var wheelbase := 1.26
 var com_height := 0.62
@@ -58,10 +61,38 @@ func configure(spec: Dictionary) -> void:
 	_wheel_xf[1] = Transform3D(Basis.IDENTITY, rest[1])
 
 
-func build() -> void:
+func is_built() -> bool:
+	return _wheels.size() == 2
+
+
+## `meshes` = false: the nodes the rider rig and VFX look for ("Fork",
+## "WheelFront", "WheelRear", "Swingarm", "Rider") without anything drawn.
+func build(meshes := true) -> void:
 	for c: Node in get_children():
+		remove_child(c)
 		c.queue_free()
 	_wheels.clear()
+	has_meshes = meshes
+	if not meshes:
+		for i: int in 2:
+			var w := Node3D.new()
+			w.name = "WheelFront" if i == 0 else "WheelRear"
+			add_child(w)
+			_wheels.append(w)
+		_fork = Node3D.new()
+		_fork.name = "Fork"
+		add_child(_fork)
+		_swing_pivot = Vector3(0.0, -0.10, wheelbase * 0.10)
+		_swingarm = Node3D.new()
+		_swingarm.name = "Swingarm"
+		add_child(_swingarm)
+		_rider = Node3D.new()
+		_rider.name = "Rider"
+		add_child(_rider)
+		_rider_rest = Vector3(0.0, 0.52, wheelbase * 0.10)
+		_rider.visible = false
+		pose(0.0, SAG, SAG, 0.0, 0.0, Vector3.ZERO)
+		return
 	var frame_mat := _material(frame_color, 0.45, 0.3)
 	var dark_mat := _material(Color(0.08, 0.08, 0.09), 0.85)
 	var metal_mat := _material(Color(0.7, 0.72, 0.75), 0.35, 0.8)

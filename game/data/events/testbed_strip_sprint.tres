@@ -1,0 +1,36 @@
+[gd_resource type="Resource" script_class="EventDef" format=3]
+
+[ext_resource type="Script" path="res://events/event_def.gd" id="1_fqm53"]
+
+[resource]
+script = ExtResource("1_fqm53")
+id = &"testbed_strip_sprint"
+title = "Strip Sprint"
+description = "Flat out down the wheelie strip: 280 m, four gates."
+map_id = &"testbed"
+order = 10
+marker_position = Vector3(-14, 0, 16)
+start_position = Vector3(-20, 0, 10)
+route = PackedVector3Array(-20, 0, 10, -20, 0, -270)
+checkpoint_spacing = 70.0
+gate_width = 8.0
+medals = PackedFloat32Array(16.1, 18.1, 21)
+medals_by_tier = {
+1: PackedFloat32Array(25.7, 28.8, 33.5),
+2: PackedFloat32Array(16.1, 18.1, 21),
+3: PackedFloat32Array(12.8, 14.3, 16.6),
+4: PackedFloat32Array(11, 12.4, 14.3)
+}
+cash = PackedInt32Array(200, 90, 40)
+xp = PackedInt32Array(300, 140, 60)
+discipline = &"street_balance"
+reference = {
+"factors": [1.0, 1.12, 1.3],
+"notes": "",
+"rider": "EventPilot",
+"route_m": 280.0,
+"t1": 25.7,
+"t2": 16.09,
+"t3": 12.76,
+"t4": 11.0
+}

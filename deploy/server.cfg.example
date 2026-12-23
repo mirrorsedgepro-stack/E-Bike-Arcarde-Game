@@ -41,6 +41,17 @@ npc_mode="inprocess"
 spawn_agent=false
 npc_per_chunk=13
 npc_global_cap=240
+; Send rate by distance from each player (docs/NETWORK.md 10). Bikes nearer
+; than bike_lod_near_m go out every tick, up to bike_lod_far_m every 2nd,
+; beyond every 4th; NPCs nearer than npc_lod_near_m every NPC tick, up to
+; npc_lod_far_m every npc_far_divisor-th, beyond every 2 x that. About a
+; third less download per player in a busy bubble. 0 for a near distance
+; switches the rule off.
+bike_lod_near_m=120.0
+bike_lod_far_m=350.0
+npc_lod_near_m=150.0
+npc_lod_far_m=400.0
+npc_far_divisor=2
 
 ; Living world (traffic, pedestrians, police + heat). "" = demo cars only.
 ; "grid" = built-in procedural test city. A map id (e.g. "tokyo") needs its
@@ -95,6 +106,16 @@ combo_purse_cap=5000
 ; save, not an account: LAN trust is assumed. false = keep no ledgers.
 progression=true
 progression_max_players=4096
+
+; Spot Builder (docs/NETWORK.md 12f): players may place ramps and rails that
+; everyone on the map sees and rides. The server checks every request (share
+; per player and per LAN address, total per map, distance from the placer,
+; 4.5 m clear of every rider, one request a second) and keeps the pieces in
+; <state_dir>/spots/<map>.json. When a map is full, the oldest piece of a
+; player who is not connected makes room. false = nobody can build.
+spot_builder=true
+spot_pieces_per_player=16
+spot_pieces_per_map=96
 
 ; World
 time_of_day=43200.0

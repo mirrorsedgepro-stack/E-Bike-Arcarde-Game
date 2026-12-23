@@ -55,6 +55,7 @@ class Chunk:
 	var max_top := -1.0e9
 	var bytes := 0
 	var spill_keys := PackedInt32Array()     # global cells outside the chunk that list its buildings
+	var pads: Array = []                     # the pads that reach into this chunk
 
 
 var map_dir := "res://assets/map_data"
@@ -64,8 +65,13 @@ var lazy := false
 var height_lo := -32.0
 var height_hi := 480.0
 ## Terrain pads (objects with affects_chunk(cx, cz) and height(x, z, natural):
-## WorldPad). The server must apply the same pads as the clients' map.
+## ServerVenuePads.Pad, WorldPad). The server must apply the same pads as the
+## clients' map: open() installs the venue pads of the map the data belongs to
+## (ServerVenuePads); set_pads() replaces them. A pad is evaluated per query
+## on top of the bilinear field, so a 40 m platform is exact on a 15.6 m grid.
 var pads: Array = []
+## Map id from server/heightfields/index.json ("" = not stated).
+var map_id := ""
 var stats := {"chunks_loaded": 0, "chunks_unloaded": 0, "load_ms_total": 0.0, "los_queries": 0, "buildings": 0}
 
 var _chunks := {}                            # chunk id -> Chunk
@@ -86,12 +92,24 @@ func open(p_map_dir := "") -> bool:
 		return false
 	height_lo = float(doc.get("height_min_m", -32.0))
 	height_hi = float(doc.get("height_max_m", 480.0))
+	map_id = str(doc.get("map", ""))
 	available = true
+	set_pads(ServerVenuePads.for_map(map_id, map_dir))
 	return true
 
 
+## Replaces the pads (also for the chunks that are already loaded).
 func set_pads(p_pads: Array) -> void:
 	pads = p_pads
+	for c: Chunk in _chunks.values():
+		_assign_pads(c)
+
+
+func _assign_pads(c: Chunk) -> void:
+	c.pads = []
+	for pad: Object in pads:
+		if pad.call(&"affects_chunk", c.id % GRID, c.id / GRID):
+			c.pads.append(pad)
 
 
 static func chunk_id_at(x: float, z: float) -> int:
@@ -160,12 +178,7 @@ func _load(id: int) -> Chunk:
 		for i in NODES * NODES:
 			c.heights[i] = height_lo + float(hb.decode_u16(i * 2)) * k
 		c.has_heights = true
-		for pad: Object in pads:
-			if pad.call(&"affects_chunk", cx, cz):
-				for j in NODES:
-					for i in NODES:
-						var n := j * NODES + i
-						c.heights[n] = pad.call(&"height", c.ox + i * SPACING, c.oz + j * SPACING, c.heights[n])
+		_assign_pads(c)
 	var sb_path := map_dir.path_join("server/heightfields/%s.s8" % stem)
 	if FileAccess.file_exists(sb_path):
 		var sb := FileAccess.get_file_as_bytes(sb_path)
@@ -232,7 +245,8 @@ func _chunk_at(x: float, z: float) -> Chunk:
 
 # ------------------------------------------------------------------ queries ---
 
-## Ground height (ground truth grid: roads graded, building pads levelled) at
+## Ground height (ground truth grid: roads graded, building pads levelled,
+## venue pads applied: inside a venue this is the venue floor) at
 ## a global position, bilinear over the 15.6 m field. NAN outside the active chunks.
 func height_at(pos: Vector3) -> float:
 	var c := _chunk_at(pos.x, pos.z)
@@ -250,7 +264,10 @@ static func _height_in(c: Chunk, x: float, z: float) -> float:
 	var tz := fz - iz
 	var i := iz * NODES + ix
 	var h := c.heights
-	return lerpf(lerpf(h[i], h[i + 1], tx), lerpf(h[i + NODES], h[i + NODES + 1], tx), tz)
+	var y := lerpf(lerpf(h[i], h[i + 1], tx), lerpf(h[i + NODES], h[i + NODES + 1], tx), tz)
+	for pad: Object in c.pads:
+		y = pad.call(&"height", x, z, y)
+	return y
 
 
 ## ebike::Surface id (0..9) of the ground at a global position (nearest node of

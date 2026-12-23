@@ -62,6 +62,13 @@ public:
     }
     double get_volume() const { return volume_; }
     bool is_dualsense_active() const { return dualsense_.is_open(); }
+    // Options menu. rumble_gain scales every motor; road_gain scales only the
+    // continuous layers (surface texture and motor hum). The default road
+    // gain is 0: the pad moves for events, not for the whole ride.
+    void set_rumble_gain(double p_v) { rumble_gain_ = std::clamp(p_v, 0.0, 1.0); apply_gains(); if (rumble_gain_ <= 0.0) silence_haptics(); }
+    double get_rumble_gain() const { return rumble_gain_; }
+    void set_road_gain(double p_v) { road_gain_ = std::clamp(p_v, 0.0, 1.0); apply_gains(); }
+    double get_road_gain() const { return road_gain_; }
     // Game-side haptic events (see HapticsMixer::pulse / set_grind).
     void pulse(double p_low, double p_high, double p_seconds) {
         mixer_.pulse(static_cast<float>(p_low), static_cast<float>(p_high), p_seconds);
@@ -97,7 +104,8 @@ public:
             return;
         }
         if (sim != configured_for_) {  // new bike / preset rebuilt
-            mixer_.set_config(fb::HapticsConfig::from_spec(sim->spec()));
+            base_cfg_ = fb::HapticsConfig::from_spec(sim->spec());
+            apply_gains();
             mixer_.reset();
             synth_.set_config(fb::SynthConfig::from_spec(sim->spec()));
             configured_for_ = sim;
@@ -107,7 +115,7 @@ public:
         if (audio_enabled_) {
             synth_.set_state(tel, in);
         }
-        if (!haptics_enabled_) {
+        if (!haptics_enabled_ || rumble_gain_ <= 0.0) {
             return;
         }
         const fb::HapticsFrame &frame = mixer_.update(tel, in, p_delta);
@@ -180,6 +188,10 @@ protected:
         ClassDB::bind_method(D_METHOD("get_joypad_device"), &EBikeFeedback::get_joypad_device);
         ClassDB::bind_method(D_METHOD("set_volume", "volume"), &EBikeFeedback::set_volume);
         ClassDB::bind_method(D_METHOD("get_volume"), &EBikeFeedback::get_volume);
+        ClassDB::bind_method(D_METHOD("set_rumble_gain", "gain"), &EBikeFeedback::set_rumble_gain);
+        ClassDB::bind_method(D_METHOD("get_rumble_gain"), &EBikeFeedback::get_rumble_gain);
+        ClassDB::bind_method(D_METHOD("set_road_gain", "gain"), &EBikeFeedback::set_road_gain);
+        ClassDB::bind_method(D_METHOD("get_road_gain"), &EBikeFeedback::get_road_gain);
         ClassDB::bind_method(D_METHOD("is_dualsense_active"), &EBikeFeedback::is_dualsense_active);
         ClassDB::bind_method(D_METHOD("pulse", "low", "high", "seconds"), &EBikeFeedback::pulse);
         ClassDB::bind_method(D_METHOD("set_grind", "level", "roughness"), &EBikeFeedback::set_grind);
@@ -197,6 +209,15 @@ private:
         return tree ? Object::cast_to<EBikeBody3D>(tree->get_first_node_in_group(group_)) : nullptr;
     }
 
+    void apply_gains() {
+        fb::HapticsConfig c = base_cfg_;
+        c.rumble_gain = static_cast<float>(rumble_gain_);
+        c.texture_gain = static_cast<float>(road_gain_);
+        c.hum_gain = static_cast<float>(road_gain_);
+        c.ambient_floor = 0.04f;
+        mixer_.set_config(c);
+    }
+
     void silence_haptics() {
         if (!haptics_live_) {
             return;
@@ -211,6 +232,9 @@ private:
     }
 
     fb::HapticsMixer mixer_;
+    fb::HapticsConfig base_cfg_;
+    double rumble_gain_ = 0.6;
+    double road_gain_ = 0.0;
     fb::AudioSynth synth_;
     fb::DualSenseDevice dualsense_;
     const ebike::BikeSim *configured_for_ = nullptr;

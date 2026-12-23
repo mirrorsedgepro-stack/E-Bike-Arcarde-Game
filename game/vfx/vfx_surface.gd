@@ -34,6 +34,18 @@ const CLOD_SHARE: Array[float] = [0.0, 0.0, 0.0, 0.0, 0.7, 0.0, 1.0, 0.0, 0.8, 0
 ## Fraction of the roost that is airborne dust (mud is too wet to dust).
 const DUST_SHARE: Array[float] = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.25, 0.0, 0.45, 0.0]
 
+## Surfaces a dragging tail raises dust on (the soft ones: no sparks there).
+const SCRAPE_DUST_MASK := (1 << HARDPACK) | (1 << GRAVEL) | (1 << SAND) | (1 << GRASS) | (1 << MUD)
+
+## Tyre marks, every surface: how dark a full-strength mark is (dry sealed
+## surfaces take black rubber; wet and painted ones barely; loose ones a rut).
+const MARK_ALPHA: Array[float] = [1.0, 0.3, 0.3, 1.0, 0.75, 0.5, 0.9, 0.55, 0.7, 0.4]
+## Mark width relative to the tyre (a rut in loose ground is wider than the tread).
+const MARK_WIDTH: Array[float] = [1.0, 1.0, 1.0, 1.0, 1.3, 1.5, 1.5, 1.7, 1.25, 1.0]
+## Loose surfaces whose mark is disturbed ground (terrain colour, darker), not rubber.
+const RUT_MASK := (1 << HARDPACK) | (1 << GRAVEL) | (1 << MUD) | (1 << SAND) | (1 << GRASS)
+const RUBBER := Color(0.015, 0.015, 0.016)
+
 ## Placeholder terrain tint per surface (linear-ish sRGB picks for Sydney basin
 ## materials). Replaced at runtime by VfxDirector.set_terrain_tint() once the
 ## terrain exposes vertex-colour sampling.

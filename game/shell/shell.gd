@@ -15,11 +15,14 @@ extends RefCounted
 
 const MAIN_MENU_SCENE := "res://shell/main_menu.tscn"
 const LAUNCHER_SCENE := "res://maps/map_launcher.tscn"
+const TUTORIAL_SCENE := "res://shell/tutorial_map.tscn"
 const ENVIRONMENTS: PackedStringArray = ["day", "dusk", "night"]
 const ENVIRONMENT_TITLES: PackedStringArray = ["Day", "Dusk", "Night"]
 
 ## Lighting preset for the next launcher start ("" = the command line / map default). One-shot.
 static var pending_env := ""
+## What the main menu should open when it next starts ("multiplayer"). One-shot.
+static var menu_request := ""
 ## The command line was acted on (it is only read for the first scene).
 static var boot_handled := false
 
@@ -69,6 +72,45 @@ static func launch_map(tree: SceneTree, id: StringName, env: String = "", join: 
 	tree.root.add_child(loading)
 	loading.start(def, pending_env)
 	return true
+
+
+## Seconds the engine gets to shut down before the exit watchdog ends the process.
+const EXIT_WATCHDOG_S := ExitWatchdog.DEFAULT_S
+
+
+## Quits to the desktop: saves, frees the pointer, arms the exit watchdog and
+## asks the engine to quit. Every "quit" in the game goes through here.
+static func quit_game(tree: SceneTree, exit_code := 0) -> void:
+	if tree == null:
+		return
+	var save := tree.root.get_node_or_null(^"SaveGame")
+	for ride: Node in tree.get_nodes_in_group(&"shell_ride"):
+		ride.call(&"flush")                    # play time of the ride in progress
+	if save != null:
+		save.call(&"save_if_dirty")
+	var mouse := MouseCapture.instance()
+	if mouse != null:
+		mouse.force_visible()
+	arm_exit_watchdog()
+	tree.quit(exit_code)
+
+
+## Starts the exit watchdog (ExitWatchdog: ends the process if the engine
+## hangs at shutdown). Returns true when one was started.
+static func arm_exit_watchdog(seconds: int = EXIT_WATCHDOG_S) -> bool:
+	return ExitWatchdog.arm(seconds)
+
+
+## Leaves the current scene for the tutorial yard (TutorialMap; saves first).
+static func launch_tutorial(tree: SceneTree) -> void:
+	if tree == null:
+		return
+	var save := tree.root.get_node_or_null(^"SaveGame")
+	if save != null:
+		save.call(&"save_if_dirty")
+	boot_handled = true
+	tree.paused = false
+	tree.change_scene_to_file(TUTORIAL_SCENE)
 
 
 ## Leaves the ride for the main menu (saves first).

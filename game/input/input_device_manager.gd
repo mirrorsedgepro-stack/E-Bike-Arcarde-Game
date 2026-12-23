@@ -233,7 +233,15 @@ func _notification(what: int) -> void:
 			mouse.force_visible()
 		NOTIFICATION_APPLICATION_FOCUS_IN, NOTIFICATION_WM_WINDOW_FOCUS_IN:
 			mouse.focused = true
-		NOTIFICATION_WM_CLOSE_REQUEST, NOTIFICATION_PREDELETE:
+		NOTIFICATION_WM_CLOSE_REQUEST:
+			# The window's close button / Alt+F4: the engine quits by itself
+			# (auto accept quit); save first and make sure the process ends.
+			mouse.force_visible()
+			var save := get_node_or_null(^"/root/SaveGame")
+			if save != null and save.has_method(&"save_if_dirty"):
+				save.call(&"save_if_dirty")
+			ExitWatchdog.arm()
+		NOTIFICATION_PREDELETE:
 			if mouse != null:
 				mouse.force_visible()
 

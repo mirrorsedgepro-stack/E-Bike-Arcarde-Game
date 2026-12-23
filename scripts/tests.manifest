@@ -16,6 +16,7 @@
 #   perf     asserts on wall-clock timings: run alone after the others (and skipped by --ci)
 #   alone    timing-sensitive (real processes in real time): run alone after the others, also in CI
 #   native   needs a configured CMake build tree (EBIKE_CTEST_DIR, default build/template_release)
+#   python   needs numpy, Pillow, shapely and pyproj (scripts/assets/requirements-ci.txt); CI runs it in its own job
 #   lint
 #
 # A suite passes when the command exits 0, prints no engine error line
@@ -25,7 +26,7 @@
 # that can skip itself a regex, or the skip is counted as a pass.
 
 native ctest            | native        |                              | sh: ctest --test-dir "${EBIKE_CTEST_DIR:-build/template_release}" --output-on-failure -j4
-python unit tests       |               | ^OK                          | sh: python3 -m unittest discover -s scripts/assets/tests 2>&1
+python unit tests       | python        | ^OK                          | sh: python3 -m unittest discover -s scripts/assets/tests 2>&1
 shellcheck              | lint          |                              | sh: scripts/lint.sh
 
 headless ride           | core          | HEADLESS RIDE: PASS          | godot: --fixed-fps 120 res://tests/headless_ride.tscn
@@ -95,10 +96,13 @@ net lobby               |               |                              | godot: 
 net protocol4           |               |                              | godot: -s res://tests/net_protocol4_test.gd
 net server logic        |               |                              | godot: -s res://tests/net_server_logic_test.gd
 net spot records        |               |                              | godot: -s res://tests/net_spot_records_test.gd
+net spot pieces         |               |                              | godot: -s res://tests/net_spot_pieces_test.gd
 net client smoke        | net           |                              | godot: -s res://tests/net_client_smoke_test.gd
+net remote visual       |               | NET REMOTE VISUAL: [0-9]+ passed, 0 failed | godot: --fixed-fps 120 res://tests/net_remote_visual_test.tscn
 net integration         | net,slow,alone|                              | sh: NET_TEST_DIR="${TEST_TMP}/net" game/tests/net_integration.sh
 net lobby loopback      | net,assets    |                              | sh: game/tests/net_lobby_loopback.sh
 net spot loopback       | net           |                              | sh: game/tests/net_spot_loopback.sh
+net piece loopback      | net           | net_piece_loopback: [0-9]+ passed, 0 failed | sh: game/tests/net_piece_loopback.sh
 oran sim                | assets        | ORAN SIM TEST: [0-9]+ passed, 0 failed | godot: -s res://tests/oran_sim_test.gd
 oran play               | assets,slow   | ORAN PLAY TEST: [0-9]+ passed, 0 failed | godot: --fixed-fps 120 res://tests/oran_play_test.tscn
 oran net loopback       | net,assets,alone | oran_net_loopback: [0-9]+ passed, 0 failed | sh: game/tests/oran_net_loopback.sh
@@ -107,3 +111,20 @@ net netns               | net,netns     |                              | sh: gam
 
 police perf             | perf          |                              | godot: -s res://tests/police_perf_test.gd
 stunt perf              | perf          | PASS                         | godot: -s res://tests/stunt_perf_test.gd
+audio testbed           |               | AUDIO TESTBED TEST: PASS     | godot: -s res://tests/audio_testbed_test.gd
+tutorial                |               | TUTORIAL TEST: PASS          | godot: --fixed-fps 120 -s res://tests/tutorial_test.gd
+
+# Phase 5 QA: packaging, end-to-end play sessions and soak runs (docs/KNOWN_ISSUES.md lists the long variants).
+desktop shortcut        |               | DESKTOP SHORTCUT TEST: PASS  | sh: scripts/test_desktop_shortcut.sh
+packaged build          | slow          | PACKAGING TEST: PASS         | sh: scripts/test_packaging.sh
+soak short              | slow,alone    | SOAK: PASS                   | sh: game/tests/soak_test.sh --ci
+e2e play smoke          | assets,slow,alone | E2E PLAY: PASS           | sh: game/tests/e2e_play.sh tokyo kbm realistic --headless --short --steps=cruise,garage,pause --out="${TEST_TMP}/e2e_smoke"
+e2e lan                 | net,assets,slow,alone | E2E LAN: PASS         | sh: game/tests/e2e_lan.sh 3 --out="${TEST_TMP}/e2e_lan"
+
+event logic             | core          | EVENT LOGIC TEST: PASS       | godot: -s res://tests/event_logic_test.gd
+event ride              |               | EVENT RIDE TEST: [0-9]+ passed, 0 failed | godot: --fixed-fps 120 res://tests/event_ride_test.tscn
+event ride tokyo        | slow          | EVENT RIDE TEST: [0-9]+ passed, 0 failed | godot: --fixed-fps 120 res://tests/event_ride_test.tscn -- --map=tokyo --no-sim
+event ride oran         | assets,slow   | EVENT RIDE TEST: [0-9]+ passed, 0 failed | godot: --fixed-fps 120 res://tests/event_ride_test.tscn -- --map=oran_park --no-sim
+event ride traffic      | slow          | EVENT RIDE TEST: [0-9]+ passed, 0 failed | godot: --fixed-fps 120 res://tests/event_ride_test.tscn -- --map=tokyo --only=tokyo_courier
+event perf              | perf          | EVENT PERF TEST: PASS        | godot: --fixed-fps 120 res://tests/event_perf_test.tscn
+event online            | net,slow,alone | event_online: [0-9]+ passed, 0 failed | sh: game/tests/event_online.sh

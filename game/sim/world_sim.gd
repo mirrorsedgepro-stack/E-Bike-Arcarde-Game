@@ -32,6 +32,10 @@ const VEHICLE_MASK := ((1 << NetProtocol.NPC_TYPE_COUNT) - 1) & ~(1 << NetProtoc
 const STAT_WINDOW := 256
 ## Ticks between two player-centred population moves (5 per second).
 const FOCUS_PERIOD := 6
+## Ambient A* searches (traffic destinations, pedestrian strolls) per tick for
+## the whole population: two in one tick were the 10 ms spikes of the
+## eight-rider server (docs/NETWORK.md 12e). Police plan on their own budget.
+const PATH_SEARCHES_PER_TICK := 1
 ## Farthest an agent of a rider's own 3 x 3 chunks can be from that rider.
 const FOCUS_REACH_M := NetProtocol.CHUNK_SIZE * 3.0
 
@@ -215,6 +219,7 @@ func pre_tick(dt: float, p_now_ms: int) -> void:
 	tick_count += 1
 	_time_s += dt
 	traffic.pre_tick(p_now_ms)
+	ctx.path_searches_left = PATH_SEARCHES_PER_TICK
 	ctx.time_of_day = time_of_day
 	ctx.wetness = wetness
 	ctx.sync_agents(world.awake)

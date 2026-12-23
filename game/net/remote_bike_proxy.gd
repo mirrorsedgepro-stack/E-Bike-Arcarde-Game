@@ -14,6 +14,13 @@ extends Node3D
 ##   * group "remote_bikes".
 ## A VfxDirector with set_target(proxy) shows this rider's sparks and roost; a
 ## RiderRig child plays their tricks (NetWorldView attaches both).
+##
+## What is drawn: the player's roster bike, built by BikeVisuals exactly as on
+## the owner's machine (procedural mesh or the installed user model, paint /
+## wrap / bars / pegs from the "look" block of the loadout spec). NetBikeVisual
+## then only supplies the geometry (wheel rest points, steer axis) and its
+## boxes are not built; without game/vehicles (server pack), headless, or with
+## `real_visuals` off the boxes are the fallback.
 
 signal crashed(reason: int)
 signal landed(impact: float)
@@ -21,6 +28,15 @@ signal snapped
 
 const GROUP := &"remote_bikes"
 const P := preload("res://net/net_protocol.gd")
+const BIKE_VISUALS_SCRIPT := "res://vehicles/bike_visuals.gd"
+const LOOK_KEY := "look"               ## sub-dictionary of the loadout spec (see look_from())
+const LOOK_BARS: PackedStringArray = ["", "bars_wide", "bars_stunt", "bars_damper"]
+const LOOK_PATTERNS: PackedStringArray = ["factory", "solid", "stripe", "two_tone", "camo", "stars"]
+
+## Draw the real roster bike instead of the placeholder boxes.
+static var real_visuals := true
+## Also when running headless (tests; a headless client draws nothing).
+static var real_visuals_headless := false
 
 # Float channels in the interpolation buffer.
 enum { F_STEER, F_FORK, F_SHOCK, F_SPIN_F, F_SPIN_R, F_THROTTLE, F_RPM, F_SLIP_F, F_SLIP_R,
@@ -35,6 +51,19 @@ var is_npc := false
 var buffer := NetInterpBuffer.new(F_COUNT, I_COUNT)
 var visual: NetBikeVisual
 var spec: Dictionary = {}
+## Roster bike id of this player ("" = unknown): BikeVisuals picks the model /
+## procedural style from it.
+var bike_id := ""
+## Read by BikeVisuals when the bike id is not in the roster (native preset
+## 0..3 -> style) and when the spec carries no paint.
+var preset := 1
+var frame_color := Color(0.1, 0.55, 0.9)
+## Beyond this distance from the camera the bike mesh is not drawn (m).
+var draw_distance := 400.0
+## Beyond this the bike's bones are not posed any more (wheel spin, fork,
+## swingarm are not visible from there); re-evaluated by NetWorldView at 2 Hz.
+var pose_distance := 90.0
+var view_distance := 0.0           ## last camera distance NetWorldView measured
 
 # Duck-typed bike surface (see header).
 var linear_velocity := Vector3.ZERO
@@ -92,6 +121,8 @@ var _crash_count := 0
 var _was_crashed := false
 var _mass := 136.0
 var _built := false
+var _real: Node3D
+static var _bike_visuals: GDScript
 
 
 func _init() -> void:
@@ -106,20 +137,124 @@ func _init() -> void:
 func _ready() -> void:
 	add_to_group(GROUP)
 	add_child(visual)
-	visual.build()
 	_built = true
+	_rebuild_visual()
 	visible = false                    # until the first snapshot is rendered
 
 
 ## Applies a garage loadout spec (EBikeBody3D.get_spec() layout).
 func set_spec(p_spec: Dictionary) -> void:
+	set_loadout(bike_id, p_spec)
+
+
+## The player's roster bike and its spec (HELLO / PLAYER_LOADOUT). The spec's
+## optional "look" block carries paint, wrap pattern, bars and pegs.
+func set_loadout(p_bike_id: String, p_spec: Dictionary) -> void:
+	bike_id = p_bike_id
 	spec = p_spec
 	visual.configure(spec)
 	var bike_mass := float(spec.get("bike_mass", 58.0))
 	var rider: Dictionary = spec.get("rider", {})
 	_mass = bike_mass + float(rider.get("mass", 78.0))
 	if _built:
-		visual.build()
+		_rebuild_visual()
+
+
+## The drawn bike (ProceduralBikeVisual / ModelBikeVisual), null while the
+## placeholder boxes are shown.
+func get_real_visual() -> Node3D:
+	return _real if _real != null and is_instance_valid(_real) else null
+
+
+## Hands the drawn bike's grips / pegs / seat to a RiderRig child (the visual
+## also does this by itself four times a second while it is being posed).
+func push_rider_mounts() -> void:
+	var real := get_real_visual()
+	if real != null and real.has_method(&"get_rider_mounts"):
+		_bike_visuals.call(&"push_mounts", self, real.call(&"get_rider_mounts"))
+
+
+## Called by NetWorldView with the camera distance (2 Hz): far bikes stop
+## posing their bones.
+func set_view_distance(d: float) -> void:
+	view_distance = d
+	var real := get_real_visual()
+	if real != null:
+		var on := d <= pose_distance
+		if real.is_processing() != on:
+			real.set_process(on)
+
+
+## The "look" block a client adds to its loadout spec so everyone draws the
+## same bike: paint and accent as html colours, the wrap pattern, bars part,
+## the two visible garage flags and the native preset. Only plain numbers,
+## bools and short strings (NetMessages.spec_from_json accepts nothing else).
+static func look_from(cosmetics: Dictionary, flags: Dictionary, loadout: Dictionary, p_preset: int) -> Dictionary:
+	var look := {"preset": clampi(p_preset, 0, 3)}
+	var frame: Variant = cosmetics.get("frame")
+	if frame is Color:
+		look["frame"] = (frame as Color).to_html(false)
+		var accent: Variant = cosmetics.get("accent")
+		if accent is Color:
+			look["accent"] = (accent as Color).to_html(false)
+		var pattern := str(cosmetics.get("pattern", "factory"))
+		if LOOK_PATTERNS.has(pattern):
+			look["pattern"] = pattern
+	for key: String in ["scrape_bar", "stunt_pegs"]:
+		var v: Variant = flags.get(StringName(key), flags.get(key, false))
+		if v is bool and v:
+			look[key] = true
+	var bars := str(loadout.get(&"bars", loadout.get("bars", "")))
+	if bars != "" and LOOK_BARS.has(bars):
+		look["bars"] = bars
+	return look
+
+
+# Writes the node metadata BikeVisuals reads (the same keys the garage sets on
+# the local bike) from the bike id and the spec's look block. Everything a
+# peer sent is checked against an allow-list or parsed as a colour.
+func _apply_look() -> void:
+	var look_v: Variant = spec.get(LOOK_KEY)
+	var look: Dictionary = look_v if look_v is Dictionary else {}
+	set_meta(&"garage_bike_id", bike_id)
+	var pre: Variant = look.get("preset")
+	preset = clampi(int(pre), 0, 3) if (pre is float or pre is int) else 1
+	var cosmetics := {}
+	var frame := str(look.get("frame", ""))
+	if frame.length() <= 9 and Color.html_is_valid(frame):
+		cosmetics["frame"] = Color.html(frame)
+		frame_color = cosmetics.frame
+		var accent := str(look.get("accent", ""))
+		if accent.length() <= 9 and Color.html_is_valid(accent):
+			cosmetics["accent"] = Color.html(accent)
+		var pattern := str(look.get("pattern", "factory"))
+		cosmetics["pattern"] = pattern if LOOK_PATTERNS.has(pattern) else "factory"
+	set_meta(&"garage_cosmetics", cosmetics)
+	set_meta(&"garage_flags", {&"scrape_bar": is_same(look.get("scrape_bar"), true), &"stunt_pegs": is_same(look.get("stunt_pegs"), true)})
+	var bars := str(look.get("bars", ""))
+	set_meta(&"garage_loadout", {&"bars": bars} if bars != "" and LOOK_BARS.has(bars) else {})
+
+
+func _rebuild_visual() -> void:
+	_real = null
+	var want := real_visuals and (real_visuals_headless or DisplayServer.get_name() != "headless") \
+			and not is_npc and ResourceLoader.exists(BIKE_VISUALS_SCRIPT)
+	if want:
+		if _bike_visuals == null:
+			_bike_visuals = load(BIKE_VISUALS_SCRIPT) as GDScript
+		if _bike_visuals != null:
+			# Geometry nodes only: the rider rig's mounts and the VFX read them.
+			if not visual.is_built() or visual.has_meshes:
+				visual.build(false)
+			_apply_look()
+			_bike_visuals.call(&"refresh", self)
+			_real = _bike_visuals.call(&"current", self) as Node3D
+	if _real == null:
+		visual.build(true)
+		return
+	for mi: Node in _real.find_children("*", "MeshInstance3D", true, false):
+		(mi as MeshInstance3D).visibility_range_end = draw_distance
+		(mi as MeshInstance3D).gi_mode = GeometryInstance3D.GI_MODE_DISABLED
 
 
 func get_spec() -> Dictionary:

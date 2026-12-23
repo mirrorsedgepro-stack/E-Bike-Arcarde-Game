@@ -23,6 +23,15 @@ var bike_name := ""
 ## Handling mode shown after the bike name ("REALISTIC" / "ARCADE"; HandlingControl sets it).
 var handling_tag := ""
 
+## True: the engineering readout (power, volts, temperatures, lean, per-wheel
+## bars, frame rate). False: bike, power map, battery only. The riding scenes
+## follow the "hud_telemetry" setting (GameSettings.apply_hud); the testbed
+## keeps the full readout.
+var telemetry := true:
+	set(value):
+		telemetry = value
+		_apply_telemetry()
+
 var _bike: EBikeBody3D
 var _t: Dictionary
 var _text_timer := 0.0
@@ -94,6 +103,24 @@ func _ready() -> void:
 	_bars.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_bars.draw.connect(_draw_bars)
 	root.add_child(_bars)
+	_apply_telemetry()
+
+
+func _apply_telemetry() -> void:
+	if _bars == null:
+		return
+	_bars.visible = telemetry
+	_perf_label.visible = telemetry
+	_text_timer = 0.0
+
+
+## "STREET" plus what the map is doing to the front wheel right now.
+static func map_text(t: Dictionary) -> String:
+	var text := POWER_MAP_NAMES[clampi(int(t.get("power_map", 3)), 0, 3)]
+	var lift := float(t.get("lift_control", 0.0))
+	if lift > 0.05:
+		text += "  LIFT CONTROL %d%%" % roundi(lift * 100.0)
+	return text
 
 
 func refresh_bike_name() -> void:
@@ -122,21 +149,25 @@ func _process(delta: float) -> void:
 func _refresh_text() -> void:
 	var t := _t
 	_speed_label.text = "%d" % roundi(float(t.speed) * 3.6)
-	_info_label.text = "\n".join(PackedStringArray([
-		"km/h   %s" % (bike_name if handling_tag.is_empty() else "%s   [%s]" % [bike_name, handling_tag]),
-		"POWER  %5.1f kW   %4.0f Nm" % [t.power_kw, t.wheel_torque],
-		"BATT   %4.1f V  %+5.0f A  %3.0f%%" % [t.battery_voltage, t.battery_current, float(t.soc) * 100.0],
-		"MOTOR  %3.0f°C  ctrl %3.0f°C  derate %3.0f%%" % [t.motor_temp, t.ctrl_temp, float(t.thermal_derate) * 100.0],
-		"MAP    %s    REGEN %d" % [POWER_MAP_NAMES[clampi(t.power_map, 0, 3)], t.regen_level],
-		"LEAN  %+5.1f°   PITCH %+5.1f°" % [rad_to_deg(t.lean_angle), rad_to_deg(t.pitch_angle)],
-	]))
+	var head := "km/h   %s" % (bike_name if handling_tag.is_empty() else "%s   [%s]" % [bike_name, handling_tag])
+	if not telemetry:
+		_info_label.text = "%s\nMAP  %s\nBATT %3.0f%%    REGEN %d" % [head, map_text(t), float(t.soc) * 100.0, t.regen_level]
+	else:
+		_info_label.text = "\n".join(PackedStringArray([
+			head,
+			"POWER  %5.1f kW   %4.0f Nm" % [t.power_kw, t.wheel_torque],
+			"BATT   %4.1f V  %+5.0f A  %3.0f%%" % [t.battery_voltage, t.battery_current, float(t.soc) * 100.0],
+			"MOTOR  %3.0f°C  ctrl %3.0f°C  derate %3.0f%%" % [t.motor_temp, t.ctrl_temp, float(t.thermal_derate) * 100.0],
+			"MAP    %s    REGEN %d" % [map_text(t), t.regen_level],
+			"LEAN  %+5.1f°   PITCH %+5.1f°" % [rad_to_deg(t.lean_angle), rad_to_deg(t.pitch_angle)],
+		]))
 	_perf_label.text = "%d FPS\nphysics %.2f ms   bike sim %.0f µs" % [
 		Engine.get_frames_per_second(),
 		Performance.get_monitor(Performance.TIME_PHYSICS_PROCESS) * 1000.0,
 		_bike.get_sim_time_avg_usec(),
 	]
 	if t.crashed and message == "":
-		_message_label.text = "CRASHED: %s — press Reset" % CRASH_NAMES[clampi(t.crash_reason, 0, 5)]
+		_message_label.text = "CRASHED: %s   -   %s to get back on" % [CRASH_NAMES[clampi(t.crash_reason, 0, 5)], InputHub.label(&"reset_bike")]
 	elif message == "":
 		_message_label.text = ""
 	if _debug_label.visible:

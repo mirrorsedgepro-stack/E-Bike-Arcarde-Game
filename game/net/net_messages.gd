@@ -827,6 +827,148 @@ static func decode_spot_records(buf: PackedByteArray) -> Dictionary:
 	return _done(r, {"flags": flags, "records": records})
 
 
+# ----------------------------------------------- Spot Builder pieces ---------
+# Positions are GLOBAL map coordinates in whole centimetres (i32), the rotation
+# a unit quaternion as 4 x i16 (x 32767). The decoders refuse anything outside
+# the world, a type outside P.SPOT_PIECE_IDS and a quaternion that is not unit.
+
+static func _put_piece_xf(w: StreamPeerBuffer, pos: Vector3, rot: Quaternion) -> void:
+	w.put_32(clampi(roundi(pos.x * 100.0), -2147483647, 2147483647))
+	w.put_32(clampi(roundi(pos.y * 100.0), -2147483647, 2147483647))
+	w.put_32(clampi(roundi(pos.z * 100.0), -2147483647, 2147483647))
+	var q := rot.normalized() if rot.is_finite() and rot.length_squared() > 1e-6 else Quaternion.IDENTITY
+	for v: float in [q.x, q.y, q.z, q.w]:
+		w.put_16(clampi(roundi(v * 32767.0), -32767, 32767))
+
+
+# Reads x y z + quaternion into d.pos / d.rot. False when out of range.
+static func _get_piece_xf(r: NetReader, d: Dictionary) -> bool:
+	var x := r.s32() * 0.01
+	var y := r.s32() * 0.01
+	var z := r.s32() * 0.01
+	var q := Quaternion(r.s16() / 32767.0, r.s16() / 32767.0, r.s16() / 32767.0, r.s16() / 32767.0)
+	if not r.ok:
+		return false
+	if x < P.WORLD_MIN or x > P.WORLD_MAX or z < P.WORLD_MIN or z > P.WORLD_MAX or absf(y) > P.SPOT_PIECE_MAX_Y_M:
+		return false
+	var len2 := q.length_squared()
+	if len2 < 0.98 or len2 > 1.02:
+		return false
+	d["pos"] = Vector3(x, y, z)
+	d["rot"] = q.normalized()
+	return true
+
+
+# SPOT_PIECE_ADD C>S: type u8 (P.SPOT_PIECE_IDS index) | x i32 | y i32 | z i32 (cm, global) | quaternion 4 x i16
+static func encode_spot_piece_add(type: int, pos: Vector3, rot: Quaternion) -> PackedByteArray:
+	var w := _begin(P.MSG_SPOT_PIECE_ADD)
+	w.put_u8(clampi(type, 0, 255))
+	_put_piece_xf(w, pos, rot)
+	return w.data_array
+
+
+## { type, pos (global metres), rot }, {} when malformed.
+static func decode_spot_piece_add(buf: PackedByteArray) -> Dictionary:
+	var r := _reader(buf)
+	var d := {"type": r.u8()}
+	if not _get_piece_xf(r, d) or int(d.type) >= P.SPOT_PIECE_IDS.size():
+		return {}
+	return _done(r, d)
+
+
+# SPOT_PIECE_REMOVE C>S: piece id u32
+static func encode_spot_piece_remove(piece_id: int) -> PackedByteArray:
+	var w := _begin(P.MSG_SPOT_PIECE_REMOVE)
+	w.put_u32(piece_id & 0xFFFFFFFF)
+	return w.data_array
+
+
+static func decode_spot_piece_remove(buf: PackedByteArray) -> Dictionary:
+	var r := _reader(buf)
+	var d := {"id": r.u32()}
+	if not r.ok or int(d.id) == 0:
+		return {}
+	return _done(r, d)
+
+
+# SPOT_PIECES S>C: flags u8 (P.SPOT_FULL_*) | per-player cap u8 | per-map cap u8 | count u8 |
+# count x ( piece id u32 (never 0) | owner u16 (player id while the owner is connected, else 0) |
+#           type u8 | x y z i32 | quaternion 4 x i16 )
+# `pieces`: [{ id, owner, type, pos, rot }]; at most MAX_SPOT_PIECES_PER_PACKET from `start`.
+static func encode_spot_pieces(flags: int, cap_player: int, cap_map: int, pieces: Array, start: int = 0, count: int = -1) -> PackedByteArray:
+	var w := _begin(P.MSG_SPOT_PIECES)
+	var n := clampi(pieces.size() - start if count < 0 else count, 0, P.MAX_SPOT_PIECES_PER_PACKET)
+	w.put_u8(flags & (P.SPOT_FULL_BEGIN | P.SPOT_FULL_END))
+	w.put_u8(clampi(cap_player, 0, 255))
+	w.put_u8(clampi(cap_map, 0, 255))
+	w.put_u8(n)
+	for i: int in n:
+		var e: Dictionary = pieces[start + i]
+		w.put_u32(int(e.get("id", 0)) & 0xFFFFFFFF)
+		w.put_u16(clampi(int(e.get("owner", 0)), 0, 0xFFFF))
+		w.put_u8(clampi(int(e.get("type", 0)), 0, 255))
+		_put_piece_xf(w, e.get("pos", Vector3.ZERO), e.get("rot", Quaternion.IDENTITY))
+	return w.data_array
+
+
+## { flags, cap_player, cap_map, pieces: [{ id, owner, type, pos, rot }] }, {} when malformed.
+static func decode_spot_pieces(buf: PackedByteArray) -> Dictionary:
+	var r := _reader(buf)
+	var flags := r.u8()
+	var cap_player := r.u8()
+	var cap_map := r.u8()
+	var n := r.u8()
+	if not r.ok or n > P.MAX_SPOT_PIECES_PER_PACKET or (flags & ~(P.SPOT_FULL_BEGIN | P.SPOT_FULL_END)) != 0:
+		return {}
+	var pieces: Array = []
+	for i: int in n:
+		var d := {"id": r.u32(), "owner": r.u16(), "type": r.u8()}
+		if not _get_piece_xf(r, d) or int(d.id) == 0 or int(d.type) >= P.SPOT_PIECE_IDS.size() or int(d.owner) > P.ID_PLAYER_LAST:
+			return {}
+		pieces.append(d)
+	return _done(r, {"flags": flags, "cap_player": cap_player, "cap_map": cap_map, "pieces": pieces})
+
+
+# SPOT_PIECE_GONE S>C: count u8 (1..MAX_SPOT_PIECE_GONE) | count x piece id u32
+static func encode_spot_piece_gone(ids: PackedInt64Array, start: int = 0, count: int = -1) -> PackedByteArray:
+	var w := _begin(P.MSG_SPOT_PIECE_GONE)
+	var n := clampi(ids.size() - start if count < 0 else count, 0, P.MAX_SPOT_PIECE_GONE)
+	w.put_u8(n)
+	for i: int in n:
+		w.put_u32(ids[start + i] & 0xFFFFFFFF)
+	return w.data_array
+
+
+## { ids: PackedInt64Array }, {} when malformed.
+static func decode_spot_piece_gone(buf: PackedByteArray) -> Dictionary:
+	var r := _reader(buf)
+	var n := r.u8()
+	if not r.ok or n == 0 or n > P.MAX_SPOT_PIECE_GONE:
+		return {}
+	var ids := PackedInt64Array()
+	for i: int in n:
+		var id := r.u32()
+		if not r.ok or id == 0:
+			return {}
+		ids.append(id)
+	return _done(r, {"ids": ids})
+
+
+# SPOT_PIECE_REFUSED S>C: reason u8 (P.SPR_*, never SPR_OK)
+static func encode_spot_piece_refused(reason: int) -> PackedByteArray:
+	var w := _begin(P.MSG_SPOT_PIECE_REFUSED)
+	w.put_u8(clampi(reason, 1, P.SPR_COUNT - 1))
+	return w.data_array
+
+
+static func decode_spot_piece_refused(buf: PackedByteArray) -> Dictionary:
+	var r := _reader(buf)
+	var d := {"reason": r.u8()}
+	if not r.ok or int(d.reason) == P.SPR_OK or int(d.reason) >= P.SPR_COUNT:
+		return {}
+	return _done(r, d)
+
+
 # ----------------------------------------------------------------- CHAT -----
 # C>S: text str8        S>C: player_id u16 (0 = server) | text str8
 

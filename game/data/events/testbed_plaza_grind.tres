@@ -1,0 +1,31 @@
+[gd_resource type="Resource" script_class="EventDef" format=3]
+
+[ext_resource type="Script" path="res://events/event_def.gd" id="1_wpj3l"]
+
+[resource]
+script = ExtResource("1_wpj3l")
+id = &"testbed_plaza_grind"
+title = "Long Bar"
+description = "Longest single grind on the plaza's 32 m bar in 60 seconds."
+map_id = &"testbed"
+type = 2
+order = 30
+marker_position = Vector3(56, 0, 44)
+start_position = Vector3(60, 0, 50)
+start_yaw_deg = -90.0
+route = PackedVector3Array()
+spot_id = &"pump_plaza_longbar_01"
+medals = PackedFloat32Array(28, 18.5, 9)
+cash = PackedInt32Array(250, 100, 40)
+xp = PackedInt32Array(400, 180, 70)
+discipline = &"rail_spot"
+reference = {
+"factors": [0.9, 0.6, 0.3],
+"notes": "",
+"rider": "EventPilot",
+"route_m": 0.0,
+"t1": 31.4,
+"t2": 31.4,
+"t3": 31.4,
+"t4": 31.4
+}

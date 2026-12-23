@@ -9,7 +9,7 @@
 Description=E-Bike Simulator LAN dedicated server
 Documentation=file:///opt/ebike-server/README.md
 Wants=network-online.target
-After=network-online.target nftables.service
+After=network-online.target ebike-firewall.service nftables.service
 # Do not restart-loop on a broken configuration.
 StartLimitIntervalSec=60
 StartLimitBurst=5

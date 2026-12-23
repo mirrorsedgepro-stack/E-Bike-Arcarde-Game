@@ -65,13 +65,25 @@ if [[ -f "${PKG}/${APP}.png" ]]; then
 fi
 [[ -f "${PKG}/${APP}.svg" ]] && install -m 0644 "${PKG}/${APP}.svg" "${ICONS}/scalable/apps/${APP}.svg"
 
+# Exec= value: the path as one quoted argument (desktop entry specification:
+# backslash, double quote, backtick and dollar are escaped, % is doubled).
+exec_quote() {
+    local v="$1"
+    v="${v//\\/\\\\}"
+    v="${v//\"/\\\"}"
+    v="${v//\`/\\\`}"
+    v="${v//\$/\\\$}"
+    v="${v//%/%%}"
+    printf '"%s"' "${v}"
+}
+
 write_entry() {   # $1 = file, $2 = icon value
     cat >"$1" <<ENTRY_EOF
 [Desktop Entry]
 Type=Application
 Name=${NAME}
 Comment=Electric bike stunt and street riding simulator${VERSION_TEXT:+ (${VERSION_TEXT})}
-Exec="${PKG}/${APP}.sh"
+Exec=$(exec_quote "${PKG}/${APP}.sh")
 Path=${PKG}
 Icon=$2
 Terminal=false

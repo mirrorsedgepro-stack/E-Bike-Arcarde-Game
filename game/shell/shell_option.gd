@@ -102,9 +102,12 @@ func step(direction: int) -> bool:
 	elif next < lo:
 		next = hi if wrap else lo
 	if next == value:
+		if direction != 0:
+			ShellTheme.sound(&"deny")           # the end of a slider
 		return false
 	value = next
 	_refresh()
+	ShellTheme.sound(&"move")
 	value_changed.emit(value)
 	return true
 

@@ -1,9 +1,9 @@
 # Game shell
 
 Everything around the ride: main menu, save slots, map select, loading
-screen, settings, first-run flow, the pause menu's extra rows and the in-ride
-map. Code lives in `game/shell/`, `game/ui/ride_map*.gd` and
-`game/settings/game_settings.gd`.
+screen, settings, first-run flow, tutorial, help, events page, the pause
+menu's extra rows and the in-ride map. Code lives in `game/shell/`,
+`game/ui/` and `game/settings/game_settings.gd`.
 
 ## Starting the game
 
@@ -15,7 +15,9 @@ map. Code lives in `game/shell/`, `game/ui/ride_map*.gd` and
 | `godot --path game res://maps/map_launcher.tscn` | the launcher's default map (unchanged) |
 | `... -- --menu` | main menu, on either scene; wins over `--map=` |
 
-Other flags: `--no-first-run` skips the first-run screens, `--save-dir=<dir>`
+Other flags: `--no-first-run` skips the first-run screens (and with them the
+tutorial offer), `--no-exit-watchdog` turns the quit watchdog off (see
+Quitting), `--save-dir=<dir>`
 keeps all saves in that folder (tests and screenshots use it so the player's
 saves are never touched), `--quality=` / `--scale=` still override the saved
 graphics settings for that run.
@@ -34,11 +36,16 @@ keyboard and controller all work: D-pad / stick / arrows move, A / Enter
 select, B / Esc go back, left / right change an option, LB / RB or Q / E
 switch tabs. The prompt row at the bottom shows the glyphs of the device in
 use (`ShellPromptBar`, via `InputGlyph`), and the pointer is released through
-`MouseCapture.watch_menu`.
+`MouseCapture.watch_menu`. Menus play the `GameAudio.ui()` sounds: `move` when
+the focus moves or an option steps, `accept` on a button, `back` on B / Esc,
+`deny` on a greyed row, at the end of a slider and on B where there is nothing
+to go back to (`ShellTheme.sound`, which also counts the calls for the tests;
+silent in headless runs).
 
 - **Main menu** (`menu_home.gd`, `main_menu.gd`): Continue (last map of the
-  last played slot; greyed until there is one), Play, Multiplayer, Garage,
-  Settings, Save slot N, Quit. Background: the active bike with its rider on
+  last played slot; greyed until there is one), Play, Events, Multiplayer,
+  Garage, Settings, Help and tutorial, Save slot N, Quit. The build's
+  `BuildInfo.version_string()` is in the bottom right corner. Background: the active bike with its rider on
   a slowly orbited turntable: one bike, one floor disc, one shadowed light.
 - **Play / map select** (`map_select.gd`, `map_select_model.gd`): every
   playable map in `MapRegistry` with title, description, size, installed or
@@ -50,32 +57,101 @@ use (`ShellPromptBar`, via `InputGlyph`), and the pointer is released through
   thread (first 30 % of the bar), then follows any `load_progress` signal the
   map emits (Oran Park's chunk streamer) and fades once the map session has
   been up for a few frames. Gives up after 90 s and shows the map anyway.
-- **Multiplayer**: the existing LAN browser; connecting goes through the
-  loading screen into the existing join flow.
+- **Multiplayer**: the existing LAN browser, with the shell's colours and a
+  20 px font through `ShellTheme.control_theme()` (its default 16 px font was
+  11 px tall at 1280x720); connecting goes through the loading screen into
+  the existing join flow.
 - **Garage**: the existing garage menu for the active slot.
 - **Settings** (`settings_screen.gd`), four tabs:
-  - Graphics: quality preset (calls `Quality.apply`), resolution scale
-    (Preset or 50 - 100 %), upscaler (preset default / bilinear / FSR), V-Sync,
-    fullscreen.
-  - Audio: master, effects and music volume. The `SFX` and `Music` buses are
-    created at start if the project has none; players left on `Master` are
-    routed to `SFX`. Nothing plays on `Music` yet.
+  - Graphics: quality preset, in order of quality: Low, Mini PC, Balanced,
+    High (`Quality.Preset` 3, 0, 1, 2; calls `Quality.apply`), resolution
+    scale (Preset or 50 - 100 %), upscaler (preset default / bilinear / FSR),
+    V-Sync, frame rate cap (Off, 30 .. 144; `Engine.max_fps`), fullscreen.
+    The engine arguments `--max-fps`, `--fixed-fps` and `--disable-vsync`
+    win over the saved cap and V-Sync for that run (benchmarks rely on it).
+  - Audio: master, effects, ambience and music volume, one slider per bus of
+    `AudioBuses` (`Master`, `SFX`, `Ambience`, `Music`).
   - Gameplay: handling mode, rail highlight (auto / on / off), link to the
     existing controls and key-binding screen.
-  - HUD: speed readout, stunt HUD, scoreboard, minimap, input prompts, rider
-    name tags.
+  - HUD: speed readout, stunt HUD, scoreboard, minimap, button prompts,
+    riding hints, rider name tags, telemetry readout (off by default: the
+    ride HUD is then speed, bike, handling mode, power map with LIFT CONTROL,
+    battery and regen; on adds the bars, wheel loads and frame times).
 - **Save slots** (`slot_picker.gd`): three cards with rider level, cash, bike
   count, time ridden, last map and handling. A / Enter makes a slot active,
   Del / X empties one after a confirmation (default answer: keep).
 - **First run** (`first_run.gd`): shown once. Page 1 asks Realistic or Arcade
   (cannot be skipped), page 2 is a one-screen controls primer for the device
-  in use.
+  in use with two buttons: "Ride the tutorial" and "Skip to the menu".
+- **Help and tutorial** (`ui/help_screen.gd`, text in `ui/help_content.gd`):
+  "How to ride", seven pages: riding, power maps and lift control, Realistic
+  and Arcade, wheelies and stances, jumps and air tricks, grinds (with
+  pop-off), cameras and tools. Every row shows the buttons of the device in
+  use and follows rebinding. "Play the tutorial" starts the tutorial again.
+  The same screen is "How to ride" in the pause menu.
+- **Events** (`events_screen.gd`): the events of `EventCatalog.menu_rows()`
+  grouped by map, with type, description, medal targets, rewards and the
+  slot's best. A / Enter starts the event: the map loads behind the loading
+  screen and `EventsAdapter.start_pending` then asks the map's
+  `EventDirector` (the city maps and the testbed have one) to start it,
+  until it accepts or two minutes have passed.
+  Events that are locked or on a map that is not installed say why instead.
+  All access goes through `EventsAdapter` (`events_adapter.gd`), which loads
+  the catalogue by path and returns an empty list when it is absent or
+  broken; the page then says there are no events.
+
+## Tutorial
+
+`Shell.launch_tutorial(tree)` loads `res://shell/tutorial_map.tscn`
+(`TutorialMap`, a `MapSession` built in code: a flat pad, a kicker, a deck
+with a rail; no asset files). `TutorialGuide` shows one step at a time in a
+panel at the top, with the buttons of the device in use and a progress bar,
+and `TutorialModel` holds the rules (pure, `update(dt, state)`).
+
+| Step | Bike | Done when |
+| --- | --- | --- |
+| Throttle | tier 1 starter | 23 km/h held for 0.25 s |
+| Brakes | | stopped after rolling |
+| Steer and lean | | 40 degrees of turn each way, both wheels down |
+| Power maps | lent `southerly_20`, in STREET | switched to another map and back |
+| Wheelie | | front wheel up for 1 s in total |
+| Jump | | 0.22 s with both wheels off the kicker |
+| Grind | | 0.6 s on the rail in total |
+| The garage | | opened and closed |
+| Riding with others | | a card: Main menu, Find a LAN game, Keep riding here |
+
+- The first steps are on the tier 1 starter bike whatever the player owns.
+  From the power-map step on the rider is lent a bigger bike, because the
+  starter has one map and cannot lift its front wheel (3 degrees with the
+  weight back and the throttle pinned), and the tier 2 bikes do not lift it
+  in STREET either. Nothing is bought or saved by the loan; "Keep riding
+  here" puts the rider back on their own bike.
+- The grind lane is a 0.6 m deck with a level rail from its end: riding
+  straight off the end locks the pegs on in both handling modes.
+- Skipping: Enter (keyboard) or the pause menu's "Skip this step" skips one
+  step, "End tutorial" leaves. The back-to-spawn key (Backspace) puts the
+  bike back at the step's start. Riding hints are off while the tutorial
+  runs.
+- `tutorial_done` (global settings) is set when the tutorial ends or is
+  left. It is offered once by the first-run flow, which `--no-first-run`
+  skips, and can be replayed from Help and tutorial at any time.
+- The yard is not a `MapRegistry` map: it never becomes the slot's last map
+  and has no ride map and no LAN client.
 
 ## In the ride
 
 - **Pause menu** rows: Resume, Map (maps with roads), Garage, Settings,
-  Controls, Handling, Return to main menu, Quit to desktop. Settings opens
-  over the pause menu and applies at once.
+  Controls, How to ride, Handling, Return to main menu, Quit to desktop.
+  Settings and How to ride open over the pause menu; settings apply at once.
+- **Prompt row** (top left, `RideControls.RIDE_PROMPTS`): throttle, brakes,
+  wheelie, hop, stunt, power map, camera, pause. Glyphs of the device in use.
+- **Riding hints** (`ui/ride_hints.gd`, under the prompt row): a short text
+  with its buttons when something happens for the first times in a session:
+  front wheel up, in the air, lift control stepping in, a loop-out, a crash,
+  a rail nearby, pegs on a rail, and what the handling mode changes. Each
+  hint shows twice per session at most (the rail hint three times) and they
+  can be turned off (Settings, HUD, Riding hints). `RideHints.pick(state,
+  shown)` is the pure choice.
 - **Venue scenes** now carry `RideControls` like the city maps: Esc pauses,
   P is the drone camera. The venue's own keys became remappable actions:
   next layout `L` (`venue_next_layout`), next start point `O`
@@ -90,6 +166,40 @@ use (`ShellPromptBar`, via `InputGlyph`), and the pointer is released through
 - `ShellRide.attach(session, host)` is the one hook the maps call
   (`map_gameplay.gd`, `venue_scene.gd`); it adds the ride map and pause rows,
   applies the HUD toggles, records the last map and counts play time.
+
+## Quitting
+
+`Shell.quit_game(tree)` is the one way out (main menu Quit, pause menu Quit
+to desktop): it lets every `shell_ride` node record its play time, saves,
+frees the pointer, arms the exit watchdog and calls `quit()`. Closing the
+window saves and arms the watchdog too.
+
+The watchdog exists because the engine can hang at exit on Wayland. Measured
+with `game/tests/quit_probe.sh` under a private `kwin_wayland --virtual`:
+
+| Run | Result |
+| --- | --- |
+| Quit from the main menu, 12 runs, no watchdog | 0 hung |
+| Quit from the pause menu in Tokyo, 12 runs under gdb, no watchdog | 2 hung |
+| The same, 12 runs with `--no-exit-watchdog` | 2 hung |
+| The same, 24 runs with the watchdog | 0 hung; 2 runs were ended by the watchdog after 4.06 s and 4.07 s |
+
+In both hung runs gdb shows the main thread inside the engine's shutdown,
+joining the display server's "Wayland Events" thread, and that thread blocked
+in `poll()`; no game script or game thread is on any stack
+(`STACKS=1 game/tests/quit_probe.sh --ride=tokyo` writes them to
+`build/quit_probe/hang_<n>.txt`). By then the game's own quit path has
+finished: the save is written before `quit()` is called. So the hang is in
+the engine, not in the game's quit path, and it has only been seen under the
+virtual compositor; a real desktop session was not tested.
+
+The watchdog (`ExitWatchdog.arm`, `game/input/exit_watchdog.gd`, Linux with a
+display only; it depends on nothing else because the input autoload uses it
+and that one is in the dedicated server's pack) starts a
+small shell helper before `quit()`. After 4 s it kills the game's process if
+that process is still the same one (it compares the start time in
+`/proc/<pid>/stat`). A normal exit takes 0.2 to 0.4 s, so the helper usually
+finds nothing to do.
 
 ## Save slots on disk
 
@@ -116,7 +226,7 @@ user://saves/backup/                       legacy copy, emptied slots, corrupt f
 
 Per slot: progression, wallet, garage, scores, lap times, handling mode, rail
 highlight. Global (`global.json`): graphics, audio, HUD toggles, player name,
-first-run flag.
+first-run flag, tutorial flag.
 
 ## Tests
 
@@ -125,7 +235,12 @@ godot --headless --path game -s res://tests/shell_save_test.gd       slots, migr
 godot --headless --path game -s res://tests/shell_settings_test.gd   settings round trip, buses
 godot --headless --path game -s res://tests/shell_menu_test.gd       menus by synthetic key / pad events, map listing, venue keys
 godot --headless --path game -s res://tests/ride_map_test.gd         map model and markers
+godot --headless --path game --fixed-fps 120 -s res://tests/tutorial_test.gd   tutorial rules, help and hint content, and the tutorial ridden in both handling modes
 game/tests/shell_shots.sh                                            rendered PNG of every screen -> build/shell_shots/
+RES=1280x720 game/tests/shell_shots.sh                               the same at 1280x720
+SCRIPT=tutorial_test.gd game/tests/shell_shots.sh                    PNG of every tutorial step
+game/tests/quit_probe.sh [runs] [--ride=tokyo] [--no-exit-watchdog]  repeated rendered quits, counts hangs (not in the manifest)
 ```
 
-All four headless tests are in `scripts/tests.manifest` with the `core` tag.
+The first four headless tests are in `scripts/tests.manifest` with the `core`
+tag; `tutorial` is there without it.

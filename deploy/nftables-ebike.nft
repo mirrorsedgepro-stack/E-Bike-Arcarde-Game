@@ -11,11 +11,15 @@
 #
 #   Test:     sudo nft -c -f deploy/nftables-ebike.nft
 #   Load:     sudo nft -f deploy/nftables-ebike.nft
-#   Persist:  Arch:   copy to /etc/nftables.d/ebike.nft and add
-#                     `include "/etc/nftables.d/*.nft"` to /etc/nftables.conf,
-#                     then `systemctl enable --now nftables`
-#             Debian: same with /etc/nftables.conf (it already includes
-#                     /etc/nftables.d/*.nft on recent releases; check)
+#   Persist:  copy to /etc/nftables.d/ebike.nft and enable the unit that
+#             loads ONLY that file (deploy/ebike-firewall.service, also
+#             printed by `deploy/firewall-apply.sh --print-unit`):
+#               sudo install -D -m 0644 deploy/nftables-ebike.nft /etc/nftables.d/ebike.nft
+#               sudo install -m 0644 deploy/ebike-firewall.service /etc/systemd/system/
+#               sudo systemctl daemon-reload && sudo systemctl enable --now ebike-firewall.service
+#             Do NOT enable nftables.service for this: its /etc/nftables.conf
+#             normally begins with `flush ruleset` and wipes every other
+#             table on the host (docker, VPN, panel).
 #   Remove:   sudo nft delete table inet ebike
 #
 # PREFER deploy/firewall-apply.sh: it detects this machine's LAN interface

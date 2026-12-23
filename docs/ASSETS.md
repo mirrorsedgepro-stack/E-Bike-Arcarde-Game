@@ -777,21 +777,74 @@ Details, the per-bike table and the garage hook-up: `game/garage/README.md`,
 "Bike visuals". Test: `game/tests/bike_visuals_test.gd` (headless);
 pictures: `game/tests/bike_visual_shots.sh` -> `build/asset_shots/bikes/`.
 
+The three tier-3 bikes share the "perf" style but not the shape (variant in
+`BikeData.VISUALS`): 0 an enduro (high front guard, wire wheels, long tail,
+hand guards), 1 a naked street bike (round headlight with a small plate,
+tyre-hugging front fender, cast wheels, short kicked tail), 2 a faired sport
+bike (nose cowl with twin lamps and a dark screen, side fairings, belly pan,
+seat hump, cast wheels). 4,988 - 5,276 triangles each.
+
+Dirt: the bike shader and the rider shader (`rider_mesh_builder.gd`) take the
+instance uniforms `mud_amount`, `dust_amount`, `wetness` and `coat_plane`
+that `VfxDirtAccumulator` pushes (mud climbs from the wheels up, dust is an
+even film, wet darkens and smooths). `VfxDirector` registers what the bike's
+children return from `get_dirt_meshes()` (`ProceduralBikeVisual`, `RiderRig`)
+twice a second, so the dirt follows a bike or rider that was rebuilt. A user
+model (`ModelBikeVisual`) keeps its own materials and shows no dirt.
+
+User models (`BikeData.MODEL_BIKES`, see `docs/USER_MODELS.md`) can carry
+`model_scale` (uniform scale; the row's wheelbase and wheel radii have to
+match) and `fit` (`handlebar` / `pegs`: build a bar with grips, levers and a
+stem, and footpegs, at the rider mounts, for a model that has nothing there;
+`bar_pivot` / `bar_axis`: what that bar turns about). The step-through model
+uses both: scale 1.0625 (wheelbase 1.70 m, the catalog limit) and a bar and
+pegs of its own.
+
+In-game pictures: `game/tests/ride_shots.tscn` (needs a display; usage in the
+script) rides a roster bike on a map through idle / cruise / steer / lean /
+wheelie / crouch / brake / crash and, on the testbed, over each of the ten
+surface strips, writes a sheet per step from the chase camera, the side and
+the front, and reports what draws the rider (a visible placeholder capsule is
+a failure) and what the VFX director shows. `game/tests/hitch_probe.tscn`
+times the frames around the first crashes.
+
+Tyre marks and dust per surface (`VfxSurface`, test "every one of the 10
+surfaces ..." in `vfx_logic_test.gd`): a sliding or spinning wheel leaves a
+mark on every surface (black rubber on dry asphalt and pump tarmac, a faint
+smear on wet road, paint and timber, a dark rut in the ground's colour on
+hardpack, gravel, mud, sand and grass); smoke on the dry sealed ones, spray
+on wet, roost / chips / sand fan on the loose ones (also for a braked slide
+or a drift, not only wheelspin); a dragging tail sparks on hard surfaces and
+raises dust on loose ones; landing puffs everywhere, in the surface's colour.
+
 ---
 
 ## Audio (procedural, no asset files)
 
 All game sound is synthesised at run time by `game/audio` (`AudioBank` +
-`AudioSynthLib`): 35 short mono 16 bit buffers (motor loops per drive type,
-tyre roll per surface, skids, wind, chain, impacts, UI clicks, city / suburb
-ambience, generic wail / yelp / two-tone sirens), about 1.2 MB in memory,
-built lazily on worker threads. Nothing is downloaded, stored or committed as
-a binary, so there is no licence entry. The mixer layout is
-`game/default_bus_layout.tres` (Master / Music / SFX / Ambience). Details,
-budgets and the menu API: `game/audio/README.md`. To inspect the sounds as
-files, `godot --headless --path game -s res://audio/tools/render_audio_preview.gd`
-writes WAVs to `build/audio_preview/` (git-ignored). None of it has been
-listened to yet.
+`AudioSynthLib` + `AudioMusicLib`): 36 short mono 16 bit buffers (motor loops
+per drive type, tyre roll per surface, skids, wind, chain, impacts, UI clicks,
+city / suburb ambience, generic wail / yelp / two-tone sirens, one traffic-car
+loop), 1.24 MB in memory, and three music loops (menu 24 s, ride 35 s, pursuit
+27 s at 22.05 kHz mono), 3.63 MB, all built on worker threads. Nothing is
+downloaded, stored or committed as a binary, so there is no licence entry.
+The mixer layout is `game/default_bus_layout.tres` (Master / Music / SFX /
+Ambience; the four volumes are the settings sliders, the mix balance is in
+the source trims). Details, the measured levels and spectra, budgets and the
+menu API: `game/audio/README.md`. To inspect the sounds as files,
+`godot --headless --path game -s res://audio/tools/render_audio_preview.gd`
+writes WAVs to `build/audio_preview/` (git-ignored) and
+`python3 game/audio/tools/spectro_summary.py build/audio_preview` analyses
+them (levels, clipping, DC, loop seams, band shares, pitch tracking, loudness
+table).
+
+**None of it has been listened to.** It was analysed and retuned from
+measurements only: no clipping, no DC, no seam click, no aliasing; the motor
+loops at the top of their pitch range now keep 8-14 % of their energy in the
+2-5 kHz band (69 % / 56 % before); the ambience bed sits at -30 dBFS RMS, 9 dB
+under the bike at a 50 km/h cruise (it was as loud as the bike); music plays
+at -25 dBFS under a ride and ducks 4-10 dB under engine load, close sirens and
+crashes. Whether it sounds good is still open.
 
 ---
 

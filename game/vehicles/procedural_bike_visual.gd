@@ -102,6 +102,15 @@ func get_surface_count() -> int:
 	return mesh.get_surface_count() if mesh != null else 0
 
 
+## Meshes whose material takes the dirt instance parameters (VfxDirector
+## registers them with its VfxDirtAccumulator).
+func get_dirt_meshes() -> Array[GeometryInstance3D]:
+	var out: Array[GeometryInstance3D] = []
+	if _body != null:
+		out.append(_body)
+	return out
+
+
 func get_skeleton() -> Skeleton3D:
 	return _skel
 

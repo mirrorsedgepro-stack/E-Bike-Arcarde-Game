@@ -41,6 +41,7 @@ func _run() -> void:
 	_test_markers()
 	_test_streamed()
 	await _test_node()
+	await _test_streamed_node()
 	if _failures.is_empty():
 		print("RIDE MAP TEST: PASS (%d checks)" % _checks)
 	else:
@@ -300,3 +301,133 @@ class _FakeLiving extends Node:
 
 	func is_online() -> bool:
 		return online
+
+
+# ---- streamed map: per-chunk meshes built on worker threads -----------------
+
+class _FakeChunkData extends RefCounted:
+	var dir := ""
+	var asked := {}           # file -> times its path was asked for
+
+	func path_of(rel: String) -> String:
+		asked[rel] = int(asked.get(rel, 0)) + 1
+		return dir.path_join(rel.get_file())
+
+
+class _FakeStreamer extends Node:
+	var data: RefCounted
+	var polyline_calls := 0
+
+	func road_polylines(_coord: Vector2i) -> Array:
+		polyline_calls += 1
+		return [{"points": PackedVector3Array([Vector3(0, 0, 0), Vector3(100, 0, 0)]), "width": 6.0, "kind": "road"}]
+
+
+class _StreamSession extends Node:
+	var bike: Node3D
+	var streamer: Node
+	var map_def: Variant = null
+
+
+func _test_streamed_node() -> void:
+	# triangulate(): pure geometry
+	var tris: Array = RideMap.triangulate([
+		[PackedVector2Array([Vector2(0, 0), Vector2(10, 0), Vector2(10.5, 0), Vector2(20, 0)]), 4.0, true],
+		[PackedVector2Array([Vector2(0, 5), Vector2(0, 15)]), 1.0, false],
+		[PackedVector2Array([Vector2(3, 3)]), 1.0, true],
+	], 3.0, 4.0)
+	var roads: PackedVector2Array = tris[1]
+	var paths: PackedVector2Array = tris[0]
+	_check(roads.size() == 12, "triangulate: the 0.5 m stub is merged, two road segments = 12 vertices (%d)" % roads.size())
+	_check(paths.size() == 6, "triangulate: one path segment (%d)" % paths.size())
+	var top := -INF
+	var right := -INF
+	for v: Vector2 in roads:
+		top = maxf(top, absf(v.y))
+		right = maxf(right, v.x)
+	_check(is_equal_approx(top, 2.1) and is_equal_approx(right, 22.1), "triangulate: at least 1.4 px wide (4.2 m at 3 m / px), square caps (half width %.2f, end %.2f)" % [top, right])
+
+	# chunk files in a scratch folder: the window's nine chunks around the origin
+	var dir := "user://test_ride_map_chunks"
+	DirAccess.make_dir_recursive_absolute(dir)
+	var written: PackedStringArray = []
+	for cz: int in range(5, 12):
+		for cx: int in range(5, 12):
+			var x0 := cx * 1000.0 - 8000.0
+			var z0 := cz * 1000.0 - 8000.0
+			var doc := {"roads": [{"width_m": 7.0, "points": [[x0, 0, z0 + 500.0], [x0 + 500.0, 0, z0 + 500.0], [x0 + 1000.0, 0, z0 + 500.0]]}],
+					"paths": [{"width_m": 2.0, "points": [[x0 + 500.0, 0, z0], [x0 + 500.0, 0, z0 + 1000.0]]}]}
+			var f := FileAccess.open(dir.path_join("%s.json" % WorldData.stem(cx, cz)), FileAccess.WRITE)
+			f.store_string(JSON.stringify(doc))
+			f.close()
+			written.append(dir.path_join("%s.json" % WorldData.stem(cx, cz)))
+	var session := _StreamSession.new()
+	session.bike = Node3D.new()
+	session.add_child(session.bike)
+	var streamer := _FakeStreamer.new()
+	var data := _FakeChunkData.new()
+	data.dir = dir
+	streamer.data = data
+	session.streamer = streamer
+	session.add_child(streamer)
+	root.add_child(session)
+	session.bike.position = Vector3(100.0, 0.5, 100.0)
+	var map := RideMap.new()
+	root.add_child(map)
+	_check(map.setup(session, null), "RideMap.setup() on a streamed map")
+	_check(map.model.streamed and is_equal_approx(map.model.window.size.x, 3000.0), "streamed window of 3 km")
+	var want: Array[Vector2i] = map.model.window_chunks(1000.0, Vector2(-8000, -8000))
+	var worst_ms := 0.0
+	for i in 400:
+		var t0 := Time.get_ticks_usec()
+		map._process(0.016)
+		worst_ms = maxf(worst_ms, (Time.get_ticks_usec() - t0) / 1000.0)
+		if map._chunk_queue.is_empty() and map._jobs.is_empty():
+			break
+		await process_frame
+	var have := 0
+	for coord: Vector2i in want:
+		var pair: Variant = map._chunk_meshes.get(coord)
+		if pair is Array and (pair as Array)[0] is ArrayMesh and (pair as Array)[1] is ArrayMesh:
+			have += 1
+	_check(want.size() >= 9 and have == want.size(), "every chunk of the window has a road and a path mesh (%d of %d)" % [have, want.size()])
+	_check(streamer.polyline_calls == 0, "the chunk files were read on worker threads, not through road_polylines() on the main thread")
+	_check(map._chunk_meshes.size() > want.size(), "the ring around the window is prepared ahead (%d chunks cached, window %d)" % [map._chunk_meshes.size(), want.size()])
+	print("ride map: worst _process() while the chunks came in %.2f ms" % worst_ms)
+	# The window moves one step east: everything it shows is already cached.
+	var cached_before := map._chunk_meshes.size()
+	session.bike.position = Vector3(600.0, 0.5, 100.0)
+	map._sample()
+	var moved: Array[Vector2i] = map.model.window_chunks(1000.0, Vector2(-8000, -8000))
+	var ready := 0
+	for coord: Vector2i in moved:
+		if map._chunk_meshes.has(coord):
+			ready += 1
+	_check(moved != want and ready == moved.size(), "after a window step no chunk of the new window has to be built (%d of %d cached, %d before)" % [ready, moved.size(), cached_before])
+	for i in 400:
+		map._process(0.016)
+		if map._chunk_queue.is_empty() and map._jobs.is_empty():
+			break
+		await process_frame
+	# Without chunk files (a streamer that only hands out polylines) the lines still arrive.
+	var session2 := _StreamSession.new()
+	session2.bike = Node3D.new()
+	session2.add_child(session2.bike)
+	var streamer2 := _FakeStreamer.new()
+	session2.streamer = streamer2
+	session2.add_child(streamer2)
+	root.add_child(session2)
+	var map2 := RideMap.new()
+	root.add_child(map2)
+	map2.setup(session2, null)
+	for i in 100:
+		map2._process(0.016)
+	_check(streamer2.polyline_calls > 0 and map2._chunk_meshes.size() >= 9, "fallback: polylines from the streamer (%d calls, %d chunks)" % [streamer2.polyline_calls, map2._chunk_meshes.size()])
+	map.queue_free()
+	map2.queue_free()
+	session.queue_free()
+	session2.queue_free()
+	await process_frame
+	for path: String in written:
+		DirAccess.remove_absolute(path)
+	DirAccess.remove_absolute(dir)

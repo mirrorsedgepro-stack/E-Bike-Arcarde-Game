@@ -1,14 +1,14 @@
 class_name MenuHome
 extends ShellScreen
-## The main menu's own list: Continue / Play / Multiplayer / Garage / Settings /
-## Save slot / Quit, the game title, and a card with the active save slot.
+## The main menu's own list: Continue / Play / Events / Multiplayer / Garage /
+## Settings / Help and tutorial / Save slot / Quit, the game title, and a card with the active save slot.
 ## Emits `chosen(id)`; MainMenu decides what each id opens.
 
 signal chosen(id: String)
 
 const ENTRIES := [
-	["continue", "Continue"], ["play", "Play"], ["multiplayer", "Multiplayer"], ["garage", "Garage"],
-	["settings", "Settings"], ["slots", "Save slot"], ["quit", "Quit"],
+	["continue", "Continue"], ["play", "Play"], ["events", "Events"], ["multiplayer", "Multiplayer"], ["garage", "Garage"],
+	["settings", "Settings"], ["help", "Help and tutorial"], ["slots", "Save slot"], ["quit", "Quit"],
 ]
 
 var buttons := {}                 # id -> Button
@@ -30,18 +30,18 @@ func _build() -> void:
 	col.set_anchors_preset(Control.PRESET_LEFT_WIDE)
 	col.offset_left = 90
 	col.offset_right = 560
-	col.offset_top = 70
+	col.offset_top = 56
 	col.offset_bottom = -40
 	col.add_theme_constant_override(&"separation", 10)
 	add_child(col)
 	col.add_child(ShellTheme.label(str(ProjectSettings.get_setting("application/config/name", "E-Bike Sim")).to_upper(), ShellTheme.FONT_TITLE))
 	col.add_child(ShellTheme.label("Street, dirt and rails on electric bikes", ShellTheme.FONT_BODY, ShellTheme.COL_DIM))
 	var gap := Control.new()
-	gap.custom_minimum_size.y = 26
+	gap.custom_minimum_size.y = 14
 	col.add_child(gap)
 	for e: Array in ENTRIES:
 		var id := str(e[0])
-		var b := ShellTheme.button(str(e[1]), func() -> void: chosen.emit(id), 60, ShellTheme.FONT_ROW + 2)
+		var b := ShellTheme.button(str(e[1]), func() -> void: chosen.emit(id), 58, ShellTheme.FONT_ROW + 2)
 		b.mouse_entered.connect(func() -> void:
 			if not b.disabled:
 				b.grab_focus())
@@ -56,9 +56,9 @@ func _build() -> void:
 	var bar := make_prompts([["move", "Move"], ["accept", "Select"]])
 	bar.alignment = BoxContainer.ALIGNMENT_BEGIN
 	col.add_child(bar)
-	var version := ShellTheme.label("v%s" % ProjectSettings.get_setting("application/config/version", ""), ShellTheme.FONT_SMALL, ShellTheme.COL_DIM)
+	var version := ShellTheme.label(BuildInfo.version_string(), ShellTheme.FONT_SMALL, ShellTheme.COL_DIM)
 	version.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_RIGHT)
-	version.offset_left = -160
+	version.offset_left = -520
 	version.offset_top = -44
 	version.offset_right = -24
 	version.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT

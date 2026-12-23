@@ -13,7 +13,7 @@ graph, world context), `game/server/npc_agent.gd`, `game/net/net_protocol.gd`.
 | `ped_zone.gd`, `spectator_zone.gd` | `PedZone` (loiter polygon), `SpectatorZone` (polygon + facing + capacity) |
 | `ped_visuals.gd` | `PedCrowdRenderer` (Node3D): MultiMesh batches, culling, cap |
 | `ped_crowd.gdshader` | vertex-shader animation of the placeholder figure |
-| `ped_figure_mesh.gd`, `ped_skin.gd` | `PedFigureMesh` (procedural 168-triangle figure), `PedSkin` (drop-in look) |
+| `ped_figure_mesh.gd`, `ped_skin.gd` | `PedFigureMesh` (procedural figures: smooth 714–794 triangles, box 168), `PedSkin` (drop-in look) |
 | `game/tests/ped_logic_test.gd` | 14 behaviour cases on hand-built graphs |
 | `game/tests/ped_host_test.gd` | real `NpcWorld` + `RoadGraphGrid` city |
 | `game/tests/ped_visual_test.gd` | renderer bookkeeping headless; with a display: 200 figures, frame time, screenshots |
@@ -229,12 +229,47 @@ lower `peds_per_chunk`, or run NPCs at 20 Hz.
 
 ## Renderer
 
-`PedCrowdRenderer` (group `ped_crowd`) owns one `MultiMeshInstance3D` per
-`PedSkin` (default: three builds of the box figure, 168 triangles, sharing one
-shader; variant → skin, `(id, variant)` → shirt colour, skin tone, trousers,
-hair, height 0.90–1.10, identical on every client). Each visible pedestrian
-keeps a stable instance slot; the renderer writes to the MultiMesh only when
-something changed:
+`PedCrowdRenderer` (`ped_visuals.gd`, group `ped_crowd`) owns one
+`MultiMeshInstance3D` per `PedSkin`. The default is
+`PedCrowdRenderer.default_skins()`: three builds of the smooth procedural
+figure (`PedFigureMesh.build_smooth(girth, skirt, hat)`), sharing one shader
+(`ped_crowd.gdshader`):
+
+| Skin | Build | Triangles | Vertices |
+|---|---|---:|---:|
+| 0 | average (girth 1.0) | 714 | 439 |
+| 1 | slim (0.88), with the skirt / dress and long-hair geometry (`PedSkin.has_skirt`) | 794 | 502 |
+| 2 | stocky (1.2) | 714 | 439 |
+| `box_skins()` | the earlier box figure, still available as the cheapest skin | 168 | 504 |
+
+The figure is 1.75 m tall and made of rigid parts (tubes of elliptical rings
+with smooth normals; every limb segment ends in a dome around its joint, so
+the vertex shader can rotate a part without opening a gap). Per vertex:
+`UV.x` body part (12: head, torso, two upper arms, two forearms, two thighs,
+two shins, two feet), `UV2.x` material class (8: skin, shirt, trousers, shoes,
+hair, sleeve, shin, hat), `UV2.y` optional geometry group (hat, skirt, long
+hair).
+
+What one pedestrian looks like is a pure function of `(id, variant)`,
+identical on every client: variant → skin, the hash → shirt colour
+(`COLOR.rgb`, 12 colours), appearance seed (`COLOR.a`, one of 1024 steps,
+`seed_of()`) and height (scale 0.915–1.057 = 1.60–1.85 m). The shader derives
+the rest from the seed (`PedCrowdRenderer.outfit_of()` mirrors it for code
+that needs to know):
+
+- outfit, from a table of 16: tee + trousers, tee + shorts, hoodie +
+  trousers, hi-vis worker (yellow or orange top with two reflective bands,
+  navy trousers, boots, hard hat), dress, top + skirt. Dress and skirt exist
+  only on the skin with the skirt geometry; on the others they become tee +
+  trousers / tee + shorts;
+- a cap on about a quarter of the rest, long or short hair, skin tone,
+  trouser, shoe and hair colours;
+- geometry an instance does not wear (hat, skirt, long hair) is collapsed to a
+  point inside the body, so one batch holds every outfit of a build and the
+  crowd stays at three draw calls.
+
+Each visible pedestrian keeps a stable instance slot; the renderer writes to
+the MultiMesh only when something changed:
 
 | Instance channel | Content | Rewritten when |
 |---|---|---|
@@ -246,19 +281,35 @@ something changed:
 | `INSTANCE_CUSTOM.w` | `u_time` of the last pose / start / stop change (0.25 s blend) | same |
 
 `u_time` is a material uniform set once per frame per skin. The vertex shader
-rotates the ten body parts (id in `UV.x`) about fixed shoulder / elbow / hip /
-knee / neck pivots: 16 poses plus a walk / run cycle layered on top, blended
-between the previous and the current pose. Standing crowds therefore cost no
-CPU and no uploads; a walker costs one transform write per frame.
+rotates the body parts about fixed shoulder / elbow / hip / knee / ankle /
+neck pivots: 16 poses (idle, wait, cheer, jump, film, point, dodge, stumble,
+angry, knocked, get-up, sit, lie ...) with the walk / run cycle layered on
+top, blended between the previous and the current pose. Standing crowds
+therefore cost no CPU and no uploads; a walker costs one transform write per
+frame.
+
+Walk cycle: the legs follow a rounded triangle wave so the stance foot travels
+back at constant speed (no sliding at the default `stride_m` 1.45), the knee
+folds on the swing, the shoe counter-rotates at the ankle to stay level, the
+hips drop by what the bent stance leg loses, and the skirt hem follows the
+leading and trailing thigh.
 
 Culling: `max_distance` (120 m) from `camera_position`; when more than
 `max_visible` (256) are in range the draw radius shrinks by 8 % per frame until
 they fit and grows back slowly, so nothing flickers at the cap.
 
-Measured (virtual 1280×720 compositor, Radeon 680M, Forward+, vsync off, a
-ground plane and one light): 200 figures (about 90 walking, 80 in a stand,
-one of every pose) rendered at 1.1–1.2 ms per frame, 4 draw calls, 55 k
-primitives; renderer CPU 0.23 ms per frame at 60 Hz frame steps.
+Static spectators: `add_static_crowd(zone, count, seed)` fills a
+`SpectatorZone` with standing figures in the same batches;
+`set_crowd_excitement()` and `cheer(pos, intensity)` switch their poses.
+
+Cost (`ped_visual_test.gd` with a display; virtual 1280×720 compositor, Radeon
+680M, Forward+, a ground plane and one light, 200 figures of which about 90
+walk and 80 stand in a crowd): 4 draw calls, 246 k primitives with the smooth
+figures (55 k with the box figures), about 100 MultiMesh updates per frame.
+The frame time on record, 1.1–1.2 ms per frame and 0.23 ms renderer CPU, was
+measured with the BOX figures; the smooth figures have not been timed on a
+quiet machine (the one run made for this revision was on a machine at load
+average 17 and is not usable: renderer CPU p50 0.46 ms there).
 
 ### Dropping in real characters
 
@@ -338,6 +389,7 @@ crowd.update_from_proxies(npcs.values(), delta)
 - The animation was checked on still frames only (every pose and the walk
   cycle look right in screenshots); nobody has watched it move: blend timing,
   foot sliding and the walk-phase continuity on pace changes are unseen.
+- Frame time of the smooth figures (see "Renderer", Cost).
 - Behaviour against the real traffic agents, a real Tokyo / Sydney graph and
   steps / sloped edges (tests use flat hand-built graphs and `RoadGraphGrid`).
 - The Raspberry Pi figures are an estimate.

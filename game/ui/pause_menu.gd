@@ -1,7 +1,8 @@
 class_name PauseMenu
 extends CanvasLayer
-## Pause menu: Resume, Map, Garage, Settings, Controls, Handling, Return to
-## the main menu, Quit. Built in code,
+## Pause menu: Resume, (tutorial: Skip this step, End tutorial), Map, Garage,
+## Settings, Controls, How to ride, Handling, Return to the main menu, Quit.
+## Built in code,
 ## usable with mouse, keyboard (arrows / Enter / Esc) and pad (D-pad, A, B).
 ## It does not pause anything itself: the owner (RideControls) pauses the tree
 ## offline and only cuts the rider's inputs online. The pointer is VISIBLE
@@ -10,6 +11,9 @@ extends CanvasLayer
 signal resumed
 signal controls_requested
 signal settings_requested
+signal help_requested
+signal tutorial_skip_step
+signal tutorial_end
 signal garage_requested
 signal map_requested
 signal handling_toggled
@@ -55,7 +59,17 @@ var has_map := false:
 		if _map != null:
 			_map.visible = value
 
+## True while the riding tutorial runs: adds "Skip this step" / "End tutorial".
+var has_tutorial := false:
+	set(value):
+		has_tutorial = value
+		for b: Button in [_skip_step, _end_tutorial]:
+			if b != null:
+				b.visible = value
+
 var _root: Control
+var _skip_step: Button
+var _end_tutorial: Button
 var _garage: Button
 var _map: Button
 var _last_focus: Button
@@ -64,6 +78,7 @@ var _handling: Button
 var _to_menu: Button
 var _buttons: Array[Button] = []
 var _hint: HBoxContainer
+var _quiet_frame := 0
 
 
 func _ready() -> void:
@@ -105,12 +120,17 @@ func _ready() -> void:
 	_note.visible = not note.is_empty()
 	col.add_child(_note)
 	_button(col, "Resume", func() -> void: resumed.emit())
+	_skip_step = _button(col, "Skip this step", func() -> void: tutorial_skip_step.emit())
+	_skip_step.visible = has_tutorial
+	_end_tutorial = _button(col, "End tutorial", func() -> void: tutorial_end.emit())
+	_end_tutorial.visible = has_tutorial
 	_map = _button(col, "Map", func() -> void: map_requested.emit())
 	_map.visible = has_map
 	_garage = _button(col, "Garage", func() -> void: garage_requested.emit())
 	_garage.visible = has_garage
 	_button(col, "Settings", func() -> void: settings_requested.emit())
 	_button(col, "Controls", func() -> void: controls_requested.emit())
+	_button(col, "How to ride", func() -> void: help_requested.emit())
 	_handling = _button(col, handling_text, func() -> void: handling_toggled.emit())
 	_handling.visible = not handling_text.is_empty()
 	_to_menu = _button(col, "Return to main menu", func() -> void: quit_to_menu.emit())
@@ -134,8 +154,12 @@ func _button(parent: Control, text: String, on_press: Callable) -> Button:
 	focus.set_border_width_all(2)
 	focus.set_corner_radius_all(6)
 	b.add_theme_stylebox_override(&"focus", focus)
+	b.pressed.connect(func() -> void: ShellTheme.sound(&"accept"))
 	b.pressed.connect(on_press)
-	b.focus_entered.connect(func() -> void: _last_focus = b)
+	b.focus_entered.connect(func() -> void:
+		if _last_focus != b and Engine.get_process_frames() > _quiet_frame and is_open():
+			ShellTheme.sound(&"move")
+		_last_focus = b)
 	parent.add_child(b)
 	_buttons.append(b)
 	return b
@@ -147,6 +171,8 @@ func is_open() -> bool:
 
 func open() -> void:
 	_root.visible = true
+	_quiet_frame = Engine.get_process_frames() + 2
+	_last_focus = null
 	_buttons[0].grab_focus.call_deferred()
 
 
@@ -186,4 +212,5 @@ func _input(event: InputEvent) -> void:
 			(focus as Button).pressed.emit()
 	elif event.is_action(&"pause") or event.is_action(&"ui_cancel") or (event is InputEventJoypadButton and event.button_index == JOY_BUTTON_B):
 		get_viewport().set_input_as_handled()
+		ShellTheme.sound(&"back")
 		resumed.emit()

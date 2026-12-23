@@ -1,15 +1,21 @@
 class_name FirstRun
 extends ShellScreen
-## First start: two pages, shown once (GameSettings "first_run_done").
+## First start: two pages, shown once (GameSettings "first_run_done"; the
+## command line's `--no-first-run` skips the whole flow, tutorial included).
 ##
 ##   1. HANDLING   Realistic or Arcade, with what each one means. Stored in the
 ##                 active save slot through GameSettings.set_handling().
 ##   2. CONTROLS   one screen with the dozen inputs that matter, drawn for the
-##                 device in the player's hands (InputGlyph); then "Start".
+##                 device in the player's hands (InputGlyph); then "Ride the
+##                 tutorial" (a few minutes, starting on the starter bike: throttle,
+##                 brakes, lean, power maps, wheelie, jump, grind, garage,
+##                 LAN) or "Skip to the menu".
 ##
-## `finished` fires after page 2; B / Esc on page 2 goes back to page 1.
+## `finished` fires after page 2 either way, `tutorial_requested` as well when
+## the tutorial was chosen; B / Esc on page 2 goes back to page 1.
 
 signal finished
+signal tutorial_requested
 
 const PRIMER := [
 	[&"throttle", "Throttle"], [&"front_brake", "Front brake"],
@@ -25,6 +31,7 @@ var page := 0
 var _pages: Array[Control] = []
 var _mode_buttons: Array[Button] = []
 var _start: Button
+var _skip: Button
 var _device: Label
 
 
@@ -105,10 +112,16 @@ func _build_primer() -> Control:
 	var spacer := Control.new()
 	spacer.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	col.add_child(spacer)
-	_start = ShellTheme.button("Start", _finish, 60)
+	_start = ShellTheme.button("Ride the tutorial    (a few minutes: throttle to grinds, starting on the starter bike)", func() -> void: _finish(true), 58)
 	_start.alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_start.mouse_entered.connect(func() -> void: _start.grab_focus())
 	col.add_child(_start)
-	col.add_child(make_prompts([["accept", "Start"], ["back", "Handling"]]))
+	_skip = ShellTheme.button("Skip to the menu    (the tutorial stays under Help)", func() -> void: _finish(false), 58)
+	_skip.alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_skip.mouse_entered.connect(func() -> void: _skip.grab_focus())
+	col.add_child(_skip)
+	ShellTheme.chain_focus([_start, _skip])
+	col.add_child(make_prompts([["move", "Choose"], ["accept", "Select"], ["back", "Handling"]]))
 	return col
 
 
@@ -151,12 +164,14 @@ func _choose_mode(mode: int) -> void:
 	show_page(1)
 
 
-func _finish() -> void:
+func _finish(tutorial: bool) -> void:
 	var settings := get_node_or_null(^"/root/GameSettings")
 	if settings != null:
 		settings.call(&"set_value", "first_run_done", true)
 	close()
 	finished.emit()
+	if tutorial:
+		tutorial_requested.emit()
 
 
 func _on_back() -> void:

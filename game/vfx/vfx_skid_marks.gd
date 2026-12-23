@@ -66,7 +66,7 @@ func _init() -> void:
 
 ## Lays one mark from `from` to `to` (world space) on a surface with `normal`.
 ## Overwrites the oldest mark once MAX_MARKS exist.
-func add_segment(from: Vector3, to: Vector3, normal: Vector3, width: float, alpha: float) -> void:
+func add_segment(from: Vector3, to: Vector3, normal: Vector3, width: float, alpha: float, color: Color = VfxSurface.RUBBER) -> void:
 	var along := to - from
 	var length := along.length()
 	if length < 0.01:
@@ -80,7 +80,7 @@ func add_segment(from: Vector3, to: Vector3, normal: Vector3, width: float, alph
 	# Slight overlap so consecutive segments read as one continuous line.
 	var xf := Transform3D(Basis(side * width, normal, along * (length * 1.08)), mid)
 	_mm.set_instance_transform(_head, xf)
-	_mm.set_instance_color(_head, Color(1.0, 1.0, 1.0, clampf(alpha, 0.0, 1.0)))
+	_mm.set_instance_color(_head, Color(color.r, color.g, color.b, clampf(alpha, 0.0, 1.0)))
 	_mm.set_instance_custom_data(_head, Color(_time, 0.0, 0.0, 0.0))
 	_positions[_head] = mid
 	_head = (_head + 1) % MAX_MARKS

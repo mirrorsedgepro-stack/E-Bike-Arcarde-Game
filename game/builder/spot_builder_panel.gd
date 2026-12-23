@@ -66,7 +66,10 @@ func _ready() -> void:
 func refresh() -> void:
 	if builder == null or _count == null:
 		return
-	_count.text = "%d / %d pieces" % [builder.piece_count(), SpotBuilder.MAX_PIECES]
+	if builder.online():
+		_count.text = "%d / %d of your pieces  (%d on the server)" % [builder.piece_count(), builder.piece_limit(), builder.net_pieces().size()]
+	else:
+		_count.text = "%d / %d pieces" % [builder.piece_count(), builder.piece_limit()]
 	for i in _rows.size():
 		_rows[i].modulate = COL_FOCUS if i == builder.selected else Color.WHITE
 	_state.text = "Rotation %d deg\nSlope align: %s" % [roundi(builder.yaw_deg), "ON" if builder.slope_align else "off"]
