@@ -1,5 +1,14 @@
 build/
-tools/
+/tools/
 .godot/
 *.so
 *.o
+
+# Downloaded third-party assets are fetched by scripts/assets (see docs/ASSETS.md)
+game/assets/**
+!game/assets/**/
+!game/assets/**/.gitkeep
+!game/assets/**/README.md
+!game/assets/**/manifest*.json
+assets_cache/
+.venv/
