@@ -271,6 +271,8 @@ def main(argv=None) -> int:
     ap.add_argument("--osm-only", action="store_true")
     ap.add_argument("--writer", choices=["blender", "direct"], default="blender" if IN_BLENDER else "direct")
     ap.add_argument("--cells", type=int, help="visual cells per chunk side (overrides the config)")
+    ap.add_argument("--dressing", action=argparse.BooleanOptionalAction, default=True,
+                    help="after the rails, place the world dressing of the same chunks (default: on)")
     ap.add_argument("--rails", action=argparse.BooleanOptionalAction, default=True,
                     help="after the buildings, build the grindable rails of the same chunks (default: on)")
     ap.add_argument("--lod-split", action=argparse.BooleanOptionalAction, default=True,
@@ -372,6 +374,15 @@ def main(argv=None) -> int:
             oranpark_rails.run(cfg, chunks, jobs=a.jobs, force=a.force)
         except FileNotFoundError as e:
             print(f"error: rails stage: {e}", file=sys.stderr)
+            return 1
+    if a.dressing:
+        # Stage: world dressing (trees, street lights, signs, fences) of the same chunks; it reads the rails of
+        # the stage above. Same code as `python3 tools/extract_oran_park_dressing.py --chunks ...`.
+        import oranpark_dressing
+        try:
+            oranpark_dressing.run(cfg, chunks, jobs=a.jobs, force=a.force)
+        except FileNotFoundError as e:
+            print(f"error: dressing stage: {e}", file=sys.stderr)
             return 1
     return 0
 

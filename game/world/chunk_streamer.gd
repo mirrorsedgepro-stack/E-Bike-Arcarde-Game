@@ -78,6 +78,9 @@ const BUILDING_SURFACE := 3          ## roofs and walls: smooth concrete (PumpTa
 @export var building_shadows := true
 ## Use chunks/visual_lod/chunk_XX_YY_lod{0,1,2}.glb when a chunk has them (else the combined file).
 @export var use_lod_split := true
+## Diagnostics (tests/perf_bench.gd): set to an Array and every visual op is
+## appended as [frame drawn, op kind, chunk coord, ms]. Null = off.
+var op_trace: Variant = null
 
 var data: WorldData
 var terrain: WorldTerrain
@@ -937,6 +940,8 @@ func _run_ops(budget_us: float) -> int:
 			var t1 := Time.get_ticks_usec()
 			_run_op(c, op)
 			var ms := (Time.get_ticks_usec() - t1) / 1000.0
+			if op_trace != null and (op[0] != OP_CELL and op[0] != OP_TRIMESH):
+				op_trace.append([Engine.get_frames_drawn(), op[0], c.coord, ms])
 			if ms > stats["max_op_ms"] and not _blocking:
 				stats["max_op_ms"] = ms
 				stats["max_op_kind"] = op[0]

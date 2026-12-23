@@ -104,7 +104,7 @@ static func prewarm_step(parent: Node) -> bool:
 			combos.append(["sedan_n", POLICE_DARK])
 		_shared["prewarm"] = combos
 	if combos.is_empty():
-		return false
+		return _prewarm_type(parent)
 	var combo: Array = combos.pop_back()
 	var v := TrafficCarVisual.new()
 	v.model_id = combo[0]
@@ -112,7 +112,37 @@ static func prewarm_step(parent: Node) -> bool:
 	v.visible = false
 	parent.add_child(v)          # _ready builds the model and fills the paint cache
 	v.queue_free()
-	return not combos.is_empty()
+	return true
+
+
+# After the paints: one visual of every type that is not on the street at the
+# start (police units, van, bus), built and DRAWN once - 1 : 100, 25 m in front
+# of the camera, lights on, for a few frames. Its meshes, materials and render
+# pipelines are then on the GPU and the siren stream exists; without this the
+# first patrol car of the first pursuit cost 10 - 13 ms of construction and a
+# 45 - 50 ms frame when it was first drawn (docs/PERFORMANCE.md).
+static func _prewarm_type(parent: Node) -> bool:
+	if not _shared.has("prewarm_types"):
+		_shared["prewarm_types"] = [P.NPC_POLICE_HELI, P.NPC_POLICE_BIKE, P.NPC_POLICE_HWP, P.NPC_BUS, P.NPC_VAN, P.NPC_POLICE_CAR]
+	var types: Array = _shared["prewarm_types"]
+	if types.is_empty() or DisplayServer.get_name() == "headless":
+		return false
+	var cam := parent.get_viewport().get_camera_3d() if parent.is_inside_tree() else null
+	if cam == null:
+		return true                 # no camera yet: try again next frame
+	var v := NpcVisual.new()
+	v.npc_type = types.pop_back()
+	v.entity_id = 1
+	v.name = "Prewarm"
+	v._construct()
+	v.top_level = true
+	parent.add_child(v)
+	v.global_transform = Transform3D(Basis.IDENTITY.scaled(Vector3.ONE * 0.01),
+			cam.global_position - cam.global_transform.basis.z * 25.0)
+	if v.lightbar != null:
+		v.lightbar.set(&"running", true)
+	parent.get_tree().create_timer(0.25).timeout.connect(v.queue_free)
+	return not types.is_empty()
 
 
 func _construct() -> void:
@@ -141,6 +171,10 @@ func _construct() -> void:
 		_siren.unit_size = 14.0 if npc_type != P.NPC_POLICE_HELI else 40.0
 		_siren.max_distance = SIREN_MAX_DISTANCE
 		_siren.volume_db = -9.0
+		# With the audio director (game/audio/game_audio.gd) this player is the
+		# fallback only: the director voices sirens itself and turns this one down.
+		if AudioServer.get_bus_index(&"SFX") >= 0:
+			_siren.bus = &"SFX"
 		_siren.attenuation_filter_cutoff_hz = 6000.0
 		_siren.doppler_tracking = AudioStreamPlayer3D.DOPPLER_TRACKING_DISABLED
 		add_child(_siren)

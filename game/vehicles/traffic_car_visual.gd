@@ -31,6 +31,7 @@ var _wheel_rest: Array[Basis] = []
 var _front: Array[bool] = []
 var _body_lods: Array[MeshInstance3D] = []
 var _mat_head: StandardMaterial3D
+var _proc_body: GeometryInstance3D     ## body of the procedural fallback car (TrafficCarMesh)
 var _mat_tail: StandardMaterial3D
 
 static var _paint_cache: Dictionary = {}
@@ -88,6 +89,8 @@ func set_wheel_state(spin: float, steer: float) -> void:
 
 
 func set_lights(head: bool, brake: bool, _indicator := INDICATOR_OFF) -> void:
+	if _proc_body != null:
+		TrafficCarMesh.set_lights(_proc_body, head, brake)
 	if _mat_head != null:
 		_mat_head.emission_enabled = head
 		_mat_head.emission = Color(1.0, 0.96, 0.86)
@@ -263,62 +266,15 @@ static func _bake_done(copy: StandardMaterial3D, tex: ImageTexture, task: Array)
 		copy.albedo_texture = tex
 
 
+# No user model installed: the procedural car of TrafficCarMesh (docs/ASSETS.md
+# "Procedural NPC looks"). One shared material for every fallback car; paint
+# and lights are per-instance shader parameters.
 func _build_placeholder() -> void:
-	var length := float(info.length)
-	var width := float(info.width)
-	var height := float(info.height)
-	var radius := float(info.wheel_radius)
-	var colour := paint if paint.a > 0.0 else Color(0.45, 0.47, 0.5)
-	var body_mat := StandardMaterial3D.new()
-	body_mat.albedo_color = Color(colour.r, colour.g, colour.b)
-	body_mat.roughness = 0.4
-	body_mat.metallic = 0.3
-	var glass := StandardMaterial3D.new()
-	glass.albedo_color = Color(0.05, 0.06, 0.08)
-	glass.roughness = 0.1
-	_mat_head = StandardMaterial3D.new()
-	_mat_head.albedo_color = Color(0.9, 0.9, 0.9)
-	_mat_tail = StandardMaterial3D.new()
-	_mat_tail.albedo_color = Color(0.45, 0.02, 0.02)
-	var lower_h := height * 0.55 - 0.2
-	_box(Vector3(width, lower_h, length), Vector3(0.0, 0.2 + lower_h * 0.5, 0.0), body_mat)
-	var cabin_len := length * (0.5 if info.get("kind", "") != "suv" else 0.68)
-	_box(Vector3(width * 0.86, height * 0.42, cabin_len), Vector3(0.0, height * 0.76, length * 0.06), glass)
-	_box(Vector3(width * 0.8, 0.09, 0.04), Vector3(0.0, height * 0.42, -length * 0.5), _mat_head)
-	_box(Vector3(width * 0.8, 0.09, 0.04), Vector3(0.0, height * 0.46, length * 0.5), _mat_tail)
-	var tyre := StandardMaterial3D.new()
-	tyre.albedo_color = Color(0.03, 0.03, 0.03)
-	tyre.roughness = 0.9
-	var wheel_mesh := CylinderMesh.new()
-	wheel_mesh.top_radius = radius
-	wheel_mesh.bottom_radius = radius
-	wheel_mesh.height = 0.22
-	wheel_mesh.radial_segments = 12
-	wheel_mesh.rings = 1
-	wheel_mesh.material = tyre
-	var half_wb := float(info.wheelbase) * 0.5
-	var half_track := float(info.track) * 0.5
-	for spot: Array in [[-half_track, -half_wb, true], [half_track, -half_wb, true], [-half_track, half_wb, false], [half_track, half_wb, false]]:
-		var pivot := Node3D.new()
-		pivot.position = Vector3(spot[0], radius, spot[1])
-		add_child(pivot)
-		var mi := MeshInstance3D.new()
-		mi.mesh = wheel_mesh
-		mi.rotation = Vector3(0.0, 0.0, PI * 0.5)
-		pivot.add_child(mi)
-		_wheels.append(pivot)
-		_wheel_rest.append(pivot.basis)
-		_front.append(spot[2])
-
-
-func _box(size: Vector3, pos: Vector3, mat: Material) -> void:
-	var mi := MeshInstance3D.new()
-	var mesh := BoxMesh.new()
-	mesh.size = size
-	mesh.material = mat
-	mi.mesh = mesh
-	mi.position = pos
-	add_child(mi)
+	var built := TrafficCarMesh.build_into(self, info, paint)
+	_proc_body = built["body"]
+	_wheels.assign(built["wheels"])
+	_wheel_rest.assign(built["wheel_rest"])
+	_front.assign(built["front"])
 
 
 static func _count(mesh: Mesh) -> int:

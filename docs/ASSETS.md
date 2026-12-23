@@ -874,11 +874,11 @@ sedans into hatches and some SUVs into vans so three ids give five shapes.
 command line) makes every model report "not installed", to look at / test the
 fallback with the user's models in place.
 
-**Wiring.** `TrafficCarVisual._build_placeholder()` still draws its box: that
-file belongs to another work stream. The drop-in is three lines
-(`TrafficCarMesh.build_into` there, `TrafficCarMesh.set_lights` at the end of
-`set_lights`); `game/tests/npc_assets_test.gd` prints which of the two it
-found.
+**Wiring.** Applied: `TrafficCarVisual._build_placeholder()` calls
+`TrafficCarMesh.build_into(self, info, paint)` and `set_lights()` forwards to
+`TrafficCarMesh.set_lights` for that body, so a clone without user car models
+draws the procedural cars (one shared material, paint and lights as instance
+parameters). `game/tests/npc_assets_test.gd` prints which of the two it found.
 
 ### Checks
 
@@ -893,3 +893,64 @@ game/tests/npc_asset_shots.sh                                                   
 checks each car visual the presenter builds: with the user's car models
 installed all of them must be drawn with their model, without them none may
 claim one.
+
+## World dressing: trees, street lights, signs, fences (procedural, no asset files)
+
+Oran Park's trees and street furniture are placed by a pipeline stage and
+drawn from meshes that the game builds itself. Nothing is downloaded.
+
+**Placement** (`scripts/assets/oranpark_dressing.py`, run by
+`tools/extract_oran_park_dressing.py --chunks all`, about 15 s, 16 processes;
+`--verify` checks the result against the installed map). Sources, all seeded
+(`DEFAULTS["seed"]`) and deterministic per chunk:
+
+| what | from |
+|---|---|
+| trees | `natural=tree`, `natural=tree_row`, street trees along the kerbs (per-street fill, some streets bare), roadside gums in the country, scatter by ground type (wood, scrub, park, garden, golf, cemetery, housing, retail, industry, farm, open country) |
+| street lights | `highway=street_lamp`, otherwise every 36 - 55 m by road class, both sides on wide roads, arm toward the road |
+| signs | mapped `highway=stop` / `give_way` / `traffic_sign=maxspeed`, otherwise a share of the minor-into-major approaches and speed signs on collectors. Generic faces, no authority artwork |
+| fences | `barrier=fence` ways cut into panels (solid) or post-and-wire spans |
+
+Nothing is placed on a carriageway or path, in a building footprint, in
+water, on a venue or hero pad, or within 12 m of an intersection; heights are
+sampled from the conformed height grid like the rails stage.
+
+**Sidecar** `map_data/chunks/dressing/chunk_XX_YY_dressing.bin` + `index.json`
+(git-ignored with the rest of the map): 10 bytes per instance, sorted by a
+0 - 255 priority within each kind. The whole map is 461,799 instances in
+4.5 MiB (largest chunk 82 KiB). Without the directory the game shows no
+dressing and reports nothing.
+
+**In the game** `ChunkDressingLoader.install(world, streamer, map_dir)`
+(`game/world/chunk_dressing_loader.gd`, meshes in `chunk_dressing_meshes.gd`):
+a worker thread decodes a chunk, the main thread adds MultiMeshInstance3D
+nodes within 0.5 ms a frame; trees are a mesh up close (268 - 466 triangles)
+and a camera-facing card further out (2 triangles, 4 baked views per species,
+rasterised from the meshes and cached in `user://cache`), switched per
+instance in the shaders. No physics bodies, no per-frame script work.
+
+| preset | density | tree mesh | impostor | lights | shadows |
+|---|---|---|---|---|---|
+| low | 0.35 | 60 m | 420 m | 220 m | off |
+| medium (default; Quality MINI_PC) | 0.60 | 90 m | 650 m | 320 m | on |
+| high (Quality BALANCED) | 0.85 | 120 m | 850 m | 420 m | on |
+| ultra (Quality HIGH) | 1.00 | 160 m | 1000 m | 520 m | on |
+
+`ChunkDressingLoader.set_quality("low" | "medium" | "high" | "ultra")`,
+`set_quality_index(Quality preset)`, `set_density(0..1)`; on the command line
+`-- --dressing=<preset|off>` or `--no-dressing`. Thinning is deterministic:
+a lower density shows a subset of the higher one.
+
+`ChunkDressingLawn.soften(world)` fades the saturated lawn of the embedded
+venues into the dry terrain colour along their rectangle (vertex colours of
+the venue ground meshes only).
+
+### Checks
+
+```
+python3 -m unittest scripts/assets/tests/test_oran_park_dressing.py                   # synthetic worlds, no map data
+python3 tools/extract_oran_park_dressing.py --verify                                  # needs the built map
+godot --headless --path game res://tests/chunk_dressing_test.tscn                     # CHUNK DRESSING: PASS (SKIPs part 6 without the map)
+game/tests/dressing_shots.sh                                                          # PNGs in build/asset_shots/dressing (GPU)
+game/tests/dressing_shots.sh "" --mode=bench --tag=on                                 # frame cost; compare with --no-dressing
+```

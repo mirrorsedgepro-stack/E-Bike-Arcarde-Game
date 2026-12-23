@@ -56,12 +56,15 @@ kbm logic               |               | KBM LOGIC: PASS              | godot: 
 kbm ride                |               | KBM RIDE: PASS               | godot: --fixed-fps 120 res://tests/kbm_ride_test.tscn
 grind physics           |               | GRIND PHYSICS: PASS          | godot: --fixed-fps 120 res://tests/grind_physics_test.tscn
 grind world             |               | GRIND WORLD: PASS            | godot: --fixed-fps 120 res://tests/grind_world_test.tscn
+jump line               | slow          | JUMP LINE TEST: PASS         | godot: --fixed-fps 120 res://tests/jump_line_test.tscn
+air stunt ride          | slow          | AIR STUNT RIDE: PASS         | godot: --fixed-fps 120 res://tests/air_stunt_ride_test.tscn
 models logic            |               | MODELS LOGIC: PASS           | godot: --fixed-fps 120 -s res://tests/models_logic_test.gd
 map smoke               |               | SMOKE map=                   | godot: -s res://tests/map_smoke_test.gd
 venue build             |               |                              | godot: -s res://tests/venue_build_test.gd
 venue ride              |               | PASS                         | godot: --fixed-fps 120 res://tests/venue_ride_test.tscn
 world ride              |               | ^PASS  world_ride_test       | godot: --fixed-fps 120 res://tests/world_ride_test.tscn
 world stream            |               | ^PASS  world_stream_test     | godot: --fixed-fps 120 res://tests/world_stream_test.tscn
+chunk dressing          |               | CHUNK DRESSING: PASS         | godot: res://tests/chunk_dressing_test.tscn
 world server collision  |               | ^PASS  world_server_collision_test | godot: res://tests/world_server_collision_test.tscn
 join ui                 |               |                              | godot: res://tests/join_ui_test.tscn
 spot records client     |               |                              | godot: res://tests/spot_records_client_test.tscn

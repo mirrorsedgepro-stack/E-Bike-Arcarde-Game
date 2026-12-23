@@ -15,7 +15,7 @@ extends Node
 ##                       "top offenders" list. Best headless (no GPU noise) on a quiet machine.
 ##
 ## Scenarios (the full game stack: MapSession + MapGameplay + LivingWorld, HUD on):
-##   tokyo_day           living Tokyo at midday, a 40 km/h ride along the lanes
+##   tokyo_day           living Tokyo at midday, a 40 km/h ride along the lanes (offences off)
 ##   tokyo_dusk_pursuit  the same ride at dusk with a 3-star pursuit kept alive
 ##   oran_town           Oran Park town centre (rails loaded), a 40 km/h ride
 ##   oran_flight         Oran Park, a 110 km/h flight over four chunk borders
@@ -92,6 +92,13 @@ var _frames := PackedFloat32Array()
 var _sim_main := PackedFloat32Array()
 var _warm_frames := PackedFloat32Array()
 var _start_frames := PackedFloat32Array()
+var _hitches: Array[Dictionary] = []
+var _gap_t := 0
+var _gap_from_physics := false
+var _gap_phys_ms := 0.0             ## longest physics-server step since the last sample
+var _gap_render_ms := 0.0           ## last render + swap
+var _last_proc_ms := 0.0            ## node callbacks of the last _process
+var _last_phys_ms := 0.0            ## node callbacks of the physics ticks since the last sample
 var _draw_sum := 0.0
 var _draw_max := 0.0
 var _prim_sum := 0.0
@@ -108,6 +115,8 @@ var _load_ms := 0
 var _load0 := ""
 var _probe_mode := false
 var _legacy := false
+var _shot := ""                     ## save the last frame as PNG (a look at what was measured)
+var _npc_off := false               ## diagnostics: the sim runs, nothing of it is drawn
 var _mark_t := [0, 0]               ## start of the current _process / _physics_process bracket, usec
 var _mark_sum := [0.0, 0.0]         ## since the last _take_marks(): ms
 var _mark_n := [0, 0]
@@ -127,6 +136,10 @@ func _ready() -> void:
 			out_path = arg.trim_prefix("--out=")
 		elif arg == "--legacy":
 			_legacy = true
+		elif arg.begins_with("--shot="):
+			_shot = arg.trim_prefix("--shot=")
+		elif arg == "--npc-off":
+			_npc_off = true
 		elif arg == "--probe":
 			_probe_mode = true
 		elif arg.begins_with("--max-"):
@@ -161,7 +174,14 @@ func _ready() -> void:
 	_gameplay.name = "Gameplay"
 	_session.add_child(_gameplay)
 	_living = _gameplay.living
+	if scenario != "tokyo_dusk_pursuit" and _living != null:
+		# The rail ride ignores lights and limits; without this the first heat and a
+		# bust land in the sample (HUD first-use hitches, a reset). `in_venue` =
+		# no offences are counted, the world itself is unchanged.
+		_living.set(&"_grace_t", 1.0e9)
 	_session.rider_input.enabled = false
+	if _npc_off and _living != null and _living.presenter != null:
+		_living.presenter.visible = false
 	if _session.chase_camera != null:
 		_session.chase_camera.set_process(false)
 		_session.chase_camera.set_physics_process(false)
@@ -188,12 +208,26 @@ func _ready() -> void:
 
 func _mark(last: bool, physics: bool) -> void:
 	var i := 1 if physics else 0
+	var now := Time.get_ticks_usec()
 	if not last:
-		_mark_t[i] = Time.get_ticks_usec()
+		_mark_t[i] = now
+		# What ran since the previous bracket closed is engine time: after a physics
+		# bracket the physics server step (+ deferred calls), after a process bracket
+		# rendering, buffer swap and the frame's deferred calls.
+		if _gap_from_physics:
+			_gap_phys_ms = maxf(_gap_phys_ms, (now - _gap_t) / 1000.0)
+		elif _gap_t > 0:
+			_gap_render_ms = (now - _gap_t) / 1000.0
 		return
-	var ms := (Time.get_ticks_usec() - int(_mark_t[i])) / 1000.0
+	_gap_t = now
+	_gap_from_physics = physics
+	var ms := (now - int(_mark_t[i])) / 1000.0
 	_mark_sum[i] += ms
 	_mark_n[i] += 1
+	if physics:
+		_last_phys_ms += ms
+	else:
+		_last_proc_ms = ms
 	if _stage == 3:
 		if physics:
 			_phys_scripts.append(ms)
@@ -376,6 +410,10 @@ func _begin_sample() -> void:
 		return
 	_stage = 3
 	_frames.clear()
+	if _session.get(&"streamer") is ChunkStreamer:
+		(_session.get(&"streamer") as ChunkStreamer).op_trace = []
+	if _living != null and _living.host != null:
+		_living.host.worst_collect = {}            # not the first publish after loading
 	if scenario == "oran_flight":
 		_fly_s = 0.0
 		var streamer: ChunkStreamer = _session.get(&"streamer")
@@ -386,6 +424,22 @@ func _begin_sample() -> void:
 
 func _sample(frame_ms: float, delta: float) -> void:
 	_frames.append(frame_ms)
+	if frame_ms > 16.7 and _hitches.size() < 12:
+		# Which part of the frame: node callbacks of the previous frame's bracket, or the servers.
+		var at := _session.bike.global_position if _probe == null else _probe.global_position
+		var ops := []
+		var streamer: Variant = _session.get(&"streamer")
+		if streamer is ChunkStreamer and (streamer as ChunkStreamer).op_trace != null:
+			var now_f := Engine.get_frames_drawn()
+			for e: Array in ((streamer as ChunkStreamer).op_trace as Array):
+				if now_f - int(e[0]) <= 4:
+					ops.append("f-%d op%d %s %.2fms" % [now_f - int(e[0]), e[1], e[2], e[3]])
+		_hitches.append({"t": snappedf(_t, 0.01), "ms": snappedf(frame_ms, 0.1), "streamer_ops": ops,
+				"scripts_process_ms": snappedf(_last_proc_ms, 0.01), "scripts_physics_ms": snappedf(_last_phys_ms, 0.01),
+				"physics_server_ms": snappedf(_gap_phys_ms, 0.01), "render_ms": snappedf(_gap_render_ms, 0.01),
+				"pos": [roundi(at.x), roundi(at.z)]})
+	_last_phys_ms = 0.0
+	_gap_phys_ms = 0.0
 	if _living != null and _living.host != null and _living.host.is_running():
 		_sim_main.append(_living.host.main_usec / 1000.0)
 	if not _headless:
@@ -526,6 +580,9 @@ static func _loadavg() -> String:
 
 func _finish() -> void:
 	_stage = 4
+	if not _shot.is_empty() and not _headless:
+		DirAccess.make_dir_recursive_absolute(_shot.get_base_dir())
+		get_viewport().get_texture().get_image().save_png(_shot)
 	var n := maxi(_frames.size(), 1)
 	var size := get_viewport().get_visible_rect().size
 	var q := get_node_or_null(^"/root/Quality")
@@ -561,6 +618,7 @@ func _finish() -> void:
 			"threaded": host.threaded, "tick_mean_ms": snappedf(float(ts.get("mean_us", 0.0)) / 1000.0, 0.001),
 			"tick_p99_ms": snappedf(float(ts.get("p99_us", 0)) / 1000.0, 0.001), "tick_max_ms": snappedf(float(ts.get("max_us", 0)) / 1000.0, 0.001),
 			"main_thread_ms": _stats(_sim_main, 1.0, 2.0, "over_1ms", "over_2ms"), "late_ticks": host.late_ticks, "awake": host.awake_count,
+			"worst_collect_usec": host.worst_collect,
 			"vehicles_drawn": _living.presenter.visible_vehicles, "peds_drawn": _living.presenter.crowd.drawn,
 		}
 	if scenario == "tokyo_dusk_pursuit":
@@ -569,6 +627,8 @@ func _finish() -> void:
 	if streamer is ChunkStreamer:
 		var st: Dictionary = (streamer as ChunkStreamer).stats_report()
 		out["streamer"] = {"slice_p50_ms": st.get("slice_p50_ms", 0.0), "slice_p99_ms": st.get("slice_p99_ms", 0.0), "max_slice_ms": st.get("max_slice_ms", 0.0),
+				"max_manage_ms": st.get("max_manage_ms", 0.0), "max_free_ms": st.get("max_free_ms", 0.0),
+				"max_op_ms": st.get("max_op_ms", 0.0), "max_op_kind": st.get("max_op_kind", -1),
 				"job_ms_max": st.get("job_ms_max", 0.0), "jobs_done": st.get("jobs_done", 0), "bodies": st.get("bodies", 0),
 				"borders": _borders, "frames_without_ground": _no_ground}
 	var failed := PackedStringArray()
@@ -581,6 +641,7 @@ func _finish() -> void:
 		var sm: Dictionary = out["sim"]["main_thread_ms"]
 		if float(sm["p99"]) > float(limits["sim-main"]):
 			failed.append("sim main-thread p99 %.2f ms > %.2f" % [sm["p99"], limits["sim-main"]])
+	out["hitches"] = _hitches          # the first frames over 16.7 ms of the sample
 	out["failed"] = failed
 	print("PERF " + JSON.stringify(out))
 	if not out_path.is_empty():

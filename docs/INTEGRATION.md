@@ -369,23 +369,26 @@ sees. On disconnect the local sim starts again (fresh world).
 | `tests/perf_bench.tscn`, `scripts/perf_bench.sh` | frame-time benchmark: four scripted scenarios, rendered ×3 into `build/perf/latest.json`, `--ci` headless with thresholds (docs/PERFORMANCE.md) |
 | `tests/sim_tokyo_shots.tscn` | rendered, not a pass/fail test: screenshots and frame times (needs a display; `-- --out=DIR [--env=dusk] [--pursuit] [--no-sim]`) |
 
-## 8. Measured (Radeon 680M, 1920 x 1080, vsync off, rider parked at the spawn)
+## 8. Measured (Radeon 680M, 1920 x 1080, vsync off)
 
-| scene | avg | p95 | p99 | draw calls |
-|---|---|---|---|---|
-| Tokyo midday, `--no-sim` | 4.5 ms | 5.6 ms | 5.8 ms | 617 |
-| Tokyo midday, living | 5.8 ms | 9.3 ms | 10.4 ms | 631 |
-| Tokyo dusk, `--no-sim` | 6.6 ms | 12.8 ms | 13.9 ms | 794 |
-| Tokyo dusk, living | 6.1 - 9.8 ms | 9.5 - 15.6 ms | 10.4 - 16.7 ms | 821 |
-| Tokyo dusk, 3-star pursuit | 9.1 - 10.7 ms | 15.6 - 16.6 ms | 17.1 - 17.5 ms | 881 |
+`scripts/perf_bench.sh`, the bike riding at 40 km/h (Tokyo, Oran Park town)
+or a 110 km/h camera flight (Oran Park), MINI_PC preset, median of 3 runs on
+the idle machine. Full tables, the before/after per change and the quality
+ladder: docs/PERFORMANCE.md.
 
-(Ranges: repeated runs while other jobs used the machine.) The frames that
-carry a sim tick are the p95: the tick costs 0.8 - 1.1 ms in the headless
-test with the CPU at full clock, but 1.6 - 3.8 ms inside the rendered game
-(the CPU idles between frames under the `powersave` governor and shares its
-power budget with the GPU). Moving `WorldSim.tick` to a worker thread is the
-obvious next step; it is node-free, but its signals (heat, events) would have
-to be queued to the main thread first.
+| scene | avg | p95 | p99 | max | draw calls | sim on the main thread |
+|---|---|---|---|---|---|---|
+| Tokyo midday, living | 4.9 ms | 6.2 ms | 6.9 ms | 22.9 ms (first ragdoll) | 498 | 0.05 ms avg, 0.47 ms p99 |
+| Tokyo dusk, 3-star pursuit | 5.1 ms | 6.4 ms | 7.0 ms | 11.7 ms | 658 | 0.06 / 0.54 ms |
+| Oran Park town ride | 4.2 ms | 5.8 ms | 6.7 ms | 10.4 ms | 415 | 0.03 / 0.38 ms |
+| Oran Park border flight | 4.0 ms | 5.6 ms | 6.4 ms | 19.5 ms | 427 | 0.03 / 0.39 ms |
+
+Before the sim thread (section 2.1) the frames that carried a tick were the
+p95: 8.6 - 8.7 ms p95 and 9.6 - 9.8 ms p99 in Tokyo with the same build and
+`--sim-thread=off`. The tick costs 0.7 - 0.9 ms in the headless test with the
+CPU at full clock and 2.4 - 3.0 ms inside the rendered game, where it shares
+cores and power budget with the renderer; it now spends that on its own
+thread.
 
 ## 9. Known gaps
 

@@ -64,6 +64,7 @@ func _ready() -> void:
 	_refresh(true)
 
 
+
 func _ensure_built() -> void:
 	if _panel != null:
 		return
@@ -149,13 +150,13 @@ func _refresh(force: bool) -> void:
 			var star := _stars[i]
 			if i < heat:
 				star.text = "★"
-				star.add_theme_color_override(&"font_color", COLOR_STAR)
+				star.self_modulate = COLOR_STAR
 			elif i < peak:
 				star.text = "★"
-				star.add_theme_color_override(&"font_color", COLOR_STAR_PEAK)
+				star.self_modulate = COLOR_STAR_PEAK
 			else:
 				star.text = "☆"
-				star.add_theme_color_override(&"font_color", COLOR_STAR_OFF)
+				star.self_modulate = COLOR_STAR_OFF
 	if force or status != _shown_status:
 		_shown_status = status
 		var c := COLOR_SEEN
@@ -170,7 +171,7 @@ func _refresh(force: bool) -> void:
 				c = COLOR_COOL
 			_:
 				_state_label.text = ""
-		_state_label.add_theme_color_override(&"font_color", c)
+		_state_label.self_modulate = c
 		_bar_fill.bg_color = c
 		_hint_label.visible = status == S.SEARCHING or status == S.COOLDOWN
 		_arrow.visible = _hint_label.visible
@@ -232,7 +233,7 @@ func _on_busted(fine: int) -> void:
 func _show_banner(title: String, sub: String, color: Color) -> void:
 	_banner.text = title
 	_banner_sub.text = sub
-	_banner.add_theme_color_override(&"font_color", color)
+	_banner.self_modulate = color
 	_banner.modulate.a = 1.0
 	_banner_sub.modulate.a = 1.0
 	_banner.visible = true
@@ -268,7 +269,7 @@ func _build() -> void:
 	stars.add_theme_constant_override(&"separation", 6)
 	col.add_child(stars)
 	for i: int in STAR_COUNT:
-		var star := _label("☆", 34, COLOR_STAR_OFF)
+		var star := _tinted("☆", 34, COLOR_STAR_OFF)
 		stars.add_child(star)
 		_stars.append(star)
 
@@ -276,7 +277,7 @@ func _build() -> void:
 	row.alignment = BoxContainer.ALIGNMENT_CENTER
 	row.add_theme_constant_override(&"separation", 10)
 	col.add_child(row)
-	_state_label = _label("", 20, COLOR_SEEN)
+	_state_label = _tinted("", 20, COLOR_SEEN)
 	row.add_child(_state_label)
 	_arrow = _label("↑", 20, COLOR_DIM)
 	_arrow.custom_minimum_size = Vector2(22, 26)
@@ -308,7 +309,7 @@ func _build() -> void:
 	_stake_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	col.add_child(_stake_label)
 
-	_banner = _label("", 64, COLOR_COOL)
+	_banner = _tinted("", 64, COLOR_COOL)
 	_banner.set_anchors_preset(Control.PRESET_CENTER)
 	_banner.grow_horizontal = Control.GROW_DIRECTION_BOTH
 	_banner.grow_vertical = Control.GROW_DIRECTION_BOTH
@@ -325,6 +326,16 @@ func _build() -> void:
 	_banner_sub.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	_banner_sub.visible = false
 	add_child(_banner_sub)
+
+
+# A label whose colour changes at runtime: white text tinted with
+# self_modulate. A theme colour override on a label in the tree costs 2 - 4 ms
+# (five stars: 14 ms in the frame of the first heat star, docs/PERFORMANCE.md);
+# self_modulate is a canvas item property and costs nothing.
+func _tinted(text: String, size: int, color: Color) -> Label:
+	var l := _label(text, size, Color.WHITE)
+	l.self_modulate = color
+	return l
 
 
 func _label(text: String, size: int, color: Color) -> Label:

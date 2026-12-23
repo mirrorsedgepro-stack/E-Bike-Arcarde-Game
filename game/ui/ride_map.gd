@@ -51,6 +51,9 @@ var _drawn_markers := -1
 var _sample_t := 0.0
 var _streamer: Node
 var _chunk_queue: Array[Vector2i] = []
+var _road_meshes: Array[ArrayMesh] = []
+var _path_meshes: Array[ArrayMesh] = []
+var _meshed := 0                     ## model.roads already in the meshes
 var _chunk_m := 1000.0
 var _chunk_origin := Vector2(-8000.0, -8000.0)
 var _hint: InputPromptBar
@@ -152,6 +155,7 @@ func _build() -> void:
 	_viewport.size = Vector2i(TEX, TEX)
 	_viewport.transparent_bg = true
 	_viewport.disable_3d = true
+	_viewport.msaa_2d = Viewport.MSAA_4X          # the road meshes have no antialiased edges of their own
 	_viewport.render_target_update_mode = SubViewport.UPDATE_DISABLED
 	add_child(_viewport)
 	_road_canvas = Control.new()
@@ -246,6 +250,7 @@ func _process(delta: float) -> void:
 		for line: Variant in _streamer.call(&"road_polylines", coord):
 			if line is Dictionary:
 				model.add_polyline(line.points, float(line.get("width", 3.0)), str(line.get("kind", "road")), 4.0)
+		_mesh_new_roads()
 	_sample_t -= delta
 	if _sample_t <= 0.0:
 		_sample_t = 0.1
@@ -321,21 +326,69 @@ static func rider_names(p_living: Node) -> Dictionary:
 
 # --------------------------------------------------------------- draw -----
 
+# The roads are drawn as a few meshes, not as one draw_polyline per road: a
+# polyline is a polygon to the canvas renderer and polygons are never batched,
+# so a town window was 5,400 draw calls and a 35 - 45 ms frame every time the
+# streamed window moved (docs/PERFORMANCE.md). The meshes are built from the
+# roads added since the last call (one chunk per frame on a streamed map), in
+# world coordinates; the draw only sets the window transform.
+func _mesh_new_roads() -> void:
+	if model.roads.size() < _meshed:
+		_meshed = 0                       # the window moved: the model dropped its roads
+		_road_meshes.clear()
+		_path_meshes.clear()
+	if model.roads.size() == _meshed:
+		return
+	var metres_per_px := model.window.size.x / float(TEX)
+	var verts := [PackedVector2Array(), PackedVector2Array()]       # path, road
+	for k: int in range(_meshed, model.roads.size()):
+		var r: Dictionary = model.roads[k]
+		var road := str(r.kind) == "road"
+		var half := maxf(float(r.width), (1.4 if road else 1.0) * metres_per_px) * 0.5
+		var pts: PackedVector2Array = r.points
+		var out: PackedVector2Array = verts[1 if road else 0]
+		for i: int in pts.size() - 1:
+			var a := pts[i]
+			var b := pts[i + 1]
+			var d := b - a
+			var len := d.length()
+			if len < 0.001:
+				continue
+			d /= len
+			var n := Vector2(-d.y, d.x) * half
+			a -= d * half                 # square caps close the joints
+			b += d * half
+			out.append(a + n)
+			out.append(b + n)
+			out.append(b - n)
+			out.append(a + n)
+			out.append(b - n)
+			out.append(a - n)
+		verts[1 if road else 0] = out
+	_meshed = model.roads.size()
+	for which: int in 2:
+		var v: PackedVector2Array = verts[which]
+		if v.is_empty():
+			continue
+		var arrays := []
+		arrays.resize(Mesh.ARRAY_MAX)
+		arrays[Mesh.ARRAY_VERTEX] = v
+		var mesh := ArrayMesh.new()
+		mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+		(_road_meshes if which == 1 else _path_meshes).append(mesh)
+
+
 func _draw_roads() -> void:
 	var c := _road_canvas
 	var scale := float(TEX) / model.window.size.x
+	_mesh_new_roads()
+	c.draw_set_transform(-model.window.position * scale, 0.0, Vector2(scale, scale))
 	# Paths first, roads over them.
-	for pass_kind: String in ["path", "road"]:
-		for r: Dictionary in model.roads:
-			if str(r.kind) != pass_kind:
-				continue
-			var src: PackedVector2Array = r.points
-			var pts := PackedVector2Array()
-			pts.resize(src.size())
-			for i: int in src.size():
-				pts[i] = (src[i] - model.window.position) * scale
-			var w := maxf(float(r.width) * scale, 1.4 if pass_kind == "road" else 1.0)
-			c.draw_polyline(pts, COL_ROAD if pass_kind == "road" else COL_PATH, w, true)
+	for mesh: ArrayMesh in _path_meshes:
+		c.draw_mesh(mesh, null, Transform2D.IDENTITY, COL_PATH)
+	for mesh: ArrayMesh in _road_meshes:
+		c.draw_mesh(mesh, null, Transform2D.IDENTITY, COL_ROAD)
+	c.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
 
 
 func _draw_mini() -> void:

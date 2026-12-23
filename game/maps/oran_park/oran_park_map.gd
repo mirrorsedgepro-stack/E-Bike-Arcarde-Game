@@ -193,6 +193,7 @@ func apply_quality(preset: int) -> void:
 		streamer.apply_quality(skyline_radius if skyline_radius >= 0 else int(q[0]), float(q[1]), float(q[2]))
 	if _sun != null:
 		_sun.directional_shadow_max_distance = float(q[3])
+	ChunkDressingLoader.set_quality_index(preset)      # trees, lights, signs: density and ranges
 
 
 func _tune_environment() -> void:

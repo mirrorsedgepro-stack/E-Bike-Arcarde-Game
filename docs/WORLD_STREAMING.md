@@ -289,7 +289,7 @@ before this change keeps the masked path below and nothing has to be configured.
 | | masked cells (old library) | surface grid (current) |
 |---|---|---|
 | terrain bodies of a dense town chunk | 195 – 214 | 64 |
-| worker time for the cells of such a chunk | 70 – 120 ms (GDScript loops over 4,096 quads per mixed cell) | TERRAIN_CELLS_MS (array slices only) |
+| worker time for the cells of such a chunk | 70 – 120 ms (GDScript loops over 4,096 quads per mixed cell) | under 1 ms (array slices only; 20 ms summed over the 25 chunks of the spawn window, was 1,546 ms) |
 | error vs the raster, 6,000 random points over 9 km² of town | 1.00 % of all points, 0.64 % on open terrain | 0 of 6,000, 0 of 4,654 on open terrain |
 | height error | up to 7 mm at boundary vertices (`PRIORITY_DROP`) | none |
 | cost per wheel ray on mixed terrain | – | one hash lookup + one byte read; no script call |
@@ -582,26 +582,22 @@ remove them; `OranParkMap.places` for markers.
 
 ## 13. Known issues and rough edges
 
-* **Whole-frame spikes at borders are not under 4 ms.** The streamer's own main-thread time is (max 2.9 ms
-  rendered, 3.8 ms in the stress test), but the worst whole frame in a border flight is 8.6 – 9.8 ms at
-  110 km/h and 12.0 ms at 150 km/h with the 7 × 7 skyline (median 2.9 ms). What is left is GPU upload work
-  the RenderingServer does for the worker threads; it is spread over frames (`gate_uploads`) but one chunk's
-  building meshes still arrive in one frame. Splitting the visual `.glb` per LOD would let them arrive
-  separately (data request below).
+* **Whole-frame spikes at borders.** See docs/PERFORMANCE.md for the current numbers. The 35 - 45 ms frame
+  that used to follow a border by a tenth of a second was not the streamer: it was the minimap redrawing its
+  road texture with one unbatched draw call per road (fixed in `ui/ride_map.gd`). Building meshes now
+  arrive per LOD (section 3.1).
 * **Measurements were taken on a shared machine** (other test runs were active at times). One early run
   showed the industrial site at 7.8 ms avg; three later runs showed 3.5 – 3.7 ms. Treat single numbers as
   ± 0.5 ms.
-* **Terrain surface error 0.64 %** on open terrain (1.00 % overall), always within one raster cell of a
-  boundary; removed by the native patch of section 6.3.
+* **Terrain surface error**: none with the surface grid (section 6.1); 0.64 % on open terrain only with a
+  library from before it (masked fallback).
 * **The surface raster does not mark buildings** (grass runs under them) and has no asphalt id under some
   road edges; the ride test strays onto "grass" for 2.9 s at one roundabout exit while 2.2 m off the lane
   centre (98.7 % asphalt over 2.2 km instead of 100 %).
 * **Kerbs are raised steps with square returns.** The AI rider of the ride test falls when it meets one at a
   shallow angle at 40 km/h; the test leaves the road at 16 km/h and 50°. Real players will hit this too.
-* **Worker job time**: 70 – 120 ms per dense chunk, 458 ms worst (per-vertex GDScript loops in mixed terrain
-  cells, 1.6 of 3.1 s at spawn). Fine with the 8 s look-ahead; a teleport waits for it (0.5 – 1.1 s, 3.7 s
-  worst seen). Moving `TerrainCells.build` to C++ or applying the native surface patch (no masking) removes
-  most of it.
+* **Worker job time**: the per-vertex GDScript loops of mixed terrain cells are gone with the surface grid
+  (docs/PERFORMANCE.md has the per-stage times); what is left is scene loading and material sharing.
 * **Venue build time** (2.0 s of the 3.4 s start) is spent in the venue builders, all three at start. They
   could be built on first approach.
 * **Terrain3D backend**: works (heights exact, control map, textures) but stutters at every border

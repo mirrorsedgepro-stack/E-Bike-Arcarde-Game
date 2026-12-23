@@ -44,8 +44,8 @@ const PRESETS := {
 	"ultra": [1.0, 160.0, 1000.0, 520.0, 220.0, 380.0, true],
 }
 const QUALITY_NAMES: PackedStringArray = ["low", "medium", "high", "ultra"]
-## The Quality autoload's presets (MINI_PC, BALANCED, HIGH) map to these.
-const QUALITY_BY_PRESET: PackedStringArray = ["medium", "high", "ultra"]
+## The Quality autoload's presets (MINI_PC, BALANCED, HIGH, MINI_PC_LOW = 3) map to these.
+const QUALITY_BY_PRESET: PackedStringArray = ["medium", "high", "ultra", "low"]
 
 ## 0 .. 1: share of the thinnable instances that are shown. Set with set_density() / set_quality().
 static var density := 0.6

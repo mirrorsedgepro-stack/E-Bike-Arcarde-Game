@@ -82,7 +82,7 @@ for sc in "${SCENARIOS[@]}"; do
         f="${OUT_DIR}/runs/${sc}_$([[ ${CI} -eq 1 ]] && echo ci || echo gpu)_${run}.json"
         log="${f%.json}.log"
         rm -f "${f}"
-        timeout 420 "${RUN[@]}" res://tests/perf_bench.tscn -- --scenario="${sc}" --out="${f}" "${USER_ARGS[@]}" >"${log}" 2>&1
+        timeout 150 "${RUN[@]}" res://tests/perf_bench.tscn -- --scenario="${sc}" --out="${f}" "${USER_ARGS[@]}" >"${log}" 2>&1
         rc=$?
         if grep -q '^SKIP' "${log}"; then
             echo "$(grep -m1 '^SKIP' "${log}")"
@@ -93,7 +93,13 @@ for sc in "${SCENARIOS[@]}"; do
             FAIL=1
             continue
         fi
-        [[ ${rc} -eq 0 ]] || FAIL=1
+        if [[ ${rc} -eq 124 ]]; then
+            # Result written, then the process did not exit: seen in about one of eight rendered runs under
+            # the virtual compositor (engine joins its Wayland events thread forever, docs/PERFORMANCE.md).
+            echo "note  ${sc} run ${run}: measured, but the process hung at exit and was killed"
+        elif [[ ${rc} -ne 0 ]]; then
+            FAIL=1
+        fi
         grep '^FAIL' "${log}" || true
         FILES+=("${f}")
     done

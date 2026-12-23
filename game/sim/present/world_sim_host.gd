@@ -43,10 +43,17 @@ signal ticked(now_ms: int)
 const GROUP := &"world_sim_host"
 const STEP := 1.0 / WorldSim.NPC_HZ
 const MAX_CATCH_UP := 2
+## New (never published) NPCs handed to the presentation per sim tick: 180 / s.
+const MAX_NEW_PER_TICK := 6
+const P := preload("res://net/net_protocol.gd")
 const COVER_RAY := 45.0
 
 var sim: WorldSim
 var loopback := SimLoopback.new()
+## The most expensive hand-over to the main thread so far, usec per part
+## (publish = everything connected to the loopback: proxies, new visuals).
+var worst_collect: Dictionary = {}
+var _known: Dictionary = {}          ## ids the presentation has been told about (sim thread)
 var bike: Node3D
 var player_id := 1
 ## Extra state merged by the owner (kept by reference, see WorldSim.set_player).
@@ -152,6 +159,7 @@ func stop() -> void:
 	sim = null
 	_posted.clear()
 	_sigq.clear()
+	_known.clear()
 	loopback.online = false
 
 
@@ -260,12 +268,27 @@ func _job() -> void:
 		s.time_of_day = _job_tod
 		s.wetness = _job_wet
 		s.tick(STEP, t)
+		# NPCs the presentation has not seen yet are let through a few per tick:
+		# when the rider's chunk bubble moves, 60 - 70 of them wake in one tick,
+		# and building that many proxies and visuals in one frame cost 15 - 25 ms
+		# plus a 45 ms frame at their first draw. Everything at once only at the
+		# very first publish (the loading frame).
+		var budget := MAX_NEW_PER_TICK if not _known.is_empty() else 1 << 30
 		for a: NpcAgent in w.awake:
 			if w.due(a):
+				if not _known.has(a.id):
+					var rec := a.record
+					if not NpcWorld.is_idle_slot(rec[2] & P.NPC_TYPE_MASK, rec[18]):
+						if budget <= 0:
+							continue          # moving agents are due again next tick, parked ones at their keyframe
+						budget -= 1
+					_known[a.id] = true
 				_out_records.append_array(a.record)
 				_out_times.append(t)
 				n += 1
 		if not w.gone_ids.is_empty():
+			for id: int in w.gone_ids:
+				_known.erase(id)
 			_out_gone.append_array(w.gone_ids)
 			w.gone_ids.clear()
 		_out_ticks.append(t)
@@ -295,7 +318,9 @@ func _collect(wait: bool) -> void:
 		elif not _done.try_wait():
 			return
 	_busy = false
+	var t0 := Time.get_ticks_usec()
 	loopback.publish_packed(_out_records, _out_times, _out_count, _out_gone)
+	var t1 := Time.get_ticks_usec()
 	player_state[&"on_footpath"] = _out_footpath
 	if not _out_view.is_empty():
 		mirror.view = _out_view
@@ -304,8 +329,12 @@ func _collect(wait: bool) -> void:
 		counts = _out_counts.duplicate()
 	awake_count = _out_awake
 	_flush_signals()
+	var t2 := Time.get_ticks_usec()
 	for t: int in _out_ticks:
 		ticked.emit(t)
+	var t3 := Time.get_ticks_usec()
+	if t3 - t0 > int(worst_collect.get("usec", 0)):
+		worst_collect = {"usec": t3 - t0, "publish": t1 - t0, "signals": t2 - t1, "ticked": t3 - t2, "records": _out_count, "gone": _out_gone.size()}
 
 
 func _flush_signals() -> void:
