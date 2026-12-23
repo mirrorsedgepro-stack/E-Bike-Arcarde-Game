@@ -1,5 +1,6 @@
 build/
-/tools/
+/tools/godot
+/raw_data/
 .godot/
 *.so
 *.o
