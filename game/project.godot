@@ -11,6 +11,7 @@ config_version=5
 [application]
 
 config/name="E-Bike Sim"
+config/version="0.3.0"
 config/description="Phase-1 physics testbed"
 run/main_scene="res://testbed/testbed.tscn"
 config/features=PackedStringArray("4.8", "Forward Plus")

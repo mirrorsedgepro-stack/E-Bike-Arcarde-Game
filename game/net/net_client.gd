@@ -1,0 +1,625 @@
+class_name NetClient
+extends Node
+## LAN multiplayer client: connection, handshake, clock sync, upload of the
+## local bike snapshot from the physics tick, and decoding of everything the
+## server sends (re-emitted as signals). Visuals live in NetWorldView.
+##
+## It owns a private SceneMultiplayer (not the tree's default), so nothing
+## else in the game is touched and several clients can live in one process.
+##
+##   var net := NetClient.new(); add_child(net)
+##   net.player_name = "Kai"
+##   net.connect_to("192.168.1.20")            # or from LanBrowser
+##
+## Signals that pass `snap` / `npc` hand out REUSED objects: copy what you keep.
+
+signal state_changed(state: State)
+signal connected(welcome: Dictionary)
+signal connection_failed(text: String)
+signal disconnected(text: String)
+signal rejected(reason: int, text: String)
+signal player_joined(entry: Dictionary)
+signal player_left(id: int)
+signal player_loadout(id: int, bike_id: String, spec: Dictionary)
+signal bike_snapshot(id: int, snap: NetBikeSnapshot)
+signal npc_snapshot(npc: NetNpcState)
+signal entities_left(ids: PackedInt32Array)
+## Far players for the minimap, 1 Hz. blips[i] = Vector3(global x, yaw, global z).
+signal radar(ids: PackedInt32Array, blips: PackedVector3Array, info: PackedInt32Array)
+signal heat_changed(heat: Dictionary)
+signal race_event(event: Dictionary)
+signal leaderboard_updated(board: String, entries: Array)
+signal world_state_changed(world: Dictionary)
+signal chat_received(id: int, name: String, text: String)
+signal notice(kind: int, text: String)
+signal agent_chunks(data: Dictionary)
+
+enum State { OFFLINE, CONNECTING, HANDSHAKE, ONLINE }
+
+const P := preload("res://net/net_protocol.gd")
+const CONNECT_TIMEOUT_MS := 5000
+const SILENCE_TIMEOUT_MS := 6000
+
+@export var player_name := "Rider"
+@export var role := P.ROLE_PLAYER
+## Snapshot upload rate while moving (30-60).
+@export_range(10, 120) var send_hz := 60
+## Upload rate while parked (dead-band).
+@export_range(1, 10) var idle_hz := 2
+## Wire the local stunt scorer ("stunt_scorer": combo_banked) and garage
+## ("garage": loadout) to the server automatically.
+@export var auto_wire_game := true
+## Refuse to connect to addresses outside RFC 1918 / loopback.
+@export var lan_only := true
+
+var state := State.OFFLINE
+var source: NetSnapshotSource
+## Floating-origin offset: global = scene + origin (docs/ARCHITECTURE.md 6.9).
+var origin := Vector3.ZERO
+var bike_id := ""
+var spec: Dictionary = {}
+var clock := NetClock.new()
+var my_id := 0
+var server_name := ""
+var server_address := ""
+var server_port := 0
+var welcome: Dictionary = {}
+var roster: Dictionary = {}            ## id -> { id, role, name, bike_id, heat, spec_hash, spec }
+var world: Dictionary = {}
+var filter := LanFilter.new()
+var last_error := ""
+## Tests only: handshake with a different protocol version.
+var protocol_override := -1
+var game_version_override := ""
+
+# statistics (application payload bytes; ENet/UDP overhead excluded)
+var bytes_out := 0
+var bytes_in := 0
+var packets_out := 0
+var packets_in := 0
+var state_packets_out := 0
+var state_bytes_out := 0
+var state_bytes_in := 0
+var malformed_in := 0
+
+var _enet: ENetMultiplayerPeer
+var _mp: SceneMultiplayer
+var _snap := NetBikeSnapshot.new()
+var _last_sent := NetBikeSnapshot.new()
+var _rx_snap := NetBikeSnapshot.new()
+var _rx_npc := NetNpcState.new()
+var _buf := PackedByteArray()
+var _small := PackedByteArray()
+var _id_out := PackedInt32Array([0])
+var _seq := 0
+var _send_accum := 0.0
+var _since_send := 0.0
+var _ping_timer := 0.0
+var _started_ms := 0
+var _last_rx_ms := 0
+var _last_poll_usec := 0
+var _world_ms := 0.0
+var _radar_ids := PackedInt32Array()
+var _radar_pos := PackedVector3Array()
+var _radar_info := PackedInt32Array()
+var _wired := false
+var _garage: Node
+var _reject_text := ""
+var _transport_event := 0
+
+
+func _ready() -> void:
+	if source == null:
+		source = NetBikeSource.new(get_tree())
+
+
+func _exit_tree() -> void:
+	disconnect_from("client closed")
+
+
+# ================================================================== public ===
+
+func is_online() -> bool:
+	return state == State.ONLINE
+
+
+## Connects to a server by IP literal ("localhost" allowed). Returns an Error;
+## progress arrives through the signals.
+func connect_to(address: String, port: int = P.DEFAULT_PORT) -> Error:
+	disconnect_from("reconnecting")
+	var ip := "127.0.0.1" if address.to_lower() == "localhost" else address.strip_edges()
+	if LanFilter.classify(ip) == LanFilter.Kind.INVALID:
+		return _fail("'%s' is not an IP address" % address, ERR_INVALID_PARAMETER)
+	if lan_only and not filter.allows(ip):
+		return _fail(not_lan_message(ip), ERR_UNAUTHORIZED)
+	if port < 1 or port > 65535:
+		return _fail("invalid port", ERR_INVALID_PARAMETER)
+	_enet = ENetMultiplayerPeer.new()
+	var err := _enet.create_client(ip, port, P.CHANNEL_COUNT)
+	if err != OK:
+		_enet = null
+		return _fail("cannot open socket (%s)" % error_string(err), err)
+	_mp = SceneMultiplayer.new()
+	_mp.root_path = get_path() if is_inside_tree() else NodePath("/root")
+	_mp.allow_object_decoding = false
+	_mp.multiplayer_peer = _enet
+	_mp.connected_to_server.connect(_on_transport_connected)
+	_mp.connection_failed.connect(_on_transport_failed)
+	_mp.server_disconnected.connect(_on_transport_closed)
+	_mp.peer_packet.connect(_on_packet)
+	server_address = ip
+	server_port = port
+	_started_ms = Time.get_ticks_msec()
+	_reject_text = ""
+	clock = NetClock.new()
+	_set_state(State.CONNECTING)
+	return OK
+
+
+func disconnect_from(text: String = "disconnected") -> void:
+	if state == State.OFFLINE and _enet == null:
+		return
+	var was := state
+	_close_transport()
+	roster.clear()
+	my_id = 0
+	_set_state(State.OFFLINE)
+	if was == State.ONLINE:
+		disconnected.emit(text)
+
+
+## Current server-clock estimate in milliseconds.
+func server_time_ms() -> float:
+	return clock.server_ms(Time.get_ticks_usec() * 0.001)
+
+
+func rtt_ms() -> float:
+	return clock.rtt_ms
+
+
+## Game time of day (seconds since midnight), advanced locally between syncs.
+func time_of_day() -> float:
+	if world.is_empty():
+		return 43200.0
+	var dt := (server_time_ms() - _world_ms) * 0.001
+	return fposmod(float(world.time_of_day) + float(world.day_rate) * dt, 86400.0)
+
+
+func send_chat(text: String) -> void:
+	_send_reliable(NetMessages.encode_chat(text), P.CH_BULK)
+
+
+func send_combo_banked(score: int, cash: int, multiplier: float, stunts: int = 1) -> void:
+	_send_reliable(NetMessages.encode_combo_banked(score, cash, multiplier, stunts), P.CH_EVENT)
+
+
+## `time_ms`: the crossing instant on the server clock (server_time_ms() at
+## the interpolated crossing between two physics ticks).
+func send_gate_cross(venue: int, gate: int, time_ms: float) -> void:
+	_send_reliable(NetMessages.encode_gate_cross(venue, gate, int(time_ms)), P.CH_EVENT)
+
+
+## Tells everyone about a new bike / garage loadout.
+func send_loadout(p_bike_id: String, p_spec: Dictionary) -> void:
+	bike_id = p_bike_id
+	spec = p_spec
+	_send_reliable(NetMessages.encode_loadout(bike_id, NetMessages.spec_to_json(spec)), P.CH_BULK)
+
+
+## Raw packet (agent workers use this for NPC batches).
+func send_raw(data: PackedByteArray, channel: int, reliable: bool) -> void:
+	if state != State.ONLINE:
+		return
+	_count_out(data.size())
+	_mp.send_bytes(data, 1, P.MODE_RELIABLE if reliable else P.MODE_STATE, channel)
+
+
+## ENet-level byte counters since the last call: [sent, received] including
+## ENet framing, excluding UDP/IP headers.
+func pop_wire_bytes() -> PackedInt64Array:
+	if _enet == null or _enet.host == null:
+		return PackedInt64Array([0, 0])
+	return PackedInt64Array([
+		int(_enet.host.pop_statistic(ENetConnection.HOST_TOTAL_SENT_DATA)),
+		int(_enet.host.pop_statistic(ENetConnection.HOST_TOTAL_RECEIVED_DATA))])
+
+
+# ================================================================ processing =
+
+func _physics_process(delta: float) -> void:
+	if state == State.OFFLINE:
+		return
+	if state == State.ONLINE:
+		_upload(delta)
+		_ping_timer -= delta
+		if _ping_timer <= 0.0:
+			_ping_timer = 0.25 if clock.samples < 8 else 1.0
+			NetCodec.encode_ping(_small, Time.get_ticks_msec())
+			_count_out(_small.size())
+			_mp.send_bytes(_small, 1, P.MODE_STATE, P.CH_STATE)
+	_poll()
+
+
+func _process(_delta: float) -> void:
+	# Keep receiving when physics is paused or slower than the frame rate.
+	if state != State.OFFLINE and Time.get_ticks_usec() - _last_poll_usec > 12000:
+		_poll()
+
+
+func _poll() -> void:
+	_last_poll_usec = Time.get_ticks_usec()
+	var mp := _mp                      # keep it alive across callbacks
+	if mp == null:
+		return
+	_transport_event = 0
+	mp.poll()
+	if _transport_event == 1:
+		_handle_transport_failed()
+	elif _transport_event == 2:
+		_handle_transport_closed()
+	if _mp == null:
+		return
+	var now := Time.get_ticks_msec()
+	match state:
+		State.CONNECTING, State.HANDSHAKE:
+			if now - _started_ms > CONNECT_TIMEOUT_MS:
+				_close_transport()
+				_set_state(State.OFFLINE)
+				_fail("no answer from %s:%d" % [server_address, server_port], ERR_TIMEOUT)
+				connection_failed.emit(last_error)
+		State.ONLINE:
+			if now - _last_rx_ms > SILENCE_TIMEOUT_MS:
+				disconnect_from("connection lost (timeout)")
+
+
+func _upload(delta: float) -> void:
+	if role != P.ROLE_PLAYER or source == null:
+		return
+	_send_accum += delta
+	_since_send += delta
+	var interval := 1.0 / send_hz
+	if _send_accum < interval - 0.0001:
+		return
+	_send_accum = minf(_send_accum - interval, interval)
+	var s := _snap
+	if not source.capture(s, origin):
+		return
+	# Dead-band: a parked bike only sends idle_hz keep-alives.
+	if _is_idle(s) and _since_send < 1.0 / idle_hz:
+		return
+	_since_send = 0.0
+	_seq = (_seq + 1) & 0xFFFF
+	s.seq = _seq
+	s.time_ms = int(server_time_ms()) & 0xFFFFFFFF
+	NetCodec.encode_bike_state(_buf, s)
+	_count_out(_buf.size())
+	state_packets_out += 1
+	state_bytes_out += _buf.size()
+	_mp.send_bytes(_buf, 1, P.MODE_STATE, P.CH_STATE)
+	_last_sent.copy_from(s)
+
+
+func _is_idle(s: NetBikeSnapshot) -> bool:
+	var l := _last_sent
+	return s.lin_vel.length_squared() < 0.0025 and s.ang_vel.length_squared() < 0.0004 \
+			and l.lin_vel.length_squared() < 0.0025 \
+			and s.flags == l.flags and s.trick_id == l.trick_id and s.trick_phase == l.trick_phase \
+			and s.chunk == l.chunk and s.local.distance_squared_to(l.local) < 0.0004 \
+			and absf(s.steer - l.steer) < 0.01 and absf(s.throttle - l.throttle) < 0.02 \
+			and absf(s.fork - l.fork) < 0.01 and absf(s.shock - l.shock) < 0.01 \
+			and absf(s.extension - l.extension) < 0.01 and absf(s.leg_out - l.leg_out) < 0.02
+
+
+# ================================================================= transport =
+
+func _on_transport_connected() -> void:
+	_set_state(State.HANDSHAKE)
+	_started_ms = Time.get_ticks_msec()
+	_last_rx_ms = _started_ms
+	if auto_wire_game:
+		_wire_game()
+	var proto := protocol_override if protocol_override >= 0 else P.PROTOCOL_VERSION
+	var version := game_version_override if not game_version_override.is_empty() else P.game_version()
+	var hello := NetMessages.encode_hello(proto, version, role, player_name, bike_id, NetMessages.spec_to_json(spec))
+	hello.encode_u8(0, proto)
+	_count_out(hello.size())
+	_mp.send_bytes(hello, 1, P.MODE_RELIABLE, P.CH_EVENT)
+
+
+# ENet callbacks fire inside poll(): only flag here, act after poll returns.
+func _on_transport_failed() -> void:
+	_transport_event = 1
+
+
+func _on_transport_closed() -> void:
+	_transport_event = 2
+
+
+func _handle_transport_failed() -> void:
+	_close_transport()
+	_set_state(State.OFFLINE)
+	_fail("could not connect to %s:%d" % [server_address, server_port], ERR_CANT_CONNECT)
+	connection_failed.emit(last_error)
+
+
+func _handle_transport_closed() -> void:
+	var was := state
+	_close_transport()
+	roster.clear()
+	_set_state(State.OFFLINE)
+	if was == State.ONLINE:
+		disconnected.emit(_reject_text if not _reject_text.is_empty() else "server closed the connection")
+	else:
+		_fail(_reject_text if not _reject_text.is_empty() else "server closed the connection", ERR_CONNECTION_ERROR)
+		connection_failed.emit(last_error)
+
+
+func _close_transport() -> void:
+	if _mp != null:
+		_mp.connected_to_server.disconnect(_on_transport_connected)
+		_mp.connection_failed.disconnect(_on_transport_failed)
+		_mp.server_disconnected.disconnect(_on_transport_closed)
+		_mp.peer_packet.disconnect(_on_packet)
+		_mp.multiplayer_peer = null
+		_mp = null
+	if _enet != null:
+		_enet.close()
+		_enet = null
+
+
+func _set_state(s: State) -> void:
+	if state != s:
+		state = s
+		state_changed.emit(s)
+
+
+## Why `ip` is refused by a LAN-only client, in words a player can act on.
+static func not_lan_message(ip: String) -> String:
+	match LanFilter.classify(ip):
+		LanFilter.Kind.CGNAT:
+			return "%s is not a LAN address (100.64.0.0/10 is a VPN / Tailscale / carrier range). Use the server's 192.168.x.x or 10.x.x.x address." % ip
+		LanFilter.Kind.LINK_LOCAL:
+			return "%s is a link-local address, not a LAN address. Use the server's 192.168.x.x or 10.x.x.x address." % ip
+		LanFilter.Kind.PRIVATE_10, LanFilter.Kind.PRIVATE_172, LanFilter.Kind.PRIVATE_192, LanFilter.Kind.LOOPBACK:
+			return "%s is not allowed by this client's address filter" % ip
+	return "%s is not a LAN address; this game only connects inside the local network (192.168.x.x, 10.x.x.x, 172.16-31.x.x)." % ip
+
+
+func _fail(text: String, err: Error) -> Error:
+	last_error = text
+	return err
+
+
+func _count_out(n: int) -> void:
+	bytes_out += n
+	packets_out += 1
+
+
+func _send_reliable(data: PackedByteArray, channel: int) -> void:
+	if state != State.ONLINE:
+		return
+	_count_out(data.size())
+	_mp.send_bytes(data, 1, P.MODE_RELIABLE, channel)
+
+
+# =================================================================== receive =
+
+func _on_packet(peer: int, data: PackedByteArray) -> void:
+	if peer != 1:
+		return                         # only the server talks to us
+	var n := data.size()
+	bytes_in += n
+	packets_in += 1
+	_last_rx_ms = Time.get_ticks_msec()
+	if n < P.HEADER_SIZE or n > P.MAX_RELIABLE_PACKET:
+		malformed_in += 1
+		return
+	var type := data.decode_u8(1)
+	if type == P.MSG_REJECT:
+		var rj := NetMessages.decode_reject(data)
+		_reject_text = str(rj.get("text", "rejected"))
+		if rj.get("reason", 0) == P.REJECT_PROTOCOL:
+			_reject_text += " (server protocol %d, ours %d)" % [rj.get("server_proto", 0), P.PROTOCOL_VERSION]
+		rejected.emit(rj.get("reason", 0), _reject_text)
+		return
+	if data.decode_u8(0) != P.PROTOCOL_VERSION:
+		malformed_in += 1
+		return
+	if state == State.HANDSHAKE:
+		if type == P.MSG_WELCOME:
+			_on_welcome(data)
+		return
+	if state != State.ONLINE:
+		return
+	match type:
+		P.MSG_BIKE_BATCH: _on_bike_batch(data)
+		P.MSG_NPC_BATCH: _on_npc_batch(data)
+		P.MSG_PONG:
+			if n == 10:
+				clock.add_sample(data.decode_u32(2), data.decode_u32(6), Time.get_ticks_msec())
+		P.MSG_RADAR: _on_radar(data)
+		P.MSG_ENT_LEAVE:
+			var ids := NetMessages.decode_id_list(data)
+			if not ids.is_empty():
+				entities_left.emit(ids)
+		P.MSG_PLAYER_JOIN:
+			var e := NetMessages.decode_player_join(data)
+			if not e.is_empty():
+				roster[e.id] = e
+				player_joined.emit(e)
+		P.MSG_PLAYER_LEAVE:
+			var l := NetMessages.decode_player_leave(data)
+			if not l.is_empty():
+				roster.erase(l.id)
+				player_left.emit(l.id)
+				entities_left.emit(PackedInt32Array([l.id]))
+		P.MSG_PLAYER_LOADOUT:
+			var lo := NetMessages.decode_player_loadout(data)
+			if not lo.is_empty():
+				var sp := NetMessages.spec_from_json(lo.spec_json)
+				if roster.has(lo.id):
+					roster[lo.id]["bike_id"] = lo.bike_id
+					roster[lo.id]["spec"] = sp
+				player_loadout.emit(lo.id, lo.bike_id, sp)
+		P.MSG_HEAT:
+			var h := NetMessages.decode_heat(data)
+			if not h.is_empty():
+				if roster.has(h.id):
+					roster[h.id]["heat"] = h.heat
+				heat_changed.emit(h)
+		P.MSG_RACE_EVENT:
+			var r := NetMessages.decode_race_event(data)
+			if not r.is_empty():
+				race_event.emit(r)
+		P.MSG_LEADERBOARD:
+			var lb := NetMessages.decode_leaderboard(data)
+			if not lb.is_empty():
+				leaderboard_updated.emit(lb.board, lb.entries)
+		P.MSG_WORLD_STATE:
+			var w := NetMessages.decode_world_state(data)
+			if not w.is_empty():
+				_apply_world(w, w.server_ms)
+		P.MSG_CHAT:
+			var c := NetMessages.decode_chat_s2c(data)
+			if not c.is_empty():
+				var who: Dictionary = roster.get(c.id, {})
+				chat_received.emit(c.id, str(who.get("name", "server" if c.id == 0 else "?")), c.text)
+		P.MSG_NOTICE:
+			var nt := NetMessages.decode_notice(data)
+			if not nt.is_empty():
+				if nt.kind != P.NOTICE_INFO:
+					_reject_text = nt.text
+				notice.emit(nt.kind, nt.text)
+		P.MSG_AGENT_CHUNKS:
+			var ac := NetMessages.decode_agent_chunks(data)
+			if not ac.is_empty():
+				agent_chunks.emit(ac)
+		_:
+			malformed_in += 1
+
+
+func _on_welcome(data: PackedByteArray) -> void:
+	var w := NetMessages.decode_welcome(data)
+	if w.is_empty():
+		malformed_in += 1
+		return
+	welcome = w
+	my_id = w.player_id
+	server_name = w.server_name
+	clock.seed(w.server_ms, Time.get_ticks_msec())
+	roster.clear()
+	for e: Dictionary in w.roster:
+		roster[e.id] = e
+	roster[my_id] = {"id": my_id, "role": role, "name": player_name, "bike_id": bike_id, "heat": 0,
+		"spec_hash": 0, "spec": spec}
+	_apply_world(w.world, w.server_ms)
+	_ping_timer = 0.0
+	_send_accum = 0.0
+	_seq = 0
+	_set_state(State.ONLINE)
+	connected.emit(w)
+
+
+func _apply_world(w: Dictionary, server_ms: int) -> void:
+	world = w
+	_world_ms = float(server_ms)
+	world_state_changed.emit(w)
+
+
+func _on_bike_batch(data: PackedByteArray) -> void:
+	var count := NetCodec.batch_count(data, P.MSG_BIKE_BATCH)
+	if count < 0 or count > P.MAX_BIKES_PER_BATCH:
+		malformed_in += 1
+		return
+	state_bytes_in += data.size()
+	var t := NetCodec.batch_time(data)
+	var off := P.BATCH_HEADER
+	for i: int in count:
+		off = NetCodec.read_bike_record(data, off, t, _rx_snap, _id_out)
+		if off < 0:
+			malformed_in += 1
+			return
+		if _id_out[0] != my_id:
+			bike_snapshot.emit(_id_out[0], _rx_snap)
+
+
+func _on_npc_batch(data: PackedByteArray) -> void:
+	var count := NetCodec.batch_count(data, P.MSG_NPC_BATCH)
+	if count < 0 or P.BATCH_HEADER + count * P.NPC_RECORD_SIZE != data.size():
+		malformed_in += 1
+		return
+	state_bytes_in += data.size()
+	var t := NetCodec.batch_time(data)
+	var off := P.BATCH_HEADER
+	for i: int in count:
+		NetCodec.read_npc_record(data, off, _rx_npc)
+		_rx_npc.time_ms = t
+		off += P.NPC_RECORD_SIZE
+		if P.is_npc_id(_rx_npc.id):
+			npc_snapshot.emit(_rx_npc)
+
+
+func _on_radar(data: PackedByteArray) -> void:
+	var count := NetCodec.batch_count(data, P.MSG_RADAR)
+	if count < 0 or P.BATCH_HEADER + count * P.RADAR_RECORD_SIZE != data.size():
+		malformed_in += 1
+		return
+	_radar_ids.resize(count)
+	_radar_pos.resize(count)
+	_radar_info.resize(count)
+	var off := P.BATCH_HEADER
+	for i: int in count:
+		var chunk := data.decode_u8(off + 2)
+		_radar_ids[i] = data.decode_u16(off)
+		_radar_pos[i] = Vector3(
+				P.WORLD_MIN + (chunk & 15) * P.CHUNK_SIZE + (data.decode_u16(off + 3) + 0.5) * NetCodec.POS_XZ_STEP,
+				data.decode_u8(off + 7) * (TAU / 256.0),
+				P.WORLD_MIN + (chunk >> 4) * P.CHUNK_SIZE + (data.decode_u16(off + 5) + 0.5) * NetCodec.POS_XZ_STEP)
+		_radar_info[i] = data.decode_u8(off + 8)
+		off += P.RADAR_RECORD_SIZE
+	radar.emit(_radar_ids, _radar_pos, _radar_info)
+
+
+# ============================================================== game wiring ==
+
+# Duck-typed hooks into the Phase 2 systems (docs/PHASE2_CONTRACTS.md).
+func _wire_game() -> void:
+	if role != P.ROLE_PLAYER:
+		return
+	var tree := get_tree()
+	if tree == null:
+		return
+	_garage = tree.get_first_node_in_group(&"garage")
+	if _garage != null and _garage.has_method(&"get_active_bike_id") and _garage.has_method(&"build_spec"):
+		bike_id = String(_garage.call(&"get_active_bike_id"))
+		var sp: Variant = _garage.call(&"build_spec", StringName(bike_id))
+		if typeof(sp) == TYPE_DICTIONARY:
+			spec = sp
+	elif spec.is_empty():
+		var bike := tree.get_first_node_in_group(&"player_bike")
+		if bike != null and bike.has_method(&"get_spec"):
+			spec = bike.call(&"get_spec")
+			bike_id = str(spec.get("name", "bike"))
+	if _wired:
+		return
+	_wired = true
+	var scorer := tree.get_first_node_in_group(&"stunt_scorer")
+	if scorer != null and scorer.has_signal(&"combo_banked"):
+		scorer.connect(&"combo_banked", _on_local_combo_banked)
+	if _garage != null:
+		if _garage.has_signal(&"loadout_changed"):
+			_garage.connect(&"loadout_changed", _on_local_loadout_changed)
+		if _garage.has_signal(&"active_bike_changed"):
+			_garage.connect(&"active_bike_changed", _on_local_loadout_changed)
+
+
+func _on_local_combo_banked(cash: int, score: int, multiplier: float) -> void:
+	send_combo_banked(score, cash, multiplier, 1)
+
+
+func _on_local_loadout_changed(_id: Variant = null) -> void:
+	if _garage == null or not is_instance_valid(_garage):
+		return
+	var id := String(_garage.call(&"get_active_bike_id"))
+	var sp: Variant = _garage.call(&"build_spec", StringName(id))
+	send_loadout(id, sp if typeof(sp) == TYPE_DICTIONARY else {})

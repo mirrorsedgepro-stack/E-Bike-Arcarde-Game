@@ -1,0 +1,815 @@
+# LAN multiplayer: network architecture and wire protocol
+
+Protocol version **1**. Implementation: `game/net/` (shared + client),
+`game/server/` (dedicated server), tests in `game/tests/net_*`.
+Deployment: `deploy/README.md`.
+
+Numbers marked **measured** come from runs on the dev machine (Ryzen 7 7735HS,
+loopback or veth) with the scripts named next to them. Numbers marked
+**estimate** are not measurements.
+
+---
+
+## 1. Topology
+
+```
+                       LAN switch / Wi-Fi AP (RFC 1918 subnet, no port forward)
+                                       │
+        ┌──────────────────┬───────────┴───────┬──────────────────┐
+        │                  │                   │                  │
+  ┌─────┴──────┐     ┌─────┴──────┐      ┌─────┴──────┐    ┌──────┴────────────────┐
+  │ Mini PC    │     │ Mini PC    │ ...  │ Mini PC    │    │ ARM64 hub (Pi 5,      │
+  │ client     │     │ client     │      │ client     │    │ Orange Pi, any SBC)   │
+  │ bike @120Hz│     │            │      │            │    │ godot --headless      │
+  └────────────┘     └────────────┘      └────────────┘    │  server_main.tscn     │
+       ENet/UDP 42421 (star: every client talks only       │  ├ ServerCore         │
+       to the hub; clients never talk to each other)       │  ├ InterestManager    │
+       UDP broadcast 42420 (discovery beacon, hub → LAN)   │  ├ NpcWorld (NPC AI)  │
+                                                           │  ├ PursuitState       │
+                                                           │  └ gates/leaderboards │
+                                                           │  [agent_main.tscn]    │
+                                                           │   optional loopback   │
+                                                           │   NPC worker process  │
+                                                           └───────────────────────┘
+```
+
+* One server process, star topology, **no** master server, **no** NAT
+  traversal, **no** UPnP, no relay through peers (`server_relay = false`).
+* Transport: Godot `ENetMultiplayerPeer` (UDP) driven by a private
+  `SceneMultiplayer` that is polled by hand; only `send_bytes` / `peer_packet`
+  are used. No RPCs, no `MultiplayerSynchronizer`, no object decoding
+  (`allow_object_decoding = false`).
+* The server needs no GPU, no audio, no display and (for the network layer)
+  no GDExtension: everything in `game/net` and `game/server` is GDScript.
+
+## 2. Authority model (hybrid)
+
+| State | Authority | Why |
+|---|---|---|
+| A player's own bike + rider (pose, wheels, suspension, tricks, crash) | **That player's client**, simulated at 120 Hz | Balance on two wheels cannot tolerate input latency or server correction. There is no rollback and no server reconciliation of the bike. |
+| Plausibility of that state | **Server** (sanity checks, §8) | Cheap guard against bugs, desyncs and casual tampering; rejects, never corrects. |
+| NPC traffic, pedestrians, police units, helicopter, roadblocks | **Server** (`NpcWorld`), or an agent client the server trusts (§9) | The heavy lifting; clients only draw proxies. |
+| Heat level, pursuit groups, unit assignment | **Server** (`PursuitState`) | Shared between players, must be consistent. |
+| Time of day, weather, wetness | **Server** (`WorldState`) | Everyone sees the same rain. |
+| Timing gates, lap/sector times | **Server** validates client-stamped crossings (`TimingGates`) | The client knows the exact crossing instant; the server checks order, position and timing plausibility. |
+| Leaderboards | **Server** (`Leaderboards`, JSON on disk) | Persistent, validated. |
+| Stunt scoring | Client scores, server range-checks the banked combo | Scoring needs the full 120 Hz telemetry that never leaves the client. |
+| Chat, roster, loadouts | Server relays, validates sizes and JSON | |
+
+Consequence to accept: a modified client can ride an implausible-but-bounded
+bike (e.g. more grip). On a LAN among friends that is the right trade against
+crisp controls. What the server guarantees is that a client cannot teleport,
+exceed the speed/acceleration envelope, flood, crash the server, corrupt
+another player's state or write arbitrary leaderboard values.
+
+## 3. Rates
+
+| What | Rate | Notes |
+|---|---|---|
+| Client bike physics | 120 Hz | unchanged by networking |
+| Client → server bike snapshot | **60 Hz** default (`NetClient.send_hz`, 10–120); **2 Hz** when parked (`idle_hz`, dead-band) | sampled in `_physics_process` |
+| Server tick | **60 Hz** (`tick_hz`) | receive, sanity, relay, events |
+| Server → client bike relay | one batch per server tick, containing only bikes with a **new** snapshot since the last tick | a 30 Hz sender is relayed at 30 Hz |
+| NPC simulation + replication | **30 Hz** (`npc_hz`) for NPCs in the observer's own chunk, **15 Hz** (`npc_far_divisor = 2`) for the eight neighbouring chunks; send-on-change, 1 s keyframes for unchanged NPCs | |
+| Interest recomputation | 5 Hz (`interest_hz`) | |
+| Radar (far players) | 1 Hz | |
+| Clock sync ping | 4 Hz for the first 8 samples, then 1 Hz | |
+| Discovery beacon | every 1.5 s (`discovery_interval_s`) | |
+| World state | on change + every 30 s | clients advance time of day locally in between |
+
+## 4. Channels
+
+Godot `transfer_channel` numbers (ENet channels are created with
+`create_server(port, max, 4)` / `create_client(ip, port, 4)`).
+
+| # | Name | Mode | Carries |
+|---|---|---|---|
+| 1 | `CH_STATE` | unreliable, sequenced (`TRANSFER_MODE_UNRELIABLE_ORDERED`: late packets are dropped, never delivered out of order) | `BIKE_STATE`, `BIKE_BATCH`, `RADAR`, `PING`, `PONG` |
+| 2 | `CH_NPC` | unreliable, sequenced | `NPC_BATCH` |
+| 3 | `CH_EVENT` | reliable, ordered | handshake, join/leave, heat, gates, race events, leaderboards, world state, notices, `ENT_LEAVE` |
+| 4 | `CH_BULK` | reliable, ordered (may fragment) | loadout specs, chat |
+
+Separate channels so a lost reliable loadout fragment never head-of-line
+blocks a heat change, and NPC batches never delay bike state.
+
+## 5. Why custom binary snapshots instead of `MultiplayerSynchronizer`
+
+* **Size.** A synchronizer replicating the same bike state as Variants costs
+  roughly 4× more: a `Vector3` is 12 bytes + type tag, a `Quaternion` 16 +
+  tag, each property carries its own header. The quantised body is 53 bytes
+  for position, orientation, both velocities, wheels, suspension, drivetrain,
+  contact/VFX state and rider pose.
+* **Interest management on a 16×16 grid.** Per-peer visibility through
+  `MultiplayerSynchronizer.set_visibility_for` with ~8000 possible NPC ids
+  means node spawn/despawn replication and a visibility callback per
+  node × peer; here relevance is a per-observer id list rebuilt at 5 Hz.
+* **No scene-tree coupling.** The server has no bike or NPC nodes at all:
+  NPCs are plain `RefCounted` objects and a relayed bike is a 57-byte record
+  copied from the sender's packet (never decoded into nodes and re-encoded).
+  Synchronizers require identical node paths on both sides and a scene tree
+  on the server.
+* **Time-stamped interpolation.** Snapshots carry the sample time on the
+  server clock, which the jitter buffer needs (§7). Synchronizers deliver
+  "latest value" without timing.
+* **Attack surface.** Raw bytes with explicit bounds checks; no Variant
+  decoding, no RPC name resolution, no node paths from the network.
+* **Same schema for humans and NPC agents** (§9), independent of how the
+  receiving side builds its scene.
+
+RPCs would be fine for the low-rate reliable events, but one codec with one
+validation path is simpler to audit, so those are byte messages too.
+
+## 6. Wire format
+
+All integers little-endian. Every packet starts with:
+
+| Offset | Type | Field |
+|---|---|---|
+| 0 | u8 | `PROTOCOL_VERSION` (1) |
+| 1 | u8 | message type |
+
+Packets with a wrong version byte, unknown type, wrong direction, wrong
+length, out-of-range count or invalid UTF-8 are dropped and counted
+(`malformed`); 200 malformed packets from one peer end in a kick.
+Unreliable packets never exceed `MAX_PAYLOAD` = 1200 bytes (no IP
+fragmentation at MTU 1500); any packet above 12288 bytes is refused unread.
+
+### 6.1 Message table
+
+| Id | Name | Dir | Ch | Payload size (bytes) |
+|---|---|---|---|---|
+| 0x01 | `HELLO` | C→S | 3 | 18 + strings + spec JSON (≤ 8192) |
+| 0x02 | `WELCOME` | S→C | 3 | 28 + strings + roster (≈ 20 per player) |
+| 0x03 | `REJECT` | S→C | 3 | 5 + text; server disconnects afterwards |
+| 0x04 | `PING` | C→S | 1 | 6 |
+| 0x05 | `PONG` | S→C | 1 | 10 |
+| 0x06 | `PLAYER_JOIN` | S→C | 3 | 12 + name + bike id |
+| 0x07 | `PLAYER_LEAVE` | S→C | 3 | 5 |
+| 0x08 | `LOADOUT` | C→S | 4 | 9 + bike id + spec JSON |
+| 0x09 | `PLAYER_LOADOUT` | S→C | 4 | 11 + bike id + spec JSON |
+| 0x0A | `COMBO_BANKED` | C→S | 3 | 13 |
+| 0x0B | `LEADERBOARD` | S→C | 3 | 4 + board + ≤ 10 × (7 + name) |
+| 0x0C | `HEAT` | S→C | 3 | 10 + 2 × members |
+| 0x0D | `GATE_CROSS` | C→S | 3 | 8 |
+| 0x0E | `RACE_EVENT` | S→C | 3 | 16 |
+| 0x0F | `WORLD_STATE` | S→C | 3 | 17 |
+| 0x10 | `CHAT` | both | 4 | C→S: 3 + text (≤ 200); S→C: 5 + name + text |
+| 0x11 | `NOTICE` | S→C | 3 | 4 + text (info / shutdown / kick) |
+| 0x12 | `ENT_LEAVE` | S→C | 3 | 3 + 2 × ids |
+| 0x20 | `BIKE_STATE` | C→S | 1 | **61** (97 with raw IK block) |
+| 0x21 | `BIKE_BATCH` | S→C | 1 | 9 + **57** × bikes (≤ 20 per packet) |
+| 0x22 | `NPC_BATCH` | S→C, agent→S | 2 | 9 + **19** × NPCs (≤ 62 per packet) |
+| 0x23 | `RADAR` | S→C | 1 | 9 + **9** × players |
+| 0x30 | `AGENT_CHUNKS` | S→agent | 3 | 11 + chunks |
+| 0x31 | `NPC_DESPAWN` | agent→S | 3 | 3 + 2 × ids |
+
+Strings are length-prefixed UTF-8 (`str8`: u8 length, `str16`: u16 length),
+each with its own maximum; control characters are stripped on receive.
+
+### 6.2 `BIKE_STATE` (client → server, 61 bytes)
+
+| Offset | Type | Field | Encoding |
+|---|---|---|---|
+| 0 | u8 | version | |
+| 1 | u8 | type 0x20 | |
+| 2 | u16 | `seq` | wraps; older-or-equal sequence numbers are ignored |
+| 4 | u32 | `time_ms` | sample time on the **server clock** as estimated by the client (§7.1) |
+| 8 | 53 B | bike body | below |
+| 61 | 36 B | optional IK block | present iff body bit `has_ik` |
+
+**Bike body (53 bytes).** Offsets relative to the body start.
+
+| Off | Type | Field | Quantisation / range |
+|---|---|---|---|
+| 0 | u8 | chunk index `cz·16 + cx` | 16×16 grid of 1000 m chunks, chunk (0,0) corner at global (−8000, −8000) |
+| 1 | u16 | x inside the chunk | 1000/65536 m = 1.53 cm steps, decoded at the cell centre: error ≤ 7.63 mm |
+| 3 | u16 | y | 1 cm steps from −100 m (range −100 … +555.35 m) |
+| 5 | u16 | z inside the chunk | as x |
+| 7 | 6 B | orientation | "smallest three": the largest quaternion component is dropped, the other three stored as 15-bit signed values scaled by √2; index of the dropped component in bit 15 of the first two words; sign normalised. Error ≤ 0.0002 rad (**measured**, 4000 random rotations) |
+| 13 | 3 × i16 | linear velocity | 0.01 m/s, ±327 m/s |
+| 19 | 3 × i16 | angular velocity | 0.002 rad/s, ±65.5 rad/s |
+| 25 | i8 | steer angle | ±0.8 rad / 127 |
+| 26 | u8 | fork compression | 0…1 of travel / 255 |
+| 27 | u8 | shock compression | 0…1 / 255 |
+| 28 | i16 | front wheel spin | 0.02 rad/s |
+| 30 | i16 | rear wheel spin | 0.02 rad/s |
+| 32 | u8 | throttle | 0…1 / 255 |
+| 33 | u16 | motor rpm | 1 rpm |
+| 35 | u16 | flags | bit 0 front grounded, 1 rear grounded, 2 airborne, 3 tail contact, 4 crashed, 5 front locked, 6 rear locked, 7 front bottomed, 8 rear bottomed, 9 siren, 10 lights, 11 derate, 12 overheat, 13 braking, 14 ragdoll, **15 teleport** |
+| 37 | i8 | front slip ratio | ±2 / 127 |
+| 38 | i8 | rear slip ratio | ±2 / 127 |
+| 39 | u8 | surfaces | front << 4 \| rear (surface ids 0–15) |
+| 40 | u8 | crash reason << 4 \| tail surface | |
+| 41 | u8 | tail scrape speed | 0.25 m/s (sparks intensity) |
+| 42 | u8 | last landing impact | 0.1 m/s |
+| 43 | u8 | landing counter | increments per landing: the receiver fires the landing VFX on change, so a lost packet never loses the event |
+| 44 | i8 | rear wheel torque | 8 N·m (roost strength) |
+| 45 | i8 | drift angle | ±π/2 / 127 |
+| 46 | u8 | trick id | index into `NetProtocol.TRICK_IDS`, 255 = unknown |
+| 47 | u8 | pose bits | bits 0–1 trick phase, 2–3 feet on pegs (L, R), 4–5 hands on bars (L, R), 6 `has_ik`, 7 mirrored |
+| 48 | u8 | trick extension | 0…1 / 255 |
+| 49 | i8 | leg out | −1 (left) … +1 (right) / 127 |
+| 50 | 3 × i8 | rider body offset | 4 mm steps, ±0.508 m |
+
+**IK block (36 bytes, optional):** 6 targets (hand L, hand R, foot L, foot R,
+pelvis, head) × 3 × i16 in bike-local millimetres. It is sent only while the
+rider pose cannot be reproduced from the 6 pose bytes above (ragdoll,
+free-form poses); normal riding and catalogue tricks are re-synthesised on
+the receiver by the same `RiderRig` from trick id + phase + extension + mirror
++ leg-out + offset, which costs 7 bytes instead of 36.
+
+### 6.3 `BIKE_BATCH` (server → client)
+
+| Offset | Type | Field |
+|---|---|---|
+| 0 | u8, u8 | version, type 0x21 |
+| 2 | u16 | batch sequence (per receiver) |
+| 4 | u32 | server time of this tick (ms) |
+| 8 | u8 | record count (1–20) |
+| 9 | … | records |
+
+Record (57 bytes, 93 with IK):
+
+| Off | Type | Field |
+|---|---|---|
+| 0 | u16 | entity id (player id 1–255) |
+| 2 | i16 | age in ms: `batch time − sample time`, so the receiver recovers each bike's exact sample time |
+| 4 | 53 B | bike body, **byte-identical** to what the owner sent (the server validates but never re-quantises) |
+
+### 6.4 `NPC_BATCH` (server → client, agent → server)
+
+Header as in 6.3 (type 0x22, count 1–62). Record (19 bytes):
+
+| Off | Type | Field | Encoding |
+|---|---|---|---|
+| 0 | u16 | entity id | 256 + chunk·32 + slot (§9.1) |
+| 2 | u8 | type | 0 car, 1 van, 2 bus, 3 pedestrian, 4 police car, 5 highway patrol, 6 police trail bike, 7 helicopter, 8 roadblock |
+| 3 | u8 | flags | bit 0 lights / light bar, 1 siren, 2 brake, 3 indicator L, 4 indicator R, 5 horn, 6 spotlight, 7 teleport |
+| 4 | u8 | chunk index | of the current position |
+| 5 | u16 | x in chunk | 1.53 cm |
+| 7 | u16 | y | 1 cm from −100 m |
+| 9 | u16 | z in chunk | 1.53 cm |
+| 11 | u16 | yaw | 2π / 65536 |
+| 13 | i8 | pitch | ±π/2 / 127 |
+| 14 | i8 | roll | ±π/2 / 127 |
+| 15 | i16 | signed forward speed | 0.01 m/s; velocity = forward(yaw, pitch) × speed |
+| 17 | i8 | steer | ±0.8 rad / 127 |
+| 18 | u8 | state | type-specific (AI state, pedestrian animation, pursuit target slot) |
+
+### 6.5 `RADAR` (server → client, 1 Hz)
+
+Header as 6.3 (type 0x23). Record (9 bytes): u16 player id, u8 chunk, u16 x
+in chunk, u16 z in chunk, u8 yaw (2π/256), u8 info (low 3 bits heat). Lists
+every player **outside** the receiver's interest set, for the minimap.
+
+### 6.6 Reliable messages (field order)
+
+* `HELLO`: u32 magic `"EBK1"`, u8 protocol, u8 role (0 player, 1 agent),
+  str8 game version (≤ 16), str8 name (≤ 24), str8 bike id (≤ 32),
+  u32 spec hash, str16 bike spec JSON (≤ 8192).
+* `WELCOME`: u16 your id, u8 max players, u8 tick Hz, u8 NPC Hz, u32 world
+  seed, u32 server time ms, str8 server name, str8 game version, world block
+  (f32 time of day s, f32 day rate, u8 weather, u8 rain, u8 wetness),
+  u8 roster count, roster entries (u16 id, u8 role, u8 heat, u32 spec hash,
+  str8 name, str8 bike id). Loadout specs of the roster follow as
+  `PLAYER_LOADOUT` messages on the bulk channel.
+* `REJECT`: u8 reason (1 protocol, 2 game version, 3 full, 4 bad hello,
+  5 not LAN, 6 agent not local, 7 timeout, 8 kicked, 9 shutdown), u8 server
+  protocol version, str8 text.
+* `PING`: u32 client clock ms. `PONG`: u32 echoed client ms, u32 server ms.
+* `COMBO_BANKED`: u32 score, u32 cash, u16 multiplier × 100, u8 stunt count.
+* `HEAT`: u16 player, u8 heat 0–5, u16 pursuit group id (0 = none),
+  u8 group heat, u8 group state, u8 n, n × u16 member ids.
+* `GATE_CROSS`: u8 venue, u8 gate, u32 crossing time (server clock, ms).
+* `RACE_EVENT`: u8 kind (start, sector, lap, invalid), u16 player, u8 venue,
+  u8 gate, u8 lap, u32 time ms, u32 best ms.
+* `LEADERBOARD`: str8 board name, u8 n, n × (str8 name, u32 value, u16 id).
+* `WORLD_STATE`: u32 server time ms, then the world block from `WELCOME`.
+* `AGENT_CHUNKS`: u32 world seed, u8 per-chunk cap, u16 global cap, u16 n,
+  n × u8 chunk (active chunks, anchors first).
+
+### 6.7 Discovery beacon (UDP 42420, not ENet)
+
+| Offset | Type | Field |
+|---|---|---|
+| 0 | u32 | magic `"EBKD"` |
+| 4 | u8 | protocol version |
+| 5 | u8 | kind: 0 beacon, 1 probe, 2 probe reply |
+| 6 | u16 | game port |
+| 8 | u8 | players |
+| 9 | u8 | max players |
+| 10 | u8 | flags (bit 0 full) |
+| 11 | u8 | weather id |
+| 12 | u16 | time of day, minutes |
+| 14 | u32 | nonce (echoed in probe replies: ping measurement) |
+| 18 | str8 | game version |
+| … | str8 | server name |
+
+About 40 bytes. The server's address is taken from the datagram's source
+address, never from the payload.
+
+## 7. Client side: clock, jitter buffer, interpolation
+
+### 7.1 Clock sync
+
+`PING`/`PONG` give `offset = server_ms + rtt/2 − client_ms`. `NetClock` keeps
+the last 8 samples and uses the offset of the **minimum-RTT** sample; changes
+are slewed at ≤ 20 ms/s so render time never jumps. Every outgoing snapshot is
+stamped with the client's estimate of server time, so all sample times in the
+system are on one clock and the relay's `age` field needs no translation.
+The server replaces any stamp further than +100 / −500 ms from its own clock
+with the arrival time (a client cannot back-date or post-date its state).
+
+### 7.2 Jitter buffer (`NetInterpBuffer`)
+
+* One ring buffer per remote entity, keyed by **sample time**.
+* Render time = `server_time_now − delay`. `delay` adapts between **50 and
+  80 ms**: it follows mean inter-arrival + a jitter margin, grows quickly when
+  the buffer underruns and shrinks slowly. **Measured** on loopback/veth at
+  60 Hz: 52–62 ms.
+* Position: cubic Hermite between the two bracketing snapshots using their
+  velocities. Orientation: slerp. Scalar channels (steer, fork, shock, wheel
+  spin, lean …): linear. Flags and counters: taken from the older snapshot
+  (events fire when render time passes them).
+* Underrun: extrapolate with the last velocity for at most **250 ms**, then
+  hold. When data resumes, the visual error is blended out exponentially
+  (time constant 80 ms) instead of popping.
+* A snapshot with the teleport flag, or a jump of more than 5 m that
+  velocity cannot explain, snaps (no interpolation across a respawn).
+* Late or duplicate snapshots (older than the newest by sequence) are dropped.
+
+**Measured** (`game/tests/net_integration.sh`, scripted bikes on 60–80 m
+circles at 15–20 m/s, 60 Hz snapshots): displayed position vs. the true
+trajectory at the displayed time: **max 2.5–2.9 cm, mean 0.9 cm**; the test
+fails above 25 cm. Extrapolated frames: 2 of ~3700.
+
+### 7.3 What a remote bike reproduces
+
+`RemoteBikeProxy` exposes the same duck-typed surface as the local bike
+(`get_telemetry()`, wheel/suspension nodes, contact flags), so the existing
+`VfxDirector` (roost, skid marks, scrape sparks, landing dust) and `RiderRig`
+(lean, trick poses, leg-out, bails) play back from replicated state without
+knowing the bike is remote. `NpcProxy` does the same for vehicles: it shows head/brake lights from the
+flag bits and drives a `PoliceLightbar` (when that class exists) from the
+lights/siren bits; `flags`, `state`, `speed` and `npc_type` are public for
+audio and AI-debug layers.
+
+### 7.4 VFX budget across directors
+
+`VfxDirector` budgets particles per director. N remote bikes with one director
+each would multiply the budget by N. `NetWorldView` therefore:
+
+* gives directors only to the **`max_vfx_directors` (default 2) nearest**
+  remote bikes, re-evaluated twice a second;
+* caps each of those at 1500 particles (the minimum the director accepts),
+  scales their cull range by 0.6, and disables screen-space effects (lens
+  droplets, heat haze) that only make sense for the local camera;
+* creates none when running headless.
+
+Worst case today: local budget + 2 × 1500. The clean solution, proposed to
+the VFX owners, is one shared `VfxBudget` injected into every director so the
+total is fixed regardless of the number of bikes on screen.
+
+## 8. Server sanity checks
+
+Applied to every `BIKE_STATE` before it becomes relayable. A failed check
+drops the snapshot (the previous valid one stays current) and adds a strike.
+
+| Check | Rule | Default |
+|---|---|---|
+| Rate | token bucket per message type (rate/s, burst) | bike state 80, 40; ping 8, 16; events 10, 20; chat 1, 4; loadout 0.5, 3; agent NPC batches 400, 200 |
+| Sequence | `seq` strictly newer (wrap-aware) | |
+| Speed | `|v| ≤ max_speed` | 120 m/s |
+| Position step | distance from last accepted ≤ `max(|v|, |v_prev|) · dt · 1.5 + slack` | slack 6 m |
+| Chunk consistency | chunk in packet matches the position; no jump of more than one chunk between snapshots | |
+| Acceleration | `|Δv| ≤ max_accel · max(dt, 50 ms)` (skipped while the crashed flag is set) | 400 m/s² |
+| Teleport flag | honoured at most once per second (respawn / reset) | |
+| Timestamp | stamp within +100 / −500 ms of the server clock, else replaced by the arrival time | |
+
+* 30 consecutive rejections mean the client and server disagree durably
+  (e.g. a hitch): the server then accepts the state as a **forced teleport**
+  (flag set in the relayed record so observers snap) instead of freezing the
+  player for everyone.
+* `strike_limit` (240) violations within 10 s → kick with a `NOTICE`.
+* Combo scores are range-checked (`score ≤ 2 000 000`, multiplier 1–25,
+  rate-limited); gate crossings are checked for order, player position near
+  the gate, minimum segment time and timestamp sanity.
+
+## 9. NPC simulation and the unified agent model
+
+### 9.1 `NpcWorld` / `NpcAgent`
+
+* An NPC is a `RefCounted` `NpcAgent` subclass with `_spawn`, `_tick(dt)`,
+  `_hibernate`, `_wake(elapsed)`, `_despawn` and the replicated fields of
+  §6.4. `NpcDemoCar` (drives a loop inside its home chunk) is the only
+  concrete type so far; traffic, pedestrians and police plug in through
+  `NpcWorld.register_type(type, factory, share)`.
+* **Ids are deterministic**: `256 + chunk · 32 + slot`, and the spawn RNG is
+  seeded with `hash(world_seed, chunk, slot)`. The same chunk always
+  repopulates identically, on the server and on an agent worker.
+* **Chunk life cycle**, driven by the interest manager's active set (union of
+  all players' 3×3 bubbles):
+
+  ```
+  NONE ──player near──► ACTIVE ──last player leaves──► LINGER (3 s)
+    ▲                     ▲  │                             │
+    │                     └──┴─────── player returns ──────┤
+    │                                                      ▼
+    └──── despawn to pool ◄── HIBERNATED (30 s, state kept, not ticked)
+  ```
+
+  Hibernated agents cost no CPU and are not replicated; on wake they are
+  fast-forwarded by the elapsed time. Despawned agents go back to a per-type
+  object pool.
+* **Budgets**: `npc_per_chunk` (≤ 32) and `npc_global_cap`. When the global
+  cap binds, players' own chunks are filled before neighbour chunks.
+* **Replication**: an NPC record is sent to an observer when it changed since
+  the last send, on a 1 s keyframe otherwise, and immediately when it enters
+  the observer's interest set. NPCs in the observer's own chunk go at
+  `npc_hz`, the rest of the bubble at `npc_hz / npc_far_divisor`.
+
+### 9.2 Two hosting modes, one schema
+
+| `npc_mode` | Who runs `NpcWorld` | Path of an NPC record |
+|---|---|---|
+| `inprocess` (default) | the server process | `NpcAgent.encode()` → per-observer `NPC_BATCH` |
+| `agent` | a headless agent client (`server/agent_main.tscn`) connected over **loopback** with `role = AGENT` | agent `NPC_BATCH` → server validates ids/ownership → stored as puppets → the **same** per-observer `NPC_BATCH` code |
+| `off` | nobody | |
+
+The agent uses the ordinary `NetClient`, the ordinary handshake and the
+ordinary `NPC_BATCH` layout. The server tells it which chunks are active
+(`AGENT_CHUNKS`), relays every player's bike state to it (agents see all
+players, they need targets), and treats the records it uploads exactly like
+in-process ones for interest management and replication. Puppets time out
+after 4 s of silence and are removed when the agent disconnects.
+
+Why have the agent mode at all: a second process uses a second core (GDScript
+is single-threaded per process), and NPC AI can crash or be restarted without
+dropping the players. Agents are accepted from `127.0.0.0/8` only, unless
+`agent_allow_lan` is set (a second SBC as an NPC box). **A player-role peer
+can never inject NPC records** (tested).
+
+Both modes are exercised by `net_integration.sh` (scenario 1 / scenario 2)
+and by `net_server_logic_test.gd`.
+
+## 10. Interest management (16×16 grid)
+
+* Every player has an **anchor chunk** with 150 m hysteresis: the anchor moves
+  only once the player is 150 m into the next chunk, so riding along a border
+  does not thrash. A jump of more than one chunk re-anchors at once.
+* A player's **bubble** is the 3×3 block around the anchor (clipped at the
+  world edge: 4 chunks in a corner, 6 on an edge).
+* An entity becomes relevant when it is inside the bubble and stays relevant
+  until it is more than 100 m outside it (exit margin).
+* Relevance is recomputed at 5 Hz per observer from a chunk-bucketed spatial
+  hash: cost is proportional to the entities in 9 buckets, not to the world.
+* Leaving entities are announced reliably with `ENT_LEAVE` (proxies despawn
+  promptly); entering entities need no message, their first record creates
+  the proxy and is force-sent.
+* Players outside the bubble appear only in the 1 Hz `RADAR` message.
+
+Verified in `net_integration.sh`: client C is far away (radar only), teleports
+next to A and B for 7 s (full state within one interest period), leaves
+(`ENT_LEAVE`, radar again); NPC ids received by each client all belong to its
+own bubble.
+
+## 11. Bandwidth
+
+Per-packet overhead on the wire is **41 bytes**: IPv4 20 + UDP 8 + ENet
+header 4 + ENet command 8 + Godot packet-type byte 1. ENet's own counters
+(which the tests read) include the last 13 but not the 28 bytes of IP/UDP.
+
+### 11.1 Per entity
+
+| Stream | Payload | On wire | at 30 Hz | at 60 Hz |
+|---|---|---|---|---|
+| Player upload (`BIKE_STATE`) | 61 B | 102 B | 3.06 kB/s (24 kbit/s) | **6.12 kB/s (49 kbit/s)** |
+| One remote bike in a batch (marginal) | 57 B | 57 B | 1.71 kB/s | 3.42 kB/s |
+| Bike batch packet overhead (per observer) | 9 B | 50 B | 1.50 kB/s | 3.00 kB/s |
+| One moving NPC (marginal) | 19 B | 19 B | **0.57 kB/s** | 1.14 kB/s |
+| … same NPC in a neighbour chunk (÷2) | | | 0.29 kB/s | 0.57 kB/s |
+| One stationary NPC (1 s keyframe) | 19 B | 19 B | 0.02 kB/s | 0.02 kB/s |
+| NPC batch packet overhead (per packet, ≤ 62 NPCs) | 9 B | 50 B | 1.50 kB/s | 3.00 kB/s |
+| Parked player (dead-band, 2 Hz) | 61 B | 102 B | 0.2 kB/s | 0.2 kB/s |
+
+**Measured** upload at 60 Hz: 4.39 kB/s at ENet level = 73.2 B/packet
+(61 + 13, minus nothing, plus the 1 Hz ping) → 6.1 kB/s on the wire. The
+integration test asserts the ENet-level figure stays within −5 % / +15 % of
+`send_hz × 74 B`.
+
+### 11.2 Worst case: 8 players + 120 NPCs, everyone in one bubble
+
+Per player, downstream, defaults (60 Hz bikes, 30/15 Hz NPCs):
+
+| Part | Calculation | kB/s |
+|---|---|---|
+| 7 remote bikes | 7 × 57 × 60 | 23.9 |
+| bike batch overhead | 50 × 60 | 3.0 |
+| 14 NPCs in own chunk | 14 × 19 × 30 | 8.0 |
+| 106 NPCs in neighbour chunks | 106 × 19 × 15 | 30.2 |
+| NPC batch overhead | ≈ 60 packets × 50 | 3.0 |
+| **Total (estimate)** | | **68.1 kB/s ≈ 545 kbit/s** |
+
+**Measured** (`net_integration.sh bench`, 8 scripted clients + 120 demo NPCs
+that all move every tick): 64.6 kB/s per player at ENet level + 28 B × ~120
+packets/s ≈ **68.0 kB/s on the wire**. Server totals: **≈ 545 kB/s out
+(4.4 Mbit/s)**, ≈ 49 kB/s in. With everything at 30 Hz (`send_hz = 30`,
+`tick_hz = 30`, `npc_hz = 15`) the figures halve (estimate: ≈ 34 kB/s per
+player). Both fit 100 Mbit Ethernet and ordinary 5 GHz Wi-Fi with a wide
+margin; this is the worst case, since players spread over the map see fewer
+bikes and the NPC budget is shared.
+
+### 11.3 Server cost
+
+**Measured** on the dev machine (x86_64, Ryzen 7 7735HS; one server process;
+8 scripted players in one chunk, 120 NPCs, 60 Hz tick, 30 Hz NPC):
+
+| Metric | Value |
+|---|---|
+| Tick cost (receive + sanity + relay + NPC sim + send) | **1.37 ms average**, 6.7 ms worst tick in 18 s |
+| CPU | **8.4 % of one core** |
+| Resident memory | 83 MB |
+| Idle server (no players) | < 0.5 ms per tick, 0 NPCs simulated |
+
+**Estimate, not measured** for a Raspberry Pi 5 (Cortex-A76 @ 2.4 GHz,
+roughly 0.35–0.45× the single-thread speed of this CPU for interpreter-heavy
+code): 3–4 ms average tick, 20–25 % of one core, leaving room for real NPC
+AI. This must be measured on hardware (`evt=stats` log lines carry
+`tick_ms_avg`, `tick_ms_max`, `cpu_pct`). The demo NPC is far cheaper than
+real traffic/police AI will be.
+
+## 12. Session flow
+
+```
+client                                   server
+  │ ── ENet connect ───────────────────────► │ peer address checked against the LAN filter:
+  │                                          │   not RFC 1918 / loopback → reset at once,
+  │                                          │   nothing is sent, no session exists
+  │ ── HELLO (reliable) ───────────────────► │ within 5 s, else REJECT(timeout)
+  │                                          │ magic, protocol, game version, role, sizes, JSON
+  │ ◄── REJECT(reason) + disconnect ──────── │ on any mismatch
+  │ ◄── WELCOME (id, rates, seed, clock,     │
+  │       world, roster) ─────────────────── │
+  │ ◄── PLAYER_LOADOUT × roster ──────────── │ others get PLAYER_JOIN + PLAYER_LOADOUT
+  │ ── PING ×8 (4 Hz) ─────────────────────► │
+  │ ◄── PONG ─────────────────────────────── │ clock locked
+  │ ── BIKE_STATE @60 Hz ──────────────────► │ first valid state = spawn; chunks activate
+  │ ◄── BIKE_BATCH / NPC_BATCH / RADAR ───── │
+  │ ◄──► events (heat, gates, chat …) ────── │
+  │ ── disconnect ─────────────────────────► │ PLAYER_LEAVE to the others
+```
+
+Before `WELCOME`, the server accepts nothing but `HELLO` from a peer.
+Duplicate names get a suffix (`Ana (2)`). Player ids are the lowest free
+number from 1.
+
+## 13. Failure modes
+
+| Situation | Behaviour |
+|---|---|
+| Lost unreliable packet | Interpolation spans the gap; > 1 lost in a row → brief extrapolation (≤ 250 ms), then hold, then blend back. One-shot events use counters, so they are not lost. |
+| Reordered / duplicated packet | Dropped by ENet sequencing and by `seq`. |
+| Client silent | Server: ENet timeout → `PLAYER_LEAVE`. Other clients: proxy holds, then is removed after 3 s without data (NPC proxies: 4.5 s). |
+| Server silent for 6 s | Client disconnects itself (`disconnected("timed out")`) and returns to offline play; the local bike never stops simulating. |
+| Server shutdown | `NOTICE(shutdown)` to everyone, leaderboards saved, peers disconnected after the notice is flushed, exit 0. Triggered by `<state_dir>/shutdown.request` (headless Godot 4.8 gets no close notification on SIGTERM — verified — so `deploy/ebike-server-run.sh` converts the signal into that file). |
+| Server crash | Clients time out after 6 s. systemd restarts the server (`Restart=on-failure`); clients reconnect through the browser. Leaderboards are saved every 60 s and written atomically (temp file + rename). Pursuits and NPC state are not persisted. |
+| Agent worker dies (`npc_mode=agent`) | Its puppets are removed; players keep riding in an empty city until it reconnects (`spawn_agent` does not auto-restart it; run it as its own unit if that matters). |
+| Wrong protocol / game version | `REJECT` with reason and the server's protocol number; the browser greys out incompatible servers from the beacon already. |
+| Server full | `REJECT(full)`; the beacon carries `players/max` and a full flag. |
+| Wi-Fi burst loss | Jitter buffer delay grows towards 80 ms; beyond that remote bikes stutter but the local bike is unaffected (it is never corrected by the network). |
+| Clock drift / suspend | Offset re-estimated continuously (min-RTT of the last 8), slewed. |
+| Two servers on one LAN | Both appear in the browser (keyed by ip:port). Two servers on one **machine** need different game ports; the beacon is sent from an ephemeral port, so they do not conflict. Only one **listener** per machine can bind 42420. |
+| Sanity false positive | Dropped snapshots only; after 30 in a row the server resyncs (§8). |
+
+## 14. Security model
+
+**Goal:** the game is reachable from the local network only, and a
+misbehaving LAN peer cannot crash the server or affect other players beyond
+what the protocol allows. **Non-goals:** authentication, encryption,
+anti-cheat. Anyone on the LAN can join, read traffic and spoof datagrams.
+
+Layers, outermost first:
+
+1. **Network placement.** Do not port-forward 42420/42421 on the router. No
+   UPnP or NAT-PMP request is ever made; there is no master server and no
+   outbound connection of any kind.
+2. **Host firewall — the real boundary.** `deploy/firewall-apply.sh` detects
+   the LAN interface and subnet and loads an nftables table of its own
+   (`inet ebike`; nothing else on the host is flushed or reordered) that
+   accepts 42420–42421/udp only when the packet arrives **on the LAN
+   interface with a source inside the LAN subnet**, rate-limits per source,
+   and drops new flows to those ports from everywhere else: `tailscale0`,
+   docker bridges, public NICs, all of IPv6. Replies to the host's own
+   outgoing UDP flows are left alone (`ct state new`), and there is no output
+   chain, so unrelated services on a busy host are unaffected. Verified in a
+   network-namespace test (`net_netns_test.sh`): packets from a public
+   source and from a Tailscale-like link never reach the server process.
+3. **systemd sandbox.** `IPAddressDeny=any` + `IPAddressAllow=` private
+   ranges (kernel-enforced per unit), unprivileged user, read-only system.
+4. **In-game LAN filter (`LanFilter`) — a guard rail, not authentication.**
+   On every new ENet peer the server parses the remote address and resets the
+   connection immediately unless it is loopback or inside the server's LAN.
+   No `REJECT` is sent, no session is created, no packet from that peer is
+   parsed. Two levels:
+   * **Hard rule, cannot be configured away by `lan_cidrs`:** only loopback
+     and RFC 1918 (`10/8`, `172.16/12`, `192.168/16`; IPv4-mapped IPv6 is
+     unwrapped). Link-local, ULA, every global address and **CGNAT
+     `100.64.0.0/10` — which is what Tailscale uses — are refused.** A server
+     that is also reachable at `100.x.y.z` over Tailscale still refuses every
+     peer arriving that way.
+   * **Narrowing to the real LAN (`lan_cidrs`, default `auto`):** "RFC 1918"
+     is not the same as "my LAN" on a host that runs containers: docker
+     bridges use `172.17.0.0/16`, `192.168.16.0/20` and so on, and a process
+     in a container would pass the hard rule. With `lan_cidrs=auto` the
+     server accepts only the subnet of its LAN interface (e.g.
+     `192.168.4.0/22`) plus loopback. The LAN interface is
+     `lan_interface` (default `auto` = the interface carrying the default
+     route; never `lo`, `docker*`, `br-*`, `veth*`, `virbr*`, `tailscale*`,
+     `wg*`, `tun*`, `pterodactyl*`, `cni*`, `podman*` …, never a network whose
+     addresses are not private). `lan_cidrs` accepts only private subnets, so
+     it can narrow the hard rule but never widen it. The accepted ranges are
+     printed at start-up (`evt=server_listening … accept=127.0.0.0/8,192.168.4.0/22`);
+     refusals log `reason=not_lan` or `reason=outside_lan_cidr`.
+   * **Bind and beacon follow the same choice.** `bind_ip=auto` binds the
+     game socket to the LAN address only (the port then does not exist on
+     `tailscale0` or the bridges; verified: connecting to the same machine's
+     100.x or 127.0.0.1 address gets no answer). The discovery beacon goes
+     only to that interface's directed broadcast, computed from the real
+     netmask (`192.168.4.0/22` → `192.168.7.255`).
+   * The client applies the hard rule before dialling and to discovery
+     replies. Given a `100.x` address it refuses with: "… is not a LAN address
+     (100.64.0.0/10 is a VPN / Tailscale / carrier range). Use the server's
+     192.168.x.x or 10.x.x.x address."
+5. **Protocol hardening.** Fixed layouts, every length and count validated,
+   strict UTF-8, size caps before parsing, no Variant decoding, token-bucket
+   rate limits, strike counters and kicks, per-message direction checks,
+   handshake timeout, hard player cap (32).
+
+### Threat notes
+
+* **The IP filter proves nothing about identity.** UDP source addresses can
+  be forged. A forged *private* source address from outside the LAN is only
+  stopped by the router (ingress filtering / NAT) and the firewall's
+  interface rules, not by the game. What the filter does achieve: if the
+  machine is accidentally exposed (public IP on a VPS, port forward, VPN
+  interface), strangers cannot complete a connection, because ENet's
+  connect handshake needs the replies to come back to the forged address.
+* **Spoofed datagrams inside the LAN.** A LAN attacker who can sniff another
+  player's ENet session ids can inject packets into that session. Out of
+  scope: LAN peers are trusted not to do this; use a wired/WPA2+ network you
+  control. DTLS (`ENetConnection.dtls_*`) is the upgrade path if this ever
+  matters.
+* **Amplification.** The beacon is unsolicited broadcast; probe replies are
+  ~40 bytes for a 20-byte probe and only go to LAN sources. ENet's connect
+  reply is not larger than the request. No useful amplification vector.
+* **Discovery spoofing.** Any LAN host can broadcast a fake beacon. The
+  browser only lists LAN sources and connects to the datagram's source
+  address; a fake server could show a silly name and accept your join —
+  it gets your nickname and bike spec, nothing else.
+* **Resource exhaustion.** Bounded: ≤ 32 peers (ENet), ≤ 12 kB per packet,
+  spec JSON ≤ 8 kB parsed once per 2 s per peer at most, NPC count capped
+  globally, firewall rate limit per source.
+* **Persistence.** The server writes only inside its state directory
+  (leaderboards JSON, atomically). Names are sanitised before they reach
+  logs (logfmt quoting) and files.
+* **Tailscale / VPN interfaces** (`100.64/10`) are never LAN. The project
+  rule is RFC 1918 + loopback only, so do not use `allow_cidrs` for them:
+  that option exists for unusual private setups and turns the server into
+  something other than a LAN-only server. Always give clients the server's
+  `192.168.x.x` address, even when both machines are also on a tailnet.
+* **Container hosts.** Anything that can run a process in a container on the
+  server machine is, network-wise, on a private address next to the game
+  port. `lan_cidrs=auto`, `bind_ip=auto` and the interface-scoped firewall
+  rule each close that independently.
+
+## 14a. Deploying to the LAN server
+
+The procedure is parameterised by an SSH alias, `ebike-server`, defined in
+`~/.ssh/config` on the dev machine and pointing at the server's **LAN**
+address:
+
+```
+Host ebike-server
+    HostName 192.168.4.35          # the LAN address, not the Tailscale 100.x one
+    User <login on the server>
+    IdentityFile ~/.ssh/id_ed25519_ebike_server
+```
+
+`deploy/deploy.sh` does everything that needs no root; the two root steps
+are collected in one generated script that the server's admin runs.
+
+```sh
+# 1. dev machine: see the plan (only a read-only `uname -m` is run on the host)
+deploy/deploy.sh --host ebike-server --dry-run --fetch-godot --build-on-host
+
+# 2. dev machine: copy and start a no-root instance for a LAN smoke test
+deploy/deploy.sh --host ebike-server --fetch-godot --build-on-host --start=nohup
+#    (--allow-missing-extension instead of --build-on-host skips the native library)
+
+# 3. on the server, as root — preview, then apply
+sudo ~/ebike-server/sudo-install.sh --dry-run
+sudo ~/ebike-server/sudo-install.sh --firewall-only     # LAN-only firewall
+sudo ~/ebike-server/sudo-install.sh                     # + hardened system service
+```
+
+What `deploy.sh` does, in order:
+
+1. `ssh ebike-server bash -s` → `uname -m`; `aarch64` selects the arm64
+   builds, `x86_64` the x86_64 ones, anything else is an error. Remote
+   commands are always fed to `bash -s`, so the login shell (fish on the
+   current server) never parses anything but those two words.
+2. Engine: `build/server/ebike-server.<arch>` (exported) or the official
+   `Godot_v4.8-stable_linux.<arch>` binary, which `--fetch-godot` downloads
+   from the GitHub release and verifies against the release's
+   `SHA512-SUMS.txt` (`deploy/fetch-godot.sh`). No matching engine → error
+   naming the missing files.
+3. GDExtension: `game/bin/libebike.linux.template_release.<arch>.so`. If it
+   is missing the script stops, unless `--build-on-host` (rsync `native/` to
+   the host and compile there with its gcc/cmake through
+   `build-aarch64.sh --native`) or `--allow-missing-extension`.
+4. Server pack: `godot --headless --export-pack "Linux Server <arch>"` on a
+   scratch copy of `game/` with `deploy/export_presets.server.cfg` → 0.6 MB
+   `ebike-server.pck` (no export templates needed, `game/` untouched).
+5. `rsync` to `~/ebike-server/` on the host: `godot`, `ebike-server.pck`,
+   `bin/*.so`, `deploy/` scripts, `sudo-install.sh`. `state/` and
+   `server.cfg` on the host are never overwritten.
+6. `--start=nohup` (or `user` for a `systemctl --user` unit) runs
+   `deploy/server-ctl.sh start` there: no root, state under
+   `~/ebike-server/state`, log in `state/server.log`, graceful `stop`.
+7. Prints the root commands. `sudo-install.sh` runs
+   `firewall-apply.sh --persist` (own nftables table scoped to the LAN
+   interface and subnet; `--uninstall` removes it) and `install-server.sh`
+   (user `ebike`, `/opt/ebike-server`, `/etc/ebike-server/server.cfg`,
+   `/var/lib/ebike-server`, `ebike-server.service`).
+
+After step 2 the server log must show the LAN choice, e.g.
+
+```
+evt=lan_network iface=enP7s7 cidr=192.168.4.0/22 broadcast=192.168.7.255 address=192.168.4.35
+evt=server_listening port=42421 bind=192.168.4.35 accept=127.0.0.0/8,192.168.4.0/22 …
+evt=discovery_started port=42420 targets=192.168.7.255,127.0.0.1
+```
+
+and the game's LAN browser on a mini PC in `192.168.4.0/22` lists it. If
+the wrong interface is picked, set `lan_interface="enP7s7"` in
+`~/ebike-server/server.cfg` and `server-ctl.sh restart`.
+
+## 15. Shared police pursuits
+
+State lives in `PursuitState` on the server; the police AI (Phase 3) reads it
+and drives `NpcAgent`s. Rules implemented and unit-tested:
+
+* **Heat is per player** (0–5) and only rises for the player who commits the
+  offence. A rider who is merely nearby is a *witness*, not a target.
+* **A pursuit is a group.** The first offender opens a group. Another
+  offender within **300 m** of any member joins the same group; two groups
+  whose members come within 300 m merge (units are pooled).
+* **Group heat = the highest member heat.** It decides the response tier
+  (unit count, highway patrol, helicopter, roadblocks) for the whole group,
+  so riding with a heat-5 friend brings the helicopter to you as well.
+* **Units belong to the group, not to a player.** Every unit picks its target
+  through `pick_target(group, unit_position, visibility)`: nearest member,
+  weighted towards higher personal heat, heavily penalised when the member
+  is not currently visible to any unit. This makes **distraction** work: a
+  friend who rides through the units' view pulls them off a rider who has
+  broken line of sight.
+* **Cooperative escape.** A member more than **900 m** from every other
+  member for **20 s** splits into their own group and takes no units along
+  (units stay with whoever they can see). Each group decays independently:
+  a decay step lowers every member's heat by one; at 0 the member leaves and
+  an empty group closes. So one rider can lead the police away while the
+  other cools down.
+* **Replication.** Police units are ordinary NPC records, so every player
+  whose bubble contains them sees the same cars, the same light bars and the
+  same helicopter spotlight. `HEAT` messages carry player heat + group id +
+  group heat + member list to all players (minimap, HUD).
+* Heat changes come only from the server (police AI, or the `/heat` debug
+  command when `debug_commands` is on); clients cannot set heat.
+
+## 16. Configuration and operations
+
+`ServerConfig`: defaults < `server.cfg` (`[server]` section) < environment
+`EBIKE_<KEY>` < command line `--key=value` (after `--`). Full key list with
+comments: `game/server/server_config.gd`; example: `deploy/server.cfg.example`.
+
+Logs are one logfmt line per event on stdout (`t=… lvl=… evt=… k=v`), e.g.
+`server_listening`, `peer_rejected`, `handshake_rejected`, `player_joined`,
+`player_left`, `sanity_violation`, `sanity_resync`, `heat_changed`,
+`race_event`, `stats` (players, NPCs awake/hibernated, active chunks, wire
+bytes/s, tick ms, CPU %, violations, malformed, rate-limited, rejected).
+
+## 17. Tests
+
+| Test | What it proves | Result on the dev machine |
+|---|---|---|
+| `tests/net_codec_test.gd` | round trips, quantisation bounds, truncation/garbage rejection, 20 000-packet fuzz | 21 cases pass |
+| `tests/net_lan_filter_test.gd` | IPv4/IPv6 parsing and classification, boundaries of every range, Tailscale/CGNAT refusal, multi-homed interface selection (/22 broadcast, docker/tailscale/veth skipped) | 131 cases pass |
+| `tests/net_interest_test.gd` | grid convention, hysteresis, 3×3 relevance, NPC life cycle/pooling/budgets, pursuit rules | 17 cases pass |
+| `tests/net_server_logic_test.gd` | `ServerCore` with a mock transport and **injected peer addresses**: LAN gate, handshake, relay, sanity checks, abuse, events, both NPC modes, gates, leaderboards, config, container-host narrowing (`lan_cidrs`, `lan_interface`) | 31 cases pass |
+| `tests/net_client_smoke_test.gd` | no server: `LanBrowser` UI lists an injected beacon and ignores a non-LAN one, `NetWorldView` spawns/removes proxies, `RiderRig` attaches to a remote bike and adopts a replicated trick, `VfxDirector` pool targets the nearest remote bike (forced on in headless) | 7 cases pass |
+| `tests/net_integration.sh` | real server + 4–5 real clients over loopback: handshake, version reject, interest/radar, interpolation error, NPC bubble/hibernation, in-process and agent modes, beacon, graceful shutdown, bandwidth; plus a real non-LAN source address if the machine has one, and `bind_ip=auto` on this multi-homed machine (LAN address answers; loopback and the Tailscale address do not) | 39 checks pass |
+| `tests/net_netns_test.sh` | two network namespaces over veth plus a Tailscale-like link (`tailscale0`, 100.x addresses): directed-broadcast discovery, LAN filter against real public and CGNAT source addresses, `lan-detect.sh`, generated and static nftables rules, own-table and uninstall, unrelated UDP traffic unaffected | 36 checks pass |
+| `tests/net_integration.sh bench` | 8 players + 120 NPCs measurements (§11) | |
+
+Not covered by any test: real ARM64 hardware, real Wi-Fi loss/jitter, more
+than one physical machine, the systemd unit as a system service, ufw rules.

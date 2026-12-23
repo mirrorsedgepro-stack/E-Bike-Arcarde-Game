@@ -1,0 +1,12 @@
+[
+	{
+		"id": 0,
+		"name": "Testbed loop (placeholder until the Phase 3 importer writes venues.json)",
+		"kind": 1,
+		"gates": [
+			[[-6, 0, 0], [6, 0, 0]],
+			[[94, 0, 100], [106, 0, 100]],
+			[[-6, 0, 200], [6, 0, 200]]
+		]
+	}
+]

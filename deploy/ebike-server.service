@@ -1,0 +1,94 @@
+# /etc/systemd/system/ebike-server.service
+# E-Bike simulator LAN dedicated server (headless Godot 4.8).
+# Installed by deploy/install-server.sh; see deploy/README.md.
+#
+#   systemctl enable --now ebike-server
+#   journalctl -u ebike-server -f          # structured logfmt lines (evt=...)
+#   systemctl stop ebike-server            # graceful: clients get a shutdown notice
+[Unit]
+Description=E-Bike Simulator LAN dedicated server
+Documentation=file:///opt/ebike-server/README.md
+Wants=network-online.target
+After=network-online.target nftables.service
+# Do not restart-loop on a broken configuration.
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=exec
+User=ebike
+Group=ebike
+# /var/lib/ebike-server: leaderboards.json, shutdown.request; $STATE_DIRECTORY
+StateDirectory=ebike-server
+StateDirectoryMode=0750
+ConfigurationDirectory=ebike-server
+WorkingDirectory=/var/lib/ebike-server
+Environment=HOME=/var/lib/ebike-server
+Environment=XDG_DATA_HOME=/var/lib/ebike-server/.local/share
+Environment=XDG_CONFIG_HOME=/var/lib/ebike-server/.config
+Environment=XDG_CACHE_HOME=/var/lib/ebike-server/.cache
+Environment=EBIKE_STATE_DIR=/var/lib/ebike-server
+Environment=EBIKE_CONFIG=/etc/ebike-server/server.cfg
+# Engine binary and what it runs: either an exported pack (EBIKE_PCK) or the
+# project directory (EBIKE_GAME_DIR). install-server.sh writes these.
+Environment=EBIKE_GODOT=/opt/ebike-server/godot
+Environment=EBIKE_GAME_DIR=/opt/ebike-server/game
+EnvironmentFile=-/etc/ebike-server/environment
+
+# The wrapper turns SIGTERM into <state dir>/shutdown.request: headless Godot
+# 4.8 does not get a close notification on signals, so the server polls for
+# that file, says goodbye to its clients, saves and exits 0.
+ExecStart=/opt/ebike-server/ebike-server-run.sh
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStopSec=15
+Restart=on-failure
+RestartSec=3
+
+# Real-time-ish scheduling without privileges: a small nice boost keeps the
+# 60 Hz tick steady next to background jobs on a small board.
+Nice=-5
+LimitNOFILE=4096
+
+# ---- hardening -----------------------------------------------------------
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
+# (no ProcSubset=pid: the server reads /proc/net/route to find the LAN
+# broadcast address for the discovery beacon)
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RemoveIPC=true
+UMask=0027
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+# UDP over IPv4/IPv6 only (AF_NETLINK: interface enumeration; AF_UNIX: journal).
+RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX
+# Second fence behind the firewall and the in-game LAN filter: the kernel
+# drops everything that is not loopback / RFC 1918 for this unit.
+IPAddressDeny=any
+IPAddressAllow=localhost
+IPAddressAllow=10.0.0.0/8
+IPAddressAllow=172.16.0.0/12
+IPAddressAllow=192.168.0.0/16
+# limited broadcast: only used by the beacon when no LAN route is found
+IPAddressAllow=255.255.255.255
+# NOTE: do not set MemoryDenyWriteExecute: GDScript itself is fine with it,
+# but it has not been tested with the GDExtension on ARM64.
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,53 @@
+; /etc/ebike-server/server.cfg — dedicated server settings.
+; Precedence: defaults < this file < environment EBIKE_<KEY> < command line --key=value.
+; Every key of game/server/server_config.gd DEFAULTS may be set here.
+
+[server]
+name="Shed LAN"
+port=42421
+; auto = listen only on this machine's LAN address (found from the routing
+; table; never tailscale0 / docker0). * = all interfaces (the LAN filter and
+; the firewall still apply). Or one explicit address, e.g. "192.168.4.35".
+bind_ip="auto"
+
+; Which network is "the LAN". auto = the interface that carries the default
+; route (container bridges, veth, tailscale, pterodactyl etc. are never
+; picked); or name it: lan_interface="enP7s7".
+lan_interface="auto"
+; Which source addresses may connect, besides loopback. auto = only the
+; subnet of lan_interface (e.g. 192.168.4.0/22) — required on a container
+; host, whose docker bridges also use 192.168.x / 172.x addresses.
+; any = every RFC 1918 range. Or a list: "192.168.4.0/22,10.1.0.0/16".
+; Only private subnets are accepted here; this can never open the server
+; to public or Tailscale (100.64.0.0/10) addresses.
+lan_cidrs="auto"
+max_players=8
+
+; Discovery beacon (UDP broadcast). Targets are derived from the routing
+; table; set them by hand on unusual networks, e.g. "192.168.1.255".
+discovery=true
+discovery_port=42420
+discovery_interval_s=1.5
+beacon_targets=""
+
+; Simulation rates. A Raspberry Pi 5 is expected to hold 60/30 with 8 players
+; (estimate, see deploy/README.md §7); drop to 30/15 on slower boards.
+tick_hz=60
+npc_hz=30
+; inprocess: NPCs simulated inside the server process.
+; agent:     NPCs simulated by a loopback agent client (set spawn_agent=true
+;            or run ebike-agent yourself). off: no NPCs.
+npc_mode="inprocess"
+spawn_agent=false
+npc_per_chunk=13
+npc_global_cap=240
+
+; World
+time_of_day=43200.0
+day_rate=24.0
+weather=0
+
+; Housekeeping
+stats_interval_s=30.0
+save_interval_s=60.0
+log_level="info"

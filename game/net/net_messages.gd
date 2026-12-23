@@ -1,0 +1,513 @@
+class_name NetMessages
+extends RefCounted
+## Encoders / decoders for the reliable (low-rate) messages. Decoders take an
+## untrusted packet and return a Dictionary, or an empty Dictionary when the
+## packet is malformed, oversized or has trailing bytes. Layouts: docs/NETWORK.md 5.
+
+const P := preload("res://net/net_protocol.gd")
+
+
+static func _begin(type: int) -> StreamPeerBuffer:
+	var w := StreamPeerBuffer.new()
+	w.big_endian = false
+	w.put_u8(P.PROTOCOL_VERSION)
+	w.put_u8(type)
+	return w
+
+
+static func _put_str8(w: StreamPeerBuffer, s: String, max_bytes: int) -> void:
+	var b := clamp_utf8(s, mini(max_bytes, 255))
+	w.put_u8(b.size())
+	if b.size() > 0:
+		w.put_data(b)
+
+
+static func _put_str16(w: StreamPeerBuffer, s: String, max_bytes: int) -> void:
+	var b := clamp_utf8(s, mini(max_bytes, 65535))
+	w.put_u16(b.size())
+	if b.size() > 0:
+		w.put_data(b)
+
+
+## UTF-8 bytes of `s`, truncated on a character boundary to `max_bytes`.
+static func clamp_utf8(s: String, max_bytes: int) -> PackedByteArray:
+	var b := s.to_utf8_buffer()
+	while b.size() > max_bytes:
+		s = s.substr(0, mini(s.length() - 1, max_bytes))
+		b = s.to_utf8_buffer()
+	return b
+
+
+## Message type of a packet, or -1 if it is too short / too long / has the
+## wrong protocol byte. `version_out[0]` receives byte 0 when given.
+static func peek_type(buf: PackedByteArray, version_out: PackedInt32Array = PackedInt32Array()) -> int:
+	var n := buf.size()
+	if n < P.HEADER_SIZE or n > P.MAX_RELIABLE_PACKET:
+		return -1
+	if version_out.size() > 0:
+		version_out[0] = buf.decode_u8(0)
+	return buf.decode_u8(1)
+
+
+static func _reader(buf: PackedByteArray) -> NetReader:
+	return NetReader.new(buf, P.HEADER_SIZE)
+
+
+static func _done(r: NetReader, d: Dictionary) -> Dictionary:
+	return d if r.ok and r.at_end() else {}
+
+
+# ---------------------------------------------------------------- HELLO -----
+# magic u32 | proto u8 | role u8 | game_version str8 | name str8 | bike_id str8
+# | spec_hash u32 | spec_json str16
+# (proto is repeated in the body so a version-mismatched peer can still be
+# told why it is rejected: byte 0 of *this* message is not checked first.)
+
+static func encode_hello(proto: int, game_version: String, role: int, name: String,
+		bike_id: String, spec_json: String) -> PackedByteArray:
+	var w := _begin(P.MSG_HELLO)
+	w.put_u32(P.HELLO_MAGIC)
+	w.put_u8(proto)
+	w.put_u8(role)
+	_put_str8(w, game_version, P.MAX_VERSION_BYTES)
+	_put_str8(w, name, P.MAX_NAME_BYTES)
+	_put_str8(w, bike_id, P.MAX_BIKE_ID_BYTES)
+	w.put_u32(spec_hash(spec_json))
+	_put_str16(w, spec_json, P.MAX_SPEC_BYTES)
+	return w.data_array
+
+
+static func decode_hello(buf: PackedByteArray) -> Dictionary:
+	var r := _reader(buf)
+	if r.u32() != P.HELLO_MAGIC:
+		return {}
+	var d := {
+		"proto": r.u8(), "role": r.u8(),
+		"game_version": r.str8(P.MAX_VERSION_BYTES),
+		"name": NetReader.sanitize(r.str8(P.MAX_NAME_BYTES), P.MAX_NAME_BYTES),
+		"bike_id": NetReader.sanitize(r.str8(P.MAX_BIKE_ID_BYTES), P.MAX_BIKE_ID_BYTES),
+		"spec_hash": r.u32(), "spec_json": r.str16(P.MAX_SPEC_BYTES),
+	}
+	return _done(r, d)
+
+
+static func spec_hash(spec_json: String) -> int:
+	return spec_json.hash() & 0xFFFFFFFF
+
+
+## JSON text of a spec Dictionary (EBikeBody3D.get_spec() / Garage.build_spec()),
+## "" when it would not fit.
+static func spec_to_json(spec: Dictionary) -> String:
+	if spec.is_empty():
+		return ""
+	var s := JSON.stringify(spec)
+	return s if s.to_utf8_buffer().size() <= P.MAX_SPEC_BYTES else ""
+
+
+## Parses and validates a received spec: must be a JSON object, nesting <= 4,
+## only numbers / strings / bools / dictionaries. {} when invalid or empty.
+static func spec_from_json(text: String) -> Dictionary:
+	if text.is_empty() or text.length() > P.MAX_SPEC_BYTES:
+		return {}
+	var j := JSON.new()
+	if j.parse(text) != OK or typeof(j.data) != TYPE_DICTIONARY:
+		return {}
+	return j.data if _spec_ok(j.data, 0) else {}
+
+
+static func _spec_ok(v: Variant, depth: int) -> bool:
+	match typeof(v):
+		TYPE_FLOAT, TYPE_INT, TYPE_BOOL:
+			return true
+		TYPE_STRING:
+			return (v as String).length() <= 64
+		TYPE_DICTIONARY:
+			if depth >= 4 or (v as Dictionary).size() > 64:
+				return false
+			for k: Variant in v:
+				if typeof(k) != TYPE_STRING or not _spec_ok(v[k], depth + 1):
+					return false
+			return true
+	return false
+
+
+# -------------------------------------------------------------- WELCOME -----
+# player_id u16 | max_players u8 | tick_hz u8 | npc_hz u8 | world_seed u32 |
+# server_ms u32 | server_name str8 | game_version str8 | world(11) |
+# roster_count u8 | roster entries
+
+static func encode_welcome(player_id: int, max_players: int, tick_hz: int, npc_hz: int,
+		world_seed: int, server_ms: int, server_name: String, game_version: String,
+		world: Dictionary, roster: Array) -> PackedByteArray:
+	var w := _begin(P.MSG_WELCOME)
+	w.put_u16(player_id)
+	w.put_u8(max_players)
+	w.put_u8(tick_hz)
+	w.put_u8(npc_hz)
+	w.put_u32(world_seed)
+	w.put_u32(server_ms & 0xFFFFFFFF)
+	_put_str8(w, server_name, P.MAX_SERVER_NAME_BYTES)
+	_put_str8(w, game_version, P.MAX_VERSION_BYTES)
+	_put_world(w, world)
+	w.put_u8(mini(roster.size(), 255))
+	for i: int in mini(roster.size(), 255):
+		_put_roster_entry(w, roster[i])
+	return w.data_array
+
+
+static func decode_welcome(buf: PackedByteArray) -> Dictionary:
+	var r := _reader(buf)
+	var d := {
+		"player_id": r.u16(), "max_players": r.u8(), "tick_hz": r.u8(), "npc_hz": r.u8(),
+		"world_seed": r.u32(), "server_ms": r.u32(),
+		"server_name": NetReader.sanitize(r.str8(P.MAX_SERVER_NAME_BYTES), P.MAX_SERVER_NAME_BYTES),
+		"game_version": r.str8(P.MAX_VERSION_BYTES),
+		"world": _get_world(r),
+	}
+	var n := r.u8()
+	var roster: Array = []
+	for i: int in n:
+		if not r.ok:
+			break
+		roster.append(_get_roster_entry(r))
+	d["roster"] = roster
+	return _done(r, d)
+
+
+# roster entry: id u16 | role u8 | heat u8 | spec_hash u32 | name str8 | bike_id str8
+static func _put_roster_entry(w: StreamPeerBuffer, e: Dictionary) -> void:
+	w.put_u16(e.get("id", 0))
+	w.put_u8(e.get("role", 0))
+	w.put_u8(e.get("heat", 0))
+	w.put_u32(e.get("spec_hash", 0))
+	_put_str8(w, e.get("name", ""), P.MAX_NAME_BYTES)
+	_put_str8(w, e.get("bike_id", ""), P.MAX_BIKE_ID_BYTES)
+
+
+static func _get_roster_entry(r: NetReader) -> Dictionary:
+	return {
+		"id": r.u16(), "role": r.u8(), "heat": r.u8(), "spec_hash": r.u32(),
+		"name": NetReader.sanitize(r.str8(P.MAX_NAME_BYTES), P.MAX_NAME_BYTES),
+		"bike_id": NetReader.sanitize(r.str8(P.MAX_BIKE_ID_BYTES), P.MAX_BIKE_ID_BYTES),
+	}
+
+
+# world block (11 bytes): time_of_day f32 (s since midnight) | day_rate f32
+# (game s per real s) | weather u8 | rain u8 (0..255) | wetness u8 (0..255)
+static func _put_world(w: StreamPeerBuffer, d: Dictionary) -> void:
+	w.put_float(d.get("time_of_day", 43200.0))
+	w.put_float(d.get("day_rate", 0.0))
+	w.put_u8(d.get("weather", 0))
+	w.put_u8(clampi(roundi(float(d.get("rain", 0.0)) * 255.0), 0, 255))
+	w.put_u8(clampi(roundi(float(d.get("wetness", 0.0)) * 255.0), 0, 255))
+
+
+static func _get_world(r: NetReader) -> Dictionary:
+	return {
+		"time_of_day": clampf(r.f32(), 0.0, 86400.0), "day_rate": clampf(r.f32(), 0.0, 3600.0),
+		"weather": r.u8(), "rain": r.u8() / 255.0, "wetness": r.u8() / 255.0,
+	}
+
+
+static func encode_world_state(server_ms: int, world: Dictionary) -> PackedByteArray:
+	var w := _begin(P.MSG_WORLD_STATE)
+	w.put_u32(server_ms & 0xFFFFFFFF)
+	_put_world(w, world)
+	return w.data_array
+
+
+static func decode_world_state(buf: PackedByteArray) -> Dictionary:
+	var r := _reader(buf)
+	var ms := r.u32()
+	var d := _get_world(r)
+	d["server_ms"] = ms
+	return _done(r, d)
+
+
+# ------------------------------------------------ REJECT / NOTICE / LEAVE ---
+
+static func encode_reject(reason: int, text: String) -> PackedByteArray:
+	var w := _begin(P.MSG_REJECT)
+	w.put_u8(reason)
+	w.put_u8(P.PROTOCOL_VERSION)
+	_put_str8(w, text, P.MAX_REASON_BYTES)
+	return w.data_array
+
+
+static func decode_reject(buf: PackedByteArray) -> Dictionary:
+	var r := _reader(buf)
+	var d := {"reason": r.u8(), "server_proto": r.u8(),
+		"text": NetReader.sanitize(r.str8(P.MAX_REASON_BYTES), P.MAX_REASON_BYTES)}
+	return _done(r, d)
+
+
+static func encode_notice(kind: int, text: String) -> PackedByteArray:
+	var w := _begin(P.MSG_NOTICE)
+	w.put_u8(kind)
+	_put_str8(w, text, P.MAX_REASON_BYTES)
+	return w.data_array
+
+
+static func decode_notice(buf: PackedByteArray) -> Dictionary:
+	var r := _reader(buf)
+	var d := {"kind": r.u8(), "text": NetReader.sanitize(r.str8(P.MAX_REASON_BYTES), P.MAX_REASON_BYTES)}
+	return _done(r, d)
+
+
+static func encode_player_join(entry: Dictionary) -> PackedByteArray:
+	var w := _begin(P.MSG_PLAYER_JOIN)
+	_put_roster_entry(w, entry)
+	return w.data_array
+
+
+static func decode_player_join(buf: PackedByteArray) -> Dictionary:
+	var r := _reader(buf)
+	return _done(r, _get_roster_entry(r))
+
+
+static func encode_player_leave(id: int, reason: int) -> PackedByteArray:
+	var w := _begin(P.MSG_PLAYER_LEAVE)
+	w.put_u16(id)
+	w.put_u8(reason)
+	return w.data_array
+
+
+static func decode_player_leave(buf: PackedByteArray) -> Dictionary:
+	var r := _reader(buf)
+	return _done(r, {"id": r.u16(), "reason": r.u8()})
+
+
+# -------------------------------------------------------------- LOADOUT -----
+# C>S: bike_id str8 | spec_hash u32 | spec_json str16
+# S>C: player_id u16 | same
+
+static func encode_loadout(bike_id: String, spec_json: String) -> PackedByteArray:
+	var w := _begin(P.MSG_LOADOUT)
+	_put_str8(w, bike_id, P.MAX_BIKE_ID_BYTES)
+	w.put_u32(spec_hash(spec_json))
+	_put_str16(w, spec_json, P.MAX_SPEC_BYTES)
+	return w.data_array
+
+
+static func decode_loadout(buf: PackedByteArray) -> Dictionary:
+	var r := _reader(buf)
+	var d := {"bike_id": NetReader.sanitize(r.str8(P.MAX_BIKE_ID_BYTES), P.MAX_BIKE_ID_BYTES),
+		"spec_hash": r.u32(), "spec_json": r.str16(P.MAX_SPEC_BYTES)}
+	return _done(r, d)
+
+
+static func encode_player_loadout(id: int, bike_id: String, spec_json: String) -> PackedByteArray:
+	var w := _begin(P.MSG_PLAYER_LOADOUT)
+	w.put_u16(id)
+	_put_str8(w, bike_id, P.MAX_BIKE_ID_BYTES)
+	w.put_u32(spec_hash(spec_json))
+	_put_str16(w, spec_json, P.MAX_SPEC_BYTES)
+	return w.data_array
+
+
+static func decode_player_loadout(buf: PackedByteArray) -> Dictionary:
+	var r := _reader(buf)
+	var d := {"id": r.u16(),
+		"bike_id": NetReader.sanitize(r.str8(P.MAX_BIKE_ID_BYTES), P.MAX_BIKE_ID_BYTES),
+		"spec_hash": r.u32(), "spec_json": r.str16(P.MAX_SPEC_BYTES)}
+	return _done(r, d)
+
+
+# ------------------------------------------------- COMBO / LEADERBOARD ------
+# COMBO_BANKED C>S: score u32 | cash u32 | multiplier u16 (x100) | stunts u8
+
+static func encode_combo_banked(score: int, cash: int, multiplier: float, stunts: int) -> PackedByteArray:
+	var w := _begin(P.MSG_COMBO_BANKED)
+	w.put_u32(clampi(score, 0, 0xFFFFFFFF))
+	w.put_u32(clampi(cash, 0, 0xFFFFFFFF))
+	w.put_u16(clampi(roundi(multiplier * 100.0), 0, 65535))
+	w.put_u8(clampi(stunts, 0, 255))
+	return w.data_array
+
+
+static func decode_combo_banked(buf: PackedByteArray) -> Dictionary:
+	var r := _reader(buf)
+	return _done(r, {"score": r.u32(), "cash": r.u32(), "multiplier": r.u16() / 100.0, "stunts": r.u8()})
+
+
+# LEADERBOARD S>C: board str8 | count u8 | (rank order) name str8, value u32, player_id u16
+static func encode_leaderboard(board: String, entries: Array) -> PackedByteArray:
+	var w := _begin(P.MSG_LEADERBOARD)
+	_put_str8(w, board, 32)
+	var n := mini(entries.size(), P.MAX_LEADERBOARD_ENTRIES)
+	w.put_u8(n)
+	for i: int in n:
+		var e: Dictionary = entries[i]
+		_put_str8(w, e.get("name", ""), P.MAX_NAME_BYTES)
+		w.put_u32(clampi(int(e.get("value", 0)), 0, 0xFFFFFFFF))
+		w.put_u16(e.get("id", 0))
+	return w.data_array
+
+
+static func decode_leaderboard(buf: PackedByteArray) -> Dictionary:
+	var r := _reader(buf)
+	var board := NetReader.sanitize(r.str8(32), 32)
+	var n := r.u8()
+	if n > P.MAX_LEADERBOARD_ENTRIES:
+		return {}
+	var entries: Array = []
+	for i: int in n:
+		entries.append({"name": NetReader.sanitize(r.str8(P.MAX_NAME_BYTES), P.MAX_NAME_BYTES),
+			"value": r.u32(), "id": r.u16()})
+	return _done(r, {"board": board, "entries": entries})
+
+
+# ----------------------------------------------------------------- HEAT -----
+# player_id u16 | heat u8 | group_id u16 | group_heat u8 | group_state u8 |
+# member_count u8 | member ids u16... | unit_count u8 | unit (npc) ids u16...
+
+static func encode_heat(player_id: int, heat: int, group_id: int, group_heat: int,
+		group_state: int, members: PackedInt32Array, units: PackedInt32Array) -> PackedByteArray:
+	var w := _begin(P.MSG_HEAT)
+	w.put_u16(player_id)
+	w.put_u8(heat)
+	w.put_u16(group_id)
+	w.put_u8(group_heat)
+	w.put_u8(group_state)
+	var nm := mini(members.size(), P.MAX_PLAYERS_HARD)
+	w.put_u8(nm)
+	for i: int in nm:
+		w.put_u16(members[i])
+	var nu := mini(units.size(), 32)
+	w.put_u8(nu)
+	for i: int in nu:
+		w.put_u16(units[i])
+	return w.data_array
+
+
+static func decode_heat(buf: PackedByteArray) -> Dictionary:
+	var r := _reader(buf)
+	var d := {"id": r.u16(), "heat": r.u8(), "group": r.u16(), "group_heat": r.u8(), "group_state": r.u8()}
+	var nm := r.u8()
+	if nm > P.MAX_PLAYERS_HARD:
+		return {}
+	var members := PackedInt32Array()
+	for i: int in nm:
+		members.append(r.u16())
+	var nu := r.u8()
+	if nu > 32:
+		return {}
+	var units := PackedInt32Array()
+	for i: int in nu:
+		units.append(r.u16())
+	d["members"] = members
+	d["units"] = units
+	return _done(r, d)
+
+
+# ---------------------------------------------------------- gates / race ----
+# GATE_CROSS C>S: venue u8 | gate u8 | time_ms u32 (crossing instant, server clock)
+
+static func encode_gate_cross(venue: int, gate: int, time_ms: int) -> PackedByteArray:
+	var w := _begin(P.MSG_GATE_CROSS)
+	w.put_u8(venue)
+	w.put_u8(gate)
+	w.put_u32(time_ms & 0xFFFFFFFF)
+	return w.data_array
+
+
+static func decode_gate_cross(buf: PackedByteArray) -> Dictionary:
+	var r := _reader(buf)
+	return _done(r, {"venue": r.u8(), "gate": r.u8(), "time_ms": r.u32()})
+
+
+# RACE_EVENT S>C: kind u8 | player_id u16 | venue u8 | gate u8 | lap u8 |
+# time_ms u32 (sector or lap duration) | best_ms u32 | detail u8
+static func encode_race_event(kind: int, player_id: int, venue: int, gate: int, lap: int,
+		time_ms: int, best_ms: int, detail: int) -> PackedByteArray:
+	var w := _begin(P.MSG_RACE_EVENT)
+	w.put_u8(kind)
+	w.put_u16(player_id)
+	w.put_u8(venue)
+	w.put_u8(gate)
+	w.put_u8(lap & 0xFF)
+	w.put_u32(time_ms & 0xFFFFFFFF)
+	w.put_u32(best_ms & 0xFFFFFFFF)
+	w.put_u8(detail)
+	return w.data_array
+
+
+static func decode_race_event(buf: PackedByteArray) -> Dictionary:
+	var r := _reader(buf)
+	return _done(r, {"kind": r.u8(), "id": r.u16(), "venue": r.u8(), "gate": r.u8(), "lap": r.u8(),
+		"time_ms": r.u32(), "best_ms": r.u32(), "detail": r.u8()})
+
+
+# ----------------------------------------------------------------- CHAT -----
+# C>S: text str8        S>C: player_id u16 (0 = server) | text str8
+
+static func encode_chat(text: String) -> PackedByteArray:
+	var w := _begin(P.MSG_CHAT)
+	_put_str8(w, text, P.MAX_CHAT_BYTES)
+	return w.data_array
+
+
+static func decode_chat_c2s(buf: PackedByteArray) -> Dictionary:
+	var r := _reader(buf)
+	return _done(r, {"text": NetReader.sanitize(r.str8(P.MAX_CHAT_BYTES), P.MAX_CHAT_BYTES)})
+
+
+static func encode_chat_relay(player_id: int, text: String) -> PackedByteArray:
+	var w := _begin(P.MSG_CHAT)
+	w.put_u16(player_id)
+	_put_str8(w, text, P.MAX_CHAT_BYTES)
+	return w.data_array
+
+
+static func decode_chat_s2c(buf: PackedByteArray) -> Dictionary:
+	var r := _reader(buf)
+	return _done(r, {"id": r.u16(), "text": NetReader.sanitize(r.str8(P.MAX_CHAT_BYTES), P.MAX_CHAT_BYTES)})
+
+
+# ----------------------------------------------------- id lists / agents ----
+# ENT_LEAVE S>C and NPC_DESPAWN agent>S: count u8 | ids u16...
+
+static func encode_id_list(type: int, ids: PackedInt32Array, start: int = 0, count: int = -1) -> PackedByteArray:
+	var w := _begin(type)
+	var n := mini(ids.size() - start if count < 0 else count, 255)
+	w.put_u8(n)
+	for i: int in n:
+		w.put_u16(ids[start + i])
+	return w.data_array
+
+
+static func decode_id_list(buf: PackedByteArray) -> PackedInt32Array:
+	var r := _reader(buf)
+	var n := r.u8()
+	var ids := PackedInt32Array()
+	if r.remaining() != n * 2:
+		return ids
+	for i: int in n:
+		ids.append(r.u16())
+	return ids
+
+
+# AGENT_CHUNKS S>agent: world_seed u32 | per_chunk u8 | global_cap u16 |
+# count u16 | chunk index u8 x count (priority order: nearest to players first)
+static func encode_agent_chunks(world_seed: int, per_chunk: int, global_cap: int, chunks: PackedInt32Array) -> PackedByteArray:
+	var w := _begin(P.MSG_AGENT_CHUNKS)
+	w.put_u32(world_seed)
+	w.put_u8(per_chunk)
+	w.put_u16(global_cap)
+	w.put_u16(chunks.size())
+	for c: int in chunks:
+		w.put_u8(c)
+	return w.data_array
+
+
+static func decode_agent_chunks(buf: PackedByteArray) -> Dictionary:
+	var r := _reader(buf)
+	var d := {"world_seed": r.u32(), "per_chunk": r.u8(), "global_cap": r.u16()}
+	var n := r.u16()
+	if n > 256 or r.remaining() != n:
+		return {}
+	var chunks := PackedInt32Array()
+	for i: int in n:
+		chunks.append(r.u8())
+	d["chunks"] = chunks
+	return _done(r, d)

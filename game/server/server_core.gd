@@ -1,0 +1,880 @@
+class_name ServerCore
+extends RefCounted
+## The dedicated server's brain, independent of the socket layer so it can be
+## unit-tested with injected addresses and packets (tests/net_server_logic_test.gd).
+##
+## The host (server_main.gd) owns an ENet transport and forwards:
+##   peer_connected(peer, address) / peer_disconnected(peer) / packet(peer, bytes)
+## and calls tick() at the fixed server rate. The core answers through
+## `transport`, any object with:
+##   send(peer_id: int, data: PackedByteArray, channel: int, reliable: bool) -> void
+##   disconnect_peer(peer_id: int, immediately: bool) -> void
+##
+## Authority (docs/NETWORK.md 2): clients own their bike state; the core
+## sanity-checks and relays it, and owns everything else.
+
+const P := preload("res://net/net_protocol.gd")
+
+enum { ST_PENDING, ST_READY }
+
+const VIOLATION_RESYNC := 30       ## consecutive rejected snapshots before the baseline is re-accepted
+const STRIKE_WINDOW_MS := 10000
+const RADAR_INTERVAL_S := 1.0
+
+
+class Session:
+	extends RefCounted
+	var peer_id := 0
+	var address := ""
+	var state := ST_PENDING
+	var connected_ms := 0
+	# identity
+	var player_id := 0                 ## aliased as `id` for NpcWorld context
+	var id := 0
+	var role := 0
+	var name := ""
+	var bike_id := ""
+	var spec_json := ""
+	# last validated bike state (global coordinates)
+	var has_state := false
+	var gx := 0.0
+	var gy := 0.0
+	var gz := 0.0
+	var vel := Vector3.ZERO
+	var speed := 0.0
+	var yaw := 0.0
+	var flags := 0
+	var chunk := 0
+	var state_ms := 0                  ## sample time (server clock)
+	var recv_ms := 0
+	var last_seq := -1
+	var record := PackedByteArray()    ## relay record [id][age][body]
+	var record_tick := -1
+	var last_teleport_ms := -100000
+	# interest
+	var observer: InterestManager.Observer
+	var rel_players: Array[Session] = []
+	var rel_npcs: Array[NpcAgent] = []
+	var force_npc: Dictionary = {}
+	var last_relay_tick := -1
+	var batch_seq := 0
+	var npc_seq := 0
+	# abuse control
+	var lim_state := NetRateLimiter.new(80.0, 40.0)
+	var lim_ping := NetRateLimiter.new(8.0, 16.0)
+	var lim_event := NetRateLimiter.new(10.0, 20.0)
+	var lim_chat := NetRateLimiter.new(1.0, 4.0)
+	var lim_bulk := NetRateLimiter.new(0.5, 3.0)
+	var lim_npc := NetRateLimiter.new(400.0, 200.0)
+	var strikes := 0
+	var strike_window_ms := 0
+	var consecutive_violations := 0
+	var malformed := 0
+	# stats (application payload bytes)
+	var bytes_in := 0
+	var bytes_out := 0
+	var packets_in := 0
+	var packets_out := 0
+	var state_bytes_in := 0
+	var state_packets_in := 0
+
+
+var cfg: ServerConfig
+var transport: Object
+var filter: LanFilter
+var interest := InterestManager.new()
+var npc_world := NpcWorld.new()
+var pursuit := PursuitState.new()
+var world := WorldState.new()
+var gates := TimingGates.new()
+var boards := Leaderboards.new()
+
+var now_ms := 0
+var tick_count := 0
+var sessions: Dictionary = {}          ## peer id -> Session
+var players: Dictionary = {}           ## player id -> Session (READY only)
+var shutting_down := false
+
+# counters
+var stat_rejected_non_lan := 0
+var stat_rejected_handshake := 0
+var stat_violations := 0
+var stat_malformed := 0
+var stat_rate_limited := 0
+var stat_kicks := 0
+var stat_bytes_out := 0
+var stat_bytes_in := 0
+var stat_packets_out := 0
+var stat_packets_in := 0
+
+var _snap := NetBikeSnapshot.new()
+var _buf := PackedByteArray()
+var _small := PackedByteArray()
+var _radar_rec := PackedByteArray()
+var _interest_timer := 0.0
+var _npc_accum := 0.0
+var _radar_timer := 0.0
+var _heat_dirty: Dictionary = {}
+var _active_sent := PackedInt32Array()
+var _npc_players: Array = []
+var _positions: Dictionary = {}
+var _version := PackedInt32Array([0])
+var _inprocess := false
+## The server's own bind address when it is bound to one interface: an agent
+## connecting from it is on this machine (loopback is not served then).
+var local_address := ""
+var _far_div := 2
+
+
+func _init(p_cfg: ServerConfig, p_transport: Object) -> void:
+	cfg = p_cfg
+	transport = p_transport
+	filter = cfg.make_filter()
+	_radar_rec.resize(P.RADAR_RECORD_SIZE)
+	world.time_of_day = cfg.f("time_of_day")
+	world.day_rate = cfg.f("day_rate")
+	world.set_weather(cfg.i("weather"))
+	npc_world.world_seed = cfg.i("world_seed")
+	npc_world.per_chunk_cap = cfg.i("npc_per_chunk")
+	npc_world.global_cap = cfg.i("npc_global_cap")
+	npc_world.deactivate_linger_s = cfg.f("npc_linger_s")
+	npc_world.hibernate_keep_s = cfg.f("npc_hibernate_keep_s")
+	npc_world.keyframe_ticks = maxi(cfg.i("npc_hz"), 1)
+	npc_world.interest = interest
+	npc_world.pursuit = pursuit
+	npc_world.world_state = world
+	_inprocess = cfg.s("npc_mode") == "inprocess"
+	_far_div = cfg.i("npc_far_divisor")
+	if _inprocess:
+		# Demo population. Phase 3 registers traffic / pedestrian / police types here.
+		npc_world.register_type(P.NPC_CAR, func() -> NpcAgent: return NpcDemoCar.new(), cfg.i("npc_per_chunk"))
+	gates.max_speed = cfg.f("max_speed")
+	pursuit.heat_changed.connect(func(pid: int) -> void: _heat_dirty[pid] = true)
+	pursuit.group_changed.connect(_on_group_changed)
+
+
+func player_count() -> int:
+	var n := 0
+	for s: Session in players.values():
+		if s.role == P.ROLE_PLAYER:
+			n += 1
+	return n
+
+
+func session_of_player(player_id: int) -> Session:
+	return players.get(player_id)
+
+
+# ============================================================ connections ====
+
+## Returns true when the peer was admitted to the handshake stage.
+func peer_connected(peer_id: int, address: String) -> bool:
+	if not filter.allows(address):
+		# Guard rail: anything not RFC 1918 / loopback is dropped before a
+		# single game message is read. No reply is sent.
+		stat_rejected_non_lan += 1
+		ServerLog.warn("peer_rejected", {"peer": peer_id, "addr": address, "reason": filter.refusal_reason(address),
+				"kind": LanFilter.Kind.keys()[LanFilter.classify(address)]})
+		transport.disconnect_peer(peer_id, true)
+		return false
+	if shutting_down or sessions.size() >= cfg.i("max_players") + 8:
+		ServerLog.warn("peer_rejected", {"peer": peer_id, "addr": address, "reason": "busy"})
+		transport.disconnect_peer(peer_id, true)
+		return false
+	var s := Session.new()
+	s.peer_id = peer_id
+	s.address = address
+	s.connected_ms = now_ms
+	sessions[peer_id] = s
+	ServerLog.info("peer_connected", {"peer": peer_id, "addr": address})
+	return true
+
+
+func peer_disconnected(peer_id: int) -> void:
+	var s: Session = sessions.get(peer_id)
+	if s == null:
+		return
+	sessions.erase(peer_id)
+	if s.state == ST_READY:
+		_drop_player(s, 0)
+	ServerLog.info("peer_disconnected", {"peer": peer_id, "id": s.player_id, "name": s.name})
+
+
+func _drop_player(s: Session, reason: int) -> void:
+	players.erase(s.player_id)
+	interest.remove_observer(s.player_id)
+	interest.remove_entity(s.player_id)
+	pursuit.remove_player(s.player_id)
+	gates.remove_player(s.player_id)
+	_heat_dirty.erase(s.player_id)
+	if s.role == P.ROLE_AGENT:
+		npc_world.remove_owner(s.player_id)
+	for o: Session in players.values():
+		o.rel_players.erase(s)
+	_broadcast(NetMessages.encode_player_leave(s.player_id, reason), P.CH_EVENT)
+	ServerLog.info("player_left", {"id": s.player_id, "name": s.name, "role": s.role,
+			"players": player_count()})
+
+
+func _reject(s: Session, reason: int) -> void:
+	stat_rejected_handshake += 1
+	ServerLog.warn("handshake_rejected", {"peer": s.peer_id, "addr": s.address, "reason": reason,
+			"text": P.reject_text(reason)})
+	_send(s, NetMessages.encode_reject(reason, P.reject_text(reason)), P.CH_EVENT, true)
+	sessions.erase(s.peer_id)
+	transport.disconnect_peer(s.peer_id, false)
+
+
+func kick(s: Session, text: String) -> void:
+	stat_kicks += 1
+	ServerLog.warn("player_kicked", {"id": s.player_id, "name": s.name, "reason": text})
+	_send(s, NetMessages.encode_notice(P.NOTICE_KICK, text), P.CH_EVENT, true)
+	sessions.erase(s.peer_id)
+	if s.state == ST_READY:
+		_drop_player(s, P.REJECT_KICKED)
+	transport.disconnect_peer(s.peer_id, false)
+
+
+## Tells everyone the server is going away. The host then flushes and closes.
+## Source ranges the address filter accepts, for the start-up log line.
+func filter_cidrs() -> PackedStringArray:
+	var out := PackedStringArray(["127.0.0.0/8"])
+	if cfg.lan_cidr_list.is_empty():
+		out.append_array(["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"])
+	else:
+		out.append_array(cfg.lan_cidr_list)
+	for c: String in cfg.s("allow_cidrs").split(",", false):
+		out.append(c.strip_edges())
+	return out
+
+
+func begin_shutdown(text: String = "server shutting down") -> void:
+	if shutting_down:
+		return
+	shutting_down = true
+	_broadcast(NetMessages.encode_notice(P.NOTICE_SHUTDOWN, text), P.CH_EVENT)
+	ServerLog.info("shutdown_notified", {"players": players.size()})
+
+
+# ================================================================ packets ====
+
+func packet(peer_id: int, data: PackedByteArray) -> void:
+	var s: Session = sessions.get(peer_id)
+	if s == null:
+		return                         # never admitted (e.g. non-LAN): ignore everything
+	var n := data.size()
+	stat_bytes_in += n
+	stat_packets_in += 1
+	s.bytes_in += n
+	s.packets_in += 1
+	var type := NetMessages.peek_type(data, _version)
+	if type < 0:
+		_malformed(s, "size")
+		return
+	if s.state == ST_PENDING:
+		if type == P.MSG_HELLO:
+			_on_hello(s, data)
+		else:
+			_malformed(s, "before_hello")
+		return
+	if _version[0] != P.PROTOCOL_VERSION:
+		_malformed(s, "version")
+		return
+	match type:
+		P.MSG_BIKE_STATE:
+			_on_bike_state(s, data)
+		P.MSG_PING:
+			if n == 6 and s.lim_ping.allow(now_ms):
+				NetCodec.encode_pong(_small, data.decode_u32(2), now_ms)
+				_send(s, _small, P.CH_STATE, false)
+		P.MSG_NPC_BATCH:
+			_on_npc_batch(s, data)
+		P.MSG_NPC_DESPAWN:
+			if s.role == P.ROLE_AGENT and s.lim_event.allow(now_ms):
+				for id: int in NetMessages.decode_id_list(data):
+					npc_world.remove_puppet(id, s.player_id)
+		P.MSG_LOADOUT:
+			_on_loadout(s, data)
+		P.MSG_COMBO_BANKED:
+			_on_combo(s, data)
+		P.MSG_GATE_CROSS:
+			_on_gate(s, data)
+		P.MSG_CHAT:
+			_on_chat(s, data)
+		_:
+			_malformed(s, "type_%d" % type)
+
+
+func _malformed(s: Session, why: String) -> void:
+	stat_malformed += 1
+	s.malformed += 1
+	if s.malformed <= 3 or s.malformed % 100 == 0:
+		ServerLog.warn("packet_malformed", {"peer": s.peer_id, "id": s.player_id, "why": why, "count": s.malformed})
+	if s.malformed > 200:
+		kick(s, "too many malformed packets")
+
+
+func _limited(s: Session) -> void:
+	stat_rate_limited += 1
+	_strike(s, 1)
+
+
+func _strike(s: Session, n: int) -> void:
+	if now_ms - s.strike_window_ms > STRIKE_WINDOW_MS:
+		s.strike_window_ms = now_ms
+		s.strikes = 0
+	s.strikes += n
+	if s.strikes > cfg.i("strike_limit"):
+		kick(s, "too many protocol violations")
+
+
+# ---------------------------------------------------------------- HELLO -----
+
+func _on_hello(s: Session, data: PackedByteArray) -> void:
+	var h := NetMessages.decode_hello(data)
+	if h.is_empty():
+		_reject(s, P.REJECT_BAD_HELLO)
+		return
+	if h.proto != P.PROTOCOL_VERSION or _version[0] != P.PROTOCOL_VERSION:
+		_reject(s, P.REJECT_PROTOCOL)
+		return
+	if cfg.b("require_game_version") and h.game_version != P.game_version():
+		_reject(s, P.REJECT_GAME_VERSION)
+		return
+	if h.role == P.ROLE_AGENT:
+		if cfg.s("npc_mode") != "agent" \
+				or not (LanFilter.is_loopback(s.address) or cfg.b("agent_allow_lan")
+					or (not local_address.is_empty() and s.address == local_address)):
+			_reject(s, P.REJECT_AGENT_NOT_LOCAL)
+			return
+	elif h.role == P.ROLE_PLAYER:
+		if player_count() >= cfg.i("max_players"):
+			_reject(s, P.REJECT_FULL)
+			return
+	else:
+		_reject(s, P.REJECT_BAD_HELLO)
+		return
+	var pid := _free_player_id()
+	if pid == 0:
+		_reject(s, P.REJECT_FULL)
+		return
+	s.player_id = pid
+	s.id = pid
+	s.role = h.role
+	s.name = _unique_name(h.name if not (h.name as String).is_empty() else "Rider %d" % pid)
+	s.bike_id = h.bike_id
+	s.spec_json = h.spec_json if not NetMessages.spec_from_json(h.spec_json).is_empty() else ""
+	s.state = ST_READY
+	s.record.resize(P.BIKE_RECORD_PREFIX)
+
+	var roster: Array = []
+	for o: Session in players.values():
+		roster.append(_roster_entry(o))
+	players[pid] = s
+	_send(s, NetMessages.encode_welcome(pid, cfg.i("max_players"), cfg.i("tick_hz"), cfg.i("npc_hz"),
+			cfg.i("world_seed"), now_ms, cfg.s("name"), P.game_version(), world.to_dict(), roster),
+			P.CH_EVENT, true)
+	# Everyone else's loadout to the newcomer, the newcomer's to everyone else.
+	for o: Session in players.values():
+		if o != s and not o.spec_json.is_empty():
+			_send(s, NetMessages.encode_player_loadout(o.player_id, o.bike_id, o.spec_json), P.CH_BULK, true)
+	var join := NetMessages.encode_player_join(_roster_entry(s))
+	for o: Session in players.values():
+		if o != s:
+			_send(o, join, P.CH_EVENT, true)
+			if not s.spec_json.is_empty():
+				_send(o, NetMessages.encode_player_loadout(pid, s.bike_id, s.spec_json), P.CH_BULK, true)
+	for board: String in boards.board_names():
+		_send(s, NetMessages.encode_leaderboard(board, boards.top(board, P.MAX_LEADERBOARD_ENTRIES)), P.CH_EVENT, true)
+	for o: Session in players.values():
+		if pursuit.get_heat(o.player_id) > 0:
+			_send(s, _heat_message(o.player_id), P.CH_EVENT, true)
+	if s.role == P.ROLE_AGENT:
+		s.observer = interest.add_observer(pid, 0.0, 0.0, true, false)
+		_send_agent_chunks(s)
+	ServerLog.info("player_joined", {"id": pid, "name": s.name, "role": s.role, "addr": s.address,
+			"bike": s.bike_id, "spec_bytes": s.spec_json.length(), "players": player_count()})
+
+
+func _free_player_id() -> int:
+	for i: int in range(P.ID_PLAYER_FIRST, P.ID_PLAYER_LAST + 1):
+		if not players.has(i):
+			return i
+	return 0
+
+
+func _unique_name(want: String) -> String:
+	var name := want
+	var n := 2
+	var clash := true
+	while clash:
+		clash = false
+		for o: Session in players.values():
+			if o.name == name:
+				clash = true
+				name = "%s (%d)" % [want.substr(0, P.MAX_NAME_BYTES - 5), n]
+				n += 1
+				break
+	return name
+
+
+func _roster_entry(s: Session) -> Dictionary:
+	return {"id": s.player_id, "role": s.role, "heat": pursuit.get_heat(s.player_id),
+		"spec_hash": NetMessages.spec_hash(s.spec_json), "name": s.name, "bike_id": s.bike_id}
+
+
+# ----------------------------------------------------------- BIKE_STATE -----
+
+func _on_bike_state(s: Session, data: PackedByteArray) -> void:
+	if s.role != P.ROLE_PLAYER:
+		_malformed(s, "state_from_agent")
+		return
+	if not s.lim_state.allow(now_ms):
+		_limited(s)
+		return
+	var snap := _snap
+	if not NetCodec.decode_bike_state(data, snap):
+		_malformed(s, "bike_state")
+		return
+	s.state_bytes_in += data.size()
+	s.state_packets_in += 1
+	if s.last_seq >= 0 and NetCodec.seq_diff(snap.seq, s.last_seq) <= 0:
+		return                         # duplicate / out of order
+	s.last_seq = snap.seq
+	# Client stamps are trusted only near the server clock.
+	var t := snap.time_ms
+	var skew := NetCodec.time_diff(t, now_ms)
+	if skew > 100 or skew < -500:
+		t = now_ms
+	var gx := snap.global_x()
+	var gz := snap.global_z()
+	var gy := snap.local.y
+	var v := snap.lin_vel
+	var speed := v.length()
+	var teleport := (snap.flags & P.BF_TELEPORT) != 0
+	var why := ""
+	if speed > cfg.f("max_speed"):
+		why = "speed"
+	elif s.has_state:
+		var dt := maxf(NetCodec.time_diff(t, s.state_ms) * 0.001, 1.0 / 240.0)
+		if teleport:
+			if now_ms - s.last_teleport_ms < 1000:
+				why = "teleport_rate"
+		else:
+			var dx := gx - s.gx
+			var dy := gy - s.gy
+			var dz := gz - s.gz
+			var dist := sqrt(dx * dx + dy * dy + dz * dz)
+			if dist > maxf(speed, s.speed) * dt * 1.5 + cfg.f("teleport_slack_m"):
+				why = "teleport"
+			elif InterestManager.chunk_distance(s.chunk, snap.chunk) > 1:
+				why = "chunk_jump"
+			elif (snap.flags & P.BF_CRASHED) == 0 and (v - s.vel).length() > cfg.f("max_accel") * maxf(dt, 0.05):
+				why = "accel"
+	if not why.is_empty():
+		stat_violations += 1
+		s.consecutive_violations += 1
+		if s.consecutive_violations == 1 or s.consecutive_violations % 60 == 0:
+			ServerLog.warn("sanity_violation", {"id": s.player_id, "name": s.name, "check": why,
+					"speed": speed, "count": s.consecutive_violations})
+		_strike(s, 1)
+		if s.consecutive_violations < VIOLATION_RESYNC or not sessions.has(s.peer_id):
+			return                     # dropped: not relayed, baseline unchanged
+		# The client insists: accept its state as a new baseline, relayed as a
+		# teleport so nobody interpolates through the jump.
+		teleport = true
+		ServerLog.warn("sanity_resync", {"id": s.player_id, "check": why})
+	s.consecutive_violations = 0
+	if teleport:
+		s.last_teleport_ms = now_ms
+	s.gx = gx
+	s.gy = gy
+	s.gz = gz
+	s.vel = v
+	s.speed = speed
+	s.flags = snap.flags
+	s.chunk = snap.chunk
+	s.yaw = NetCodec.yaw_of(snap.rot)
+	s.state_ms = t
+	s.recv_ms = now_ms
+	NetCodec.make_bike_record(s.record, s.player_id, data)
+	if teleport and (snap.flags & P.BF_TELEPORT) == 0:
+		var fo := P.BIKE_RECORD_PREFIX + 35
+		s.record.encode_u16(fo, s.record.decode_u16(fo) | P.BF_TELEPORT)
+	s.record_tick = tick_count + 1     # first relayed by the next tick
+	if not s.has_state:
+		s.has_state = true
+		interest.set_entity(s.player_id, gx, gz)
+		s.observer = interest.add_observer(s.player_id, gx, gz)
+		_interest_timer = 0.0          # recompute relevance on the next tick
+		ServerLog.info("player_spawned", {"id": s.player_id, "chunk": s.chunk,
+				"cx": s.chunk & 15, "cz": s.chunk >> 4})
+
+
+# ------------------------------------------------------- reliable events ----
+
+func _on_loadout(s: Session, data: PackedByteArray) -> void:
+	if not s.lim_bulk.allow(now_ms):
+		_limited(s)
+		return
+	var d := NetMessages.decode_loadout(data)
+	if d.is_empty():
+		_malformed(s, "loadout")
+		return
+	if not (d.spec_json as String).is_empty() and NetMessages.spec_from_json(d.spec_json).is_empty():
+		_malformed(s, "loadout_spec")
+		return
+	s.bike_id = d.bike_id
+	s.spec_json = d.spec_json
+	var msg := NetMessages.encode_player_loadout(s.player_id, s.bike_id, s.spec_json)
+	for o: Session in players.values():
+		if o != s:
+			_send(o, msg, P.CH_BULK, true)
+	ServerLog.info("loadout_changed", {"id": s.player_id, "bike": s.bike_id})
+
+
+func _on_combo(s: Session, data: PackedByteArray) -> void:
+	if not s.lim_event.allow(now_ms, 4.0):
+		_limited(s)
+		return
+	var d := NetMessages.decode_combo_banked(data)
+	if d.is_empty():
+		_malformed(s, "combo")
+		return
+	var score := boards.validate_combo(d.score, d.multiplier, d.stunts)
+	if score < 0:
+		stat_violations += 1
+		ServerLog.warn("combo_rejected", {"id": s.player_id, "score": d.score, "mult": d.multiplier})
+		return
+	boards.add("total_score", s.name, score)
+	_broadcast(NetMessages.encode_leaderboard("total_score", boards.top("total_score", P.MAX_LEADERBOARD_ENTRIES)), P.CH_EVENT)
+	if boards.submit("best_combo", s.name, score):
+		_broadcast(NetMessages.encode_leaderboard("best_combo", boards.top("best_combo", P.MAX_LEADERBOARD_ENTRIES)), P.CH_EVENT)
+	ServerLog.info("combo_banked", {"id": s.player_id, "name": s.name, "score": score})
+
+
+func _on_gate(s: Session, data: PackedByteArray) -> void:
+	if not s.lim_event.allow(now_ms):
+		_limited(s)
+		return
+	var d := NetMessages.decode_gate_cross(data)
+	if d.is_empty() or not s.has_state:
+		_malformed(s, "gate")
+		return
+	var res := gates.report_crossing(s.player_id, d.venue, d.gate, d.time_ms, now_ms,
+			Vector3(s.gx, s.gy, s.gz), s.speed, now_ms - s.recv_ms)
+	var kind := -1
+	match res:
+		TimingGates.Result.START: kind = P.RACE_START
+		TimingGates.Result.SECTOR: kind = P.RACE_SECTOR
+		TimingGates.Result.LAP: kind = P.RACE_LAP
+		TimingGates.Result.INVALID: kind = P.RACE_INVALID
+	if kind < 0:
+		return
+	var best := 0
+	if res == TimingGates.Result.LAP:
+		var board := "lap:%d" % d.venue
+		if boards.submit(board, s.name, gates.out_time_ms):
+			_broadcast(NetMessages.encode_leaderboard(board, boards.top(board, P.MAX_LEADERBOARD_ENTRIES)), P.CH_EVENT)
+		best = boards.get_value(board, s.name)
+	_broadcast(NetMessages.encode_race_event(kind, s.player_id, d.venue, d.gate, gates.out_lap,
+			gates.out_time_ms, best, gates.out_reason), P.CH_EVENT)
+	ServerLog.info("race_event", {"id": s.player_id, "kind": kind, "venue": d.venue, "gate": d.gate,
+			"lap": gates.out_lap, "ms": gates.out_time_ms, "reason": gates.out_reason})
+
+
+func _on_chat(s: Session, data: PackedByteArray) -> void:
+	if not s.lim_chat.allow(now_ms):
+		_limited(s)
+		return
+	var d := NetMessages.decode_chat_c2s(data)
+	if d.is_empty() or (d.text as String).is_empty():
+		_malformed(s, "chat")
+		return
+	var text: String = d.text
+	if text.begins_with("/"):
+		if cfg.b("debug_commands"):
+			_debug_command(s, text)
+		return
+	_broadcast(NetMessages.encode_chat_relay(s.player_id, text), P.CH_BULK)
+	ServerLog.info("chat", {"id": s.player_id, "name": s.name, "text": text})
+
+
+func _debug_command(s: Session, text: String) -> void:
+	var parts := text.split(" ", false)
+	var arg := parts[1] if parts.size() > 1 else ""
+	match parts[0]:
+		"/heat":
+			if arg.is_valid_int():
+				pursuit.set_heat(s.player_id, arg.to_int())
+		"/weather":
+			if arg.is_valid_int():
+				world.set_weather(arg.to_int())
+		"/time":
+			if arg.is_valid_float():
+				world.set_time_of_day(arg.to_float() * 3600.0)
+	ServerLog.info("debug_command", {"id": s.player_id, "cmd": text})
+
+
+# ------------------------------------------------------------ agent path ----
+
+func _on_npc_batch(s: Session, data: PackedByteArray) -> void:
+	if s.role != P.ROLE_AGENT:
+		_malformed(s, "npc_batch_from_player")
+		return
+	if not s.lim_npc.allow(now_ms):
+		_limited(s)
+		return
+	var count := NetCodec.batch_count(data, P.MSG_NPC_BATCH)
+	if count < 0 or P.BATCH_HEADER + count * P.NPC_RECORD_SIZE != data.size():
+		_malformed(s, "npc_batch")
+		return
+	var t := NetCodec.batch_time(data)
+	var skew := NetCodec.time_diff(t, now_ms)
+	if skew > 100 or skew < -500:
+		t = now_ms
+	var off := P.BATCH_HEADER
+	for i: int in count:
+		if not npc_world.ingest_record(data, off, s.player_id, t):
+			stat_violations += 1
+		off += P.NPC_RECORD_SIZE
+
+
+func _send_agent_chunks(s: Session) -> void:
+	_send(s, NetMessages.encode_agent_chunks(cfg.i("world_seed"), cfg.i("npc_per_chunk"),
+			cfg.i("npc_global_cap"), interest.active_chunks()), P.CH_EVENT, true)
+
+
+# =================================================================== tick ====
+
+func tick(dt: float, p_now_ms: int) -> void:
+	now_ms = p_now_ms
+	tick_count += 1
+	npc_world.now_ms = now_ms
+
+	# Handshake timeouts.
+	var hello_ms := int(cfg.f("hello_timeout_s") * 1000.0)
+	for s: Session in sessions.values():
+		if s.state == ST_PENDING and now_ms - s.connected_ms > hello_ms:
+			_reject(s, P.REJECT_TIMEOUT)
+
+	world.tick(dt)
+	if world.dirty:
+		world.mark_sent()
+		_broadcast(NetMessages.encode_world_state(now_ms, world.to_dict()), P.CH_EVENT)
+
+	_interest_timer -= dt
+	if _interest_timer <= 0.0:
+		_interest_timer = 1.0 / cfg.i("interest_hz")
+		_update_interest(1.0 / cfg.i("interest_hz"))
+
+	# NPC simulation + replication at npc_hz.
+	var npc_tick := false
+	_npc_accum += dt
+	var npc_dt := 1.0 / cfg.i("npc_hz")
+	if _npc_accum >= npc_dt - 0.0001:
+		_npc_accum = minf(_npc_accum - npc_dt, npc_dt)
+		npc_tick = true
+		npc_world.players = _npc_players
+		npc_world.tick(npc_dt, now_ms)
+
+	_radar_timer -= dt
+	var radar := _radar_timer <= 0.0
+	if radar:
+		_radar_timer = RADAR_INTERVAL_S
+
+	for s: Session in players.values():
+		_relay_bikes(s)
+		if npc_tick and s.role == P.ROLE_PLAYER:
+			_send_npcs(s)
+		if radar and s.role == P.ROLE_PLAYER and s.has_state:
+			_send_radar(s)
+
+	for pid: int in _heat_dirty:
+		if players.has(pid):
+			_broadcast(_heat_message(pid), P.CH_EVENT)
+			ServerLog.info("heat_changed", {"id": pid, "heat": pursuit.get_heat(pid),
+					"group": pursuit.get_group_id(pid)})
+	_heat_dirty.clear()
+
+
+func _update_interest(dt: float) -> void:
+	_npc_players.clear()
+	_positions.clear()
+	for s: Session in players.values():
+		if s.role != P.ROLE_PLAYER or not s.has_state:
+			continue
+		interest.set_entity(s.player_id, s.gx, s.gz)
+		interest.update_observer(s.player_id, s.gx, s.gz)
+		_npc_players.append(s)
+		_positions[s.player_id] = Vector3(s.gx, s.gy, s.gz)
+	pursuit.update(dt, _positions)
+
+	# NPC activation follows the union of the players' bubbles.
+	var active := interest.active_chunks()
+	if active != _active_sent:
+		_active_sent = active.duplicate()
+		if _inprocess:
+			npc_world.set_active_chunks(active)
+		for s: Session in players.values():
+			if s.role == P.ROLE_AGENT:
+				_send_agent_chunks(s)
+		ServerLog.debug("active_chunks", {"count": active.size()})
+
+	for s: Session in players.values():
+		if s.observer == null:
+			continue
+		var o := interest.update_relevance(s.player_id)
+		s.rel_players.clear()
+		s.rel_npcs.clear()
+		for id: int in o.relevant:
+			if id <= P.ID_PLAYER_LAST:
+				var src: Session = players.get(id)
+				if src != null:
+					s.rel_players.append(src)
+			else:
+				var a := npc_world.get_agent(id)
+				if a != null:
+					s.rel_npcs.append(a)
+		for id: int in o.entered:
+			if id > P.ID_PLAYER_LAST:
+				s.force_npc[id] = true
+			else:
+				ServerLog.info("interest_enter", {"observer": s.player_id, "entity": id})
+		if not o.left.is_empty():
+			for id: int in o.left:
+				s.force_npc.erase(id)
+				if id <= P.ID_PLAYER_LAST:
+					ServerLog.info("interest_leave", {"observer": s.player_id, "entity": id})
+			var i := 0
+			while i < o.left.size():
+				var n := mini(o.left.size() - i, 255)
+				_send(s, NetMessages.encode_id_list(P.MSG_ENT_LEAVE, o.left, i, n), P.CH_EVENT, true)
+				i += n
+	npc_world.gone_ids.clear()
+
+
+func _relay_bikes(s: Session) -> void:
+	var buf := _buf
+	var n := 0
+	var since := s.last_relay_tick
+	for src: Session in s.rel_players:
+		if src.record_tick <= since or not src.has_state:
+			continue
+		if n == 0:
+			NetCodec.begin_batch(buf, P.MSG_BIKE_BATCH, s.batch_seq, now_ms)
+		elif n >= P.MAX_BIKES_PER_BATCH or buf.size() + src.record.size() > P.MAX_PAYLOAD:
+			NetCodec.set_batch_count(buf, n)
+			_send(s, buf, P.CH_STATE, false)
+			s.batch_seq = (s.batch_seq + 1) & 0xFFFF
+			NetCodec.begin_batch(buf, P.MSG_BIKE_BATCH, s.batch_seq, now_ms)
+			n = 0
+		src.record.encode_s16(2, clampi(NetCodec.time_diff(now_ms, src.state_ms), -32767, 32767))
+		buf.append_array(src.record)
+		n += 1
+	if n > 0:
+		NetCodec.set_batch_count(buf, n)
+		_send(s, buf, P.CH_STATE, false)
+		s.batch_seq = (s.batch_seq + 1) & 0xFFFF
+	s.last_relay_tick = tick_count
+
+
+func _send_npcs(s: Session) -> void:
+	if s.rel_npcs.is_empty():
+		return
+	var buf := _buf
+	var n := 0
+	var w := npc_world
+	var t := w.tick_count
+	var key := w.keyframe_ticks
+	var force := s.force_npc
+	var any_force := not force.is_empty()
+	# Rate LOD: NPCs in the player's own chunk go out every NPC tick, those in
+	# the eight neighbouring chunks every `_far_div`-th tick (staggered by id).
+	var anchor := s.observer.anchor if s.observer != null else -1
+	var div := _far_div
+	# One batch time per packet (in-process: this tick; agent mode: the agent's stamp).
+	var batch_ms := now_ms
+	for a: NpcAgent in s.rel_npcs:
+		if not a.awake:
+			continue
+		if a.record[4] == anchor or div <= 1:
+			if a.changed_tick < t and ((t + a.id) % key) != 0 and not (any_force and force.has(a.id)):
+				continue
+		elif ((t + a.id) % div) != 0 or (a.changed_tick <= t - div and ((t + a.id) % key) >= div):
+			if not (any_force and force.has(a.id)):
+				continue
+		if n == 0:
+			batch_ms = a.sample_ms
+			NetCodec.begin_batch(buf, P.MSG_NPC_BATCH, s.npc_seq, batch_ms)
+		elif n >= P.MAX_NPCS_PER_BATCH:
+			NetCodec.set_batch_count(buf, n)
+			_send(s, buf, P.CH_NPC, false)
+			s.npc_seq = (s.npc_seq + 1) & 0xFFFF
+			batch_ms = a.sample_ms
+			NetCodec.begin_batch(buf, P.MSG_NPC_BATCH, s.npc_seq, batch_ms)
+			n = 0
+		buf.append_array(a.record)
+		n += 1
+	if n > 0:
+		NetCodec.set_batch_count(buf, n)
+		_send(s, buf, P.CH_NPC, false)
+		s.npc_seq = (s.npc_seq + 1) & 0xFFFF
+	if any_force:
+		force.clear()
+
+
+# 1 Hz minimap ping: every player outside this player's interest set.
+func _send_radar(s: Session) -> void:
+	var buf := _buf
+	var n := 0
+	for o: Session in players.values():
+		if o == s or o.role != P.ROLE_PLAYER or not o.has_state:
+			continue
+		if interest.is_relevant(s.player_id, o.player_id):
+			continue
+		if n == 0:
+			NetCodec.begin_batch(buf, P.MSG_RADAR, 0, now_ms)
+		var info := (pursuit.get_heat(o.player_id) & 7) | (0x40 if (o.flags & P.BF_AIRBORNE) != 0 else 0) \
+				| (0x80 if (o.flags & P.BF_CRASHED) != 0 else 0)
+		NetCodec.write_radar_record(_radar_rec, 0, o.player_id, o.gx, o.gz, o.yaw, info)
+		buf.append_array(_radar_rec)
+		n += 1
+		if n >= P.MAX_RADAR_PER_PACKET:
+			break
+	if n > 0:
+		NetCodec.set_batch_count(buf, n)
+		_send(s, buf, P.CH_STATE, false)
+
+
+# ------------------------------------------------------------- pursuit ------
+
+func _heat_message(pid: int) -> PackedByteArray:
+	var gid := pursuit.get_group_id(pid)
+	var g := pursuit.get_group(gid)
+	if g == null:
+		return NetMessages.encode_heat(pid, pursuit.get_heat(pid), 0, 0, 0, PackedInt32Array(), PackedInt32Array())
+	return NetMessages.encode_heat(pid, pursuit.get_heat(pid), gid, g.heat(pursuit), g.state, g.members, g.units)
+
+
+func _on_group_changed(gid: int) -> void:
+	var g := pursuit.get_group(gid)
+	if g != null:
+		for m: int in g.members:
+			_heat_dirty[m] = true
+
+
+# ---------------------------------------------------------------- output ----
+
+func _send(s: Session, data: PackedByteArray, channel: int, reliable: bool) -> void:
+	var n := data.size()
+	s.bytes_out += n
+	s.packets_out += 1
+	stat_bytes_out += n
+	stat_packets_out += 1
+	transport.send(s.peer_id, data, channel, reliable)
+
+
+func _broadcast(data: PackedByteArray, channel: int) -> void:
+	for s: Session in players.values():
+		_send(s, data, channel, true)

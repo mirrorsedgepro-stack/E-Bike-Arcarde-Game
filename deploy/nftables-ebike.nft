@@ -1,0 +1,69 @@
+#!/usr/sbin/nft -f
+# nftables-ebike.nft — lock the e-bike server's ports to the local network.
+#
+# The game server (UDP 42421) and the discovery beacon (UDP 42420) must only
+# be reachable from RFC 1918 addresses. The in-game LAN filter is a guard
+# rail; THIS is the actual boundary (docs/NETWORK.md §11).
+#
+# The rules live in their own table, so they coexist with whatever ruleset
+# the machine already has (an `accept` in another table cannot override a
+# `drop` here: a packet must pass every base chain on the hook).
+#
+#   Test:     sudo nft -c -f deploy/nftables-ebike.nft
+#   Load:     sudo nft -f deploy/nftables-ebike.nft
+#   Persist:  Arch:   copy to /etc/nftables.d/ebike.nft and add
+#                     `include "/etc/nftables.d/*.nft"` to /etc/nftables.conf,
+#                     then `systemctl enable --now nftables`
+#             Debian: same with /etc/nftables.conf (it already includes
+#                     /etc/nftables.d/*.nft on recent releases; check)
+#   Remove:   sudo nft delete table inet ebike
+#
+# PREFER deploy/firewall-apply.sh: it detects this machine's LAN interface
+# and subnet (e.g. wlan0 192.168.4.0/22) and generates a ruleset scoped to
+# exactly that. This static file is the generic fallback (all RFC 1918
+# sources, any interface except VPN / container ones).
+
+table inet ebike
+delete table inet ebike
+
+table inet ebike {
+    set lan4 {
+        type ipv4_addr
+        flags interval
+        elements = { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 }
+    }
+
+    chain input {
+        # Priority -10: runs before a default `filter` table (priority 0).
+        type filter hook input priority -10; policy accept;
+
+        # Loopback: local agent clients and tools.
+        iif "lo" accept
+
+        # VPN and container interfaces are never the LAN, whatever source
+        # address a packet claims (docker0's 172.17.0.0/16 is RFC 1918 too).
+        iifname "tailscale*" udp dport { 42420, 42421 } ct state new counter drop
+        iifname "wg*" udp dport { 42420, 42421 } ct state new counter drop
+        iifname "tun*" udp dport { 42420, 42421 } ct state new counter drop
+        iifname "docker*" udp dport { 42420, 42421 } ct state new counter drop
+        iifname "br-*" udp dport { 42420, 42421 } ct state new counter drop
+        iifname "veth*" udp dport { 42420, 42421 } ct state new counter drop
+        iifname "pterodactyl*" udp dport { 42420, 42421 } ct state new counter drop
+        iifname "virbr*" udp dport { 42420, 42421 } ct state new counter drop
+
+        # Game + discovery from the LAN: allowed, with a flood limit per
+        # source (a client sends ~65 packets/s; 400/s leaves ample headroom).
+        udp dport { 42420, 42421 } ip saddr @lan4 \
+            meter ebike_flood { ip saddr limit rate over 400/second burst 200 packets } \
+            counter drop
+        udp dport { 42420, 42421 } ip saddr @lan4 counter accept
+
+        # Everything else aimed at these ports — public IPv4, CGNAT, all of
+        # IPv6 — is dropped silently. "ct state new": replies to this host's own
+        # outgoing UDP flows that happen to use 42420/42421 as their ephemeral
+        # source port still pass.
+        udp dport { 42420, 42421 } ct state new counter drop
+    }
+    # No output chain on purpose (it would hit unrelated local services
+    # answering clients whose source port is 42420/42421).
+}
