@@ -112,6 +112,7 @@ func _add_shape(shape: Shape3D, pos: Vector3, rot := Vector3.ZERO) -> void:
 
 func _build_visuals(spec: Dictionary) -> void:
 	if _visual_root != null:
+		remove_child(_visual_root)   # frees the name "Visual" for the new root
 		_visual_root.queue_free()
 	_visual_root = Node3D.new()
 	_visual_root.name = "Visual"

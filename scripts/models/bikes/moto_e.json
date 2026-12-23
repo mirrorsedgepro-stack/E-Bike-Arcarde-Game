@@ -1,0 +1,25 @@
+{
+  "id": "moto_e",
+  "title": "Moto-E (hub-centre-steered electric concept moto)",
+  "kind": "parts",
+  "source": "bike-moto-e-randomrepresent/source/Moto elrecrandom.zip.d/Moto elrecrandom.obj",
+  "textures_dir": "bike-moto-e-randomrepresent/textures",
+  "comment": "OBJ in arbitrary units (8.3 long). No scale in the file: wheelbase_m sets it. Hub-centre steering: the 'Fork' part is the front arm/upright assembly near the front wheel.",
+  "wheelbase_m": 1.60,
+  "head_angle_deg": 62.0,
+  "fork_offset_m": 0.03,
+  "objects": {
+    "wheels": "Tayer", "chassis": "Chasis", "bodywork": "Bodywork", "electrics": "Elec_comp"
+  },
+  "materials": {
+    "Bodywork": {"albedo": "Base_Color_bodywork.png", "metal": "Metal_bodywork.jpg", "rough": "Roughnees__bodywork.png", "normal": "Normal_bodywork.png", "size": 2048, "tintable": true},
+    "Elec_comp": {"albedo": "Base_Color_elec_comp.png", "metal": "Metal_elec_comp.png", "rough": "Roughnees_elec_comp.png", "normal": "Normal_elec_comp.png", "emission": "Emision_elec_comp.png", "size": 2048},
+    "Chassis": {"albedo": "Base_Color_chassis.png", "metal": "Metal_chassis.png", "size": 1024, "rough_value": 0.45},
+    "Wheel": {"albedo": "Base_Color_wheel.png", "metal": "Metal_wheel.png", "rough": "Roughnees_wheel.png", "normal": "Normal_wheel.png", "size": 1024}
+  },
+  "tris": {"Bodywork": 6500, "Elec_comp": 8000, "ChassisFrame": 3000, "Fork": 1500, "Swingarm": 1500, "FrontWheel": 2200, "RearWheel": 2200},
+  "lod_ratios": [0.32, 0.08],
+  "fork_capture_radius": 1.25,
+  "swing_capture_radius": 1.25,
+  "mass_class": "large e-moto, about 180-220 kg (Tier 3 preset Emoto20kW)"
+}

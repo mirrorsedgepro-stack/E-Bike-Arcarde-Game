@@ -1,0 +1,23 @@
+{
+  "id": "ronny",
+  "title": "Ronny (photogrammetry scan of a light e-moto)",
+  "kind": "scan",
+  "source": "ronny/source/model.zip.d/shareModel.obj",
+  "albedo": "ronny/source/model.zip.d/tex_u1_v1_diffuse.jpg",
+  "comment": "RealityCapture scan: one fused mesh on a patch of ground, unknown scale, bars turned, on its side stand. Scale is set from the wheelbase below (light e-moto class, 19 inch wheels); change it if the real bike is known.",
+  "wheelbase_m": 1.26,
+  "head_angle_deg": 64.0,
+  "fork_offset_m": 0.04,
+  "tyre_half_width_m": 0.05,
+  "wheel_annulus_inner": 0.70,
+  "head_tube_top_m": 0.80,
+  "fork_lower_split_m": 0.30,
+  "swing_pivot_m": [0.40, 0.52],
+  "underside_cut_m": 0.21,
+  "tris": {"Frame": 12500, "Fork": 4000, "ForkLower": 1200, "FrontWheel": 2400, "RearWheel": 2400, "Swingarm": 2500},
+  "lod_ratios": [0.32, 0.08],
+  "texture_size": 2048,
+  "roughness": 0.8,
+  "tintable": false,
+  "mass_class": "light e-moto, about 55-60 kg (Tier 2 preset LightEmoto6kW)"
+}

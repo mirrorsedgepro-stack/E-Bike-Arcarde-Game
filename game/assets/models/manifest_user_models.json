@@ -1,0 +1,12 @@
+{
+  "comment": "User-supplied models. Files are NOT in the repository: build them with scripts/models/process_user_models.sh and copy them in with scripts/models/install_user_models.sh. See docs/USER_MODELS.md.",
+  "licence_status": "UNCONFIRMED - the archives contain no licence terms. The owner must record each model's Sketchfab licence and author here before any build containing them is distributed.",
+  "entries": [
+    {"id": "tokyo", "path": "maps/tokyo/", "source_archive": "tokyo-scene-gameready.zip", "source": "Sketchfab", "author": "UNKNOWN", "licence": "UNCONFIRMED"},
+    {"id": "ronny", "path": "bikes/ronny/", "source_archive": "ronny.zip", "source": "Sketchfab", "author": "UNKNOWN", "licence": "UNCONFIRMED", "note": "photogrammetry scan of a real bike"},
+    {"id": "moto_e", "path": "bikes/moto_e/", "source_archive": "bike-moto-e-randomrepresent.zip", "source": "Sketchfab", "author": "UNKNOWN", "licence": "UNCONFIRMED"},
+    {"id": "sedan_n", "path": "cars/sedan_n/", "source_archive": "hyundai-elantra-n-2026.zip", "source": "Sketchfab", "author": "UNKNOWN", "licence": "UNCONFIRMED", "trademark": "real Hyundai model with badges; use --debadge for anything distributed"},
+    {"id": "suv_fe", "path": "cars/suv_fe/", "source_archive": "hyundai-santa-fe-2026.zip", "source": "Sketchfab", "author": "UNKNOWN", "licence": "UNCONFIRMED", "trademark": "real Hyundai model with badges; use --debadge for anything distributed"},
+    {"id": "ute_cruz", "path": "cars/ute_cruz/", "source_archive": "hyundai-santa-cruz-2024.zip", "source": "Sketchfab", "author": "UNKNOWN", "licence": "UNCONFIRMED", "trademark": "real Hyundai model with badges; use --debadge for anything distributed"}
+  ]
+}
