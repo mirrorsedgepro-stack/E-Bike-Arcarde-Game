@@ -223,6 +223,17 @@ func _physics_process(delta: float) -> void:
 	_run.max_impact = maxf(_run.max_impact, float(t.get("landing_impact", 0.0)))
 	if _args.has("trace") and Engine.get_physics_frames() % 120 == 0:
 		print("  [%6.1f] s %.1f v %.1f xt %+.2f air %d" % [_time, _ai.s, float(t.forward_speed), _ai.cross_track, int(t.airborne)])
+	# --fine=lo:hi  ten lines a second between two distances along the lap
+	if _args.has("fine") and Engine.get_physics_frames() % 12 == 0:
+		var span := String(_args.fine).split(":")
+		if _ai.s >= float(span[0]) and _ai.s <= float(span[1]):
+			var c: Dictionary = _ai.controls
+			print("  [%7.2f] s %.1f v %.1f xt %+.2f lean %+.1f tgt %+.1f lim %.1f slip %+.1f sr %+.2f/%+.2f pitch %+.1f | steer %+.2f thr %.2f fb %.2f rb %.2f fore %+.1f air %d surf %d" % [
+					_time, _ai.s, float(t.forward_speed), _ai.cross_track, rad_to_deg(float(t.lean_angle)), rad_to_deg(float(t.get("lean_target", 0.0))),
+					rad_to_deg(float(t.get("lean_limit", 0.0))), rad_to_deg(float(t.get("slip_angle", 0.0))),
+					float(t.get("front_slip_ratio", 0.0)), float(t.get("rear_slip_ratio", 0.0)), rad_to_deg(float(t.pitch_angle)),
+					float(c.get("steer", 0.0)), float(c.get("throttle", 0.0)), float(c.get("front_brake", 0.0)), float(c.get("rear_brake", 0.0)),
+					float(c.get("body_fore", 0.0)), int(t.airborne), int(t.rear_surface)])
 	var open_done: bool = not _ai.layout.closed and _ai.distance >= _ai.layout.length - 12.0
 	if _run.finished or open_done or _run.crashes > 0 or _time > float(_case.get("timeout", 200.0)):
 		_done = true

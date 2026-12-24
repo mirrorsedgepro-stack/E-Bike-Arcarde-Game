@@ -4,9 +4,10 @@ extends CanvasLayer
 ## screen. Edits InputDeviceManager.bindings live (the InputMap follows at
 ## once) and writes user://input_bindings.json when it closes.
 ##
-## Settings page: steering sensitivity, throttle ramp speed, mouse look
-## sensitivity, invert Y, Pro Mouse-Balance, mouse wheel (off / throttle
-## ceiling / power map).
+## Settings page: controller (stick dead zone, steering sensitivity, steering
+## response curve), keyboard and mouse (steering speed, throttle ramp speed,
+## mouse look sensitivity, invert Y, Pro Mouse-Balance, mouse wheel: off /
+## throttle ceiling / power map), camera (field of view, smoothing, shake).
 ## Remap page: two slots per action. Click a slot, press a key or a mouse
 ## button (Esc cancels, Delete / Backspace clears the slot). A key that is
 ## already used in an overlapping context is refused until the player picks
@@ -196,8 +197,14 @@ func _build_settings() -> Control:
 	var grid := GridContainer.new()
 	grid.columns = 3
 	grid.add_theme_constant_override(&"h_separation", 24)
-	grid.add_theme_constant_override(&"v_separation", 18)
-	_slider(grid, "steer_sensitivity", "Steering sensitivity", 0.5, 2.0, "keyboard steering rise rate")
+	grid.add_theme_constant_override(&"v_separation", 10)
+	grid.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_heading(grid, "Controller")
+	_slider(grid, "pad_deadzone", "Stick dead zone", 0.02, 0.30, "raise it if the bike steers by itself", 0.01)
+	_slider(grid, "pad_steer_sensitivity", "Steering sensitivity", 0.5, 2.0, "above 1: full lock before the end of the stick")
+	_slider(grid, "pad_steer_curve", "Steering response curve", 0.0, 1.0, "0 = linear, 1 = finest around the centre")
+	_heading(grid, "Keyboard and mouse")
+	_slider(grid, "steer_sensitivity", "Keyboard steering speed", 0.5, 2.0, "how fast a held key turns the bars")
 	_slider(grid, "throttle_ramp_scale", "Throttle ramp speed", 0.5, 2.0, "1.0 = 0.18 s Realistic / 0.08 s Arcade")
 	_slider(grid, "look_sensitivity", "Mouse look sensitivity", 0.2, 3.0, "free-look, drone, mouse-balance")
 	_check(grid, "invert_y", "Invert Y", "mouse up looks down / leans back")
@@ -211,6 +218,10 @@ func _build_settings() -> Control:
 	_wheel.item_selected.connect(func(i: int) -> void: bindings.set_setting("wheel_mode", InputBindings.WHEEL_MODES[i]))
 	grid.add_child(_wheel)
 	grid.add_child(_label("keyboard riding only", 16, COL_DIM))
+	_heading(grid, "Camera")
+	_slider(grid, "camera_fov", "Field of view", 55.0, 90.0, "degrees at a standstill; it widens with speed", 1.0)
+	_slider(grid, "camera_smoothing", "Camera smoothing", 0.0, 1.5, "0 = bolted to the bike, 1 = standard")
+	_slider(grid, "camera_shake", "Camera shake", 0.0, 2.0, "landings, kerbs, crashes; 0 = off")
 	var reset := Button.new()
 	reset.text = "Reset settings"
 	reset.custom_minimum_size = Vector2(220, 42)
@@ -219,22 +230,33 @@ func _build_settings() -> Control:
 		bindings.reset_settings()
 		_refresh_all())
 	grid.add_child(reset)
-	return grid
+	var scroll := ScrollContainer.new()
+	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	scroll.follow_focus = true
+	scroll.add_child(grid)
+	return scroll
 
 
-func _slider(grid: GridContainer, key: String, text: String, lo: float, hi: float, hint: String) -> void:
+# A section title across the settings grid.
+func _heading(grid: GridContainer, text: String) -> void:
+	grid.add_child(_label(text.to_upper(), 18, COL_FOCUS))
+	grid.add_child(Control.new())
+	grid.add_child(Control.new())
+
+
+func _slider(grid: GridContainer, key: String, text: String, lo: float, hi: float, hint: String, step := 0.05) -> void:
 	grid.add_child(_label(text, 22, COL_TEXT))
 	var row := HBoxContainer.new()
 	row.add_theme_constant_override(&"separation", 12)
 	var s := HSlider.new()
 	s.min_value = lo
 	s.max_value = hi
-	s.step = 0.05
+	s.step = step
 	s.custom_minimum_size = Vector2(300, 32)
 	var value := _label("", 22, COL_FOCUS)
 	value.custom_minimum_size = Vector2(60, 0)
 	s.value_changed.connect(func(v: float) -> void:
-		value.text = "%.2f" % v
+		value.text = ("%.0f" % v) if step >= 1.0 else ("%.2f" % v)
 		if absf(float(bindings.settings.get(key, 0.0)) - v) > 0.0001:
 			bindings.set_setting(key, v))
 	row.add_child(s)

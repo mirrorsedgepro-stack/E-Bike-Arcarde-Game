@@ -163,8 +163,9 @@ nac_nac, heel_clicker, superman, seat_grab) and five wheelie stances.
 
 `KBVirtualAnalog.step(dt, raw, speed, handling_mode)` → `steer, throttle,
 front_brake, rear_brake, body_x, body_y, crouch`. Only the keyboard path uses it.
-The controller path is the shaping it always had, and the bike is fed by whichever
-device last produced a real event, never the sum. `bike.set_input()` callers (AI,
+The controller path has its own shaping (`PadAnalog`, see "Controller shaping"), and
+the bike is fed by whichever device last produced a real event, never the sum; when the
+device changes, the new one continues from the inputs the bike has (no jump). `bike.set_input()` callers (AI,
 demo reel, tests) and `Input.action_press()` scripts bypass it. Cost: about 5 µs per
 tick (GDScript, measured in `kbm_logic_test`).
 
@@ -173,6 +174,7 @@ All constants are in `KBVirtualAnalog.DEFAULTS` (`filter.tuning` at run time):
 | Key | Default | Meaning |
 |---|---|---|
 | `steer_rise_rate` / `steer_return_rate` / `steer_reverse_rate` | 9 / 14 / 18 1/s | exponential approach while held / released / reversing |
+| `steer_smooth_rate` | 40 1/s | second stage on the steering request: no step in its rate when a key goes down, comes up or is swapped (largest step per tick 0.26 → 0.16; costs 25 ms) |
 | `steer_authority_lo_mps` / `hi_mps` / `steer_min_authority` | 6 / 32 m/s / 0.38 | full lock below 6 m/s, smoothstep down to 38 % at 32 m/s |
 | `throttle_ramp_s` | 0.18 s Realistic, 0.08 s Arcade | 0 → 1, linear |
 | `throttle_release_s` | 0.06 s | |
@@ -189,7 +191,7 @@ All constants are in `KBVirtualAnalog.DEFAULTS` (`filter.tuning` at run time):
 | `skill_stoppie_body` | 0.3 | rider weight this far forward: S is the plain lever again (stoppie) |
 | `body_rate` / `crouch_rate` | 6 1/s | |
 | `mouse_balance_px_full` / `return_rate` | 220 px / 0.35 1/s | Pro Mouse-Balance travel and gentle recentre |
-| `steer_sensitivity`, `throttle_ramp_scale`, `mouse_balance_sens`, `mouse_balance_invert_y` | 1, 1, 1, false | written from the Controls menu |
+| `steer_sensitivity`, `throttle_ramp_scale`, `mouse_balance_sens`, `mouse_balance_invert_y` | 1, 1, 1, false | written from the Controls menu ("Keyboard steering speed", "Throttle ramp speed", ...) |
 
 **Brake skill.** A held brake key is a hand on a lever, not a switch. `RiderInput` passes the
 bike's telemetry to `KBVirtualAnalog.step()` while a brake key is down, and the filter eases the
@@ -213,6 +215,50 @@ the throttle ceiling or a lower power map. With a 45 % ceiling the same launch r
 to 89 km/h without lifting. Wheelies on W + Shift + Space taps are short hops at
 human key speed, with or without the filter. A hard S press does not lift the rear
 on that bike at 50 km/h (about 7° of dive), so there is no stoppie to balance.
+
+## Controller shaping
+
+`PadAnalog.step(dt, {steer, body, throttle, front_brake}, speed)` (`game/input/pad_analog.gd`,
+pure, like the keyboard filter) is what the sticks and triggers go through. Per axis:
+
+1. **Dead zones with rescale.** Inner 0.10 on the sticks (setting), 0.04 on the triggers;
+   outer 0.04 / 0.03, so a worn stick that stops at 0.96 still gives full lock. The
+   output starts from 0 at the edge of the dead zone (no step). Steering is cut on its
+   own axis (a thumb resting forward must not let X noise through); the rider-weight
+   stick is cut radially.
+2. **Response curve.** Steering: `(1 - e) x + e x^3` with `e` = 0.45 (setting). Unlike the
+   old `x^1.6` it has a slope at the centre, so a small correction does something: stick
+   0.25 asks for 0.098 of the steering (0.047 before), 0.5 for 0.30 (0.26), 0.8 for 0.69
+   (0.66). **Speed-sensitive:** `e` rises by 0.25 between 8 and 30 m/s, so stick 0.30 is
+   0.134 at 18 km/h and 0.079 at 120 km/h; full stick is always full lock. Triggers and
+   the weight stick keep their power curves (1.25 throttle, 1.4 brake, 1.3 weight).
+3. **Smoothing.** A one-pole low pass whose cut-off rises with the stick's speed (4.5 Hz
+   at rest + 1.6 Hz per unit of travel per second; 8 Hz + 2 on the triggers): tremor,
+   8-bit steps and the staircase of a stick that is read once per rendered frame are
+   levelled, a flick is not held back. The steering request moves at most 24 per second
+   (0.2 per physics tick).
+
+Measured (`tests/control_feel_test`, which also pins them): largest steering step per
+tick on a flick 0.50 → 0.20 (0.82 → 0.20 when the stick is read at 60 fps); delay added
+at half travel 3.8 ms on a flick, 9 ms on a release, 12.5 ms on a small correction; a
+stick event reaches the bike's input on the next physics tick (8.3 ms) and half lock
+25 ms after a full-stick event; tick-to-tick roughness of a held, noisy stick ×0.19; the
+ring of a sprung stick let go from 0.9 no longer steers the other way (0.031 before, 0);
+a sweep read at 60 fps is 4× less of a staircase than before (2.4× at 144 fps).
+
+Controls menu rows: **Stick dead zone** (0.02–0.30), **Steering sensitivity** (0.5–2.0;
+above 1 full lock comes before the end of the stick), **Steering response curve** (0–1).
+
+Not shaped here: LB (rear brake) keeps its 0.12 s / 0.08 s ramp, A (jump) is a button.
+With RB (stunts) or R3 (look) held the weight stick is cut at once, not eased out, and a
+trick's left-hand variant goes by where the stick is, not by the smoothed request.
+
+`game/tests/control_feel_trace.tscn` is the measuring tool behind these numbers: scripted
+thumbs and fingers as real input events on the testbed, one CSV per scenario (stick,
+shaped input, bike response per tick; camera and the bike's place on screen per frame):
+
+    godot --headless --path game --fixed-fps 120 res://tests/control_feel_trace.tscn -- \
+        --tier=4 --mode=realistic --kmh=40 --out=/tmp/traces [--only=flick,noise] [--view=3]
 
 ## Devices, glyphs, pointer
 
@@ -251,6 +297,20 @@ the right stick (rider weight is cut while R3 is held - the one change on the pa
 
 All riding views get a short shake on hard touchdowns, kerb strikes and crashes and up to 4 deg of
 extra field of view in the air (`ChaseCamera.shake_gain`, `shake_max_deg`, `air_fov`; 0 turns it off).
+
+The chase views hang back by the bike's low-passed velocity times `1 / position_stiffness`
+(0.14 s: 2.8 m at 70 km/h). This is the old lerp-follow in closed form, so the distance
+depends on the speed only: the lerp put the camera 7.04 m from the bike at 30 fps, 7.19 m
+at 60 fps and 7.28 m at 144 fps at 70 km/h and moved it when a frame was late; now it is
+7.34 m at any frame time. The velocity (and, in Helmet view, the rider's head) is taken
+between physics ticks like the bike's transform: in Helmet view at 144 fps the eye point
+shook up to 9 mm against the bars in a hop, now 1.4 mm.
+
+Controls menu rows: **Field of view** (55–90 deg at a standstill, default 66; it still
+widens by 24 deg up to 137 km/h), **Camera smoothing** (0 = bolted to the bike, 1 =
+standard, up to 1.5; scales the hang-back and how softly the view comes round to a new
+heading), **Camera shake** (0–2, 0 = off, also the air FOV kick). They are stored with the
+other control settings (`camera_fov`, `camera_smoothing`, `camera_shake`).
 
 Drone camera (P): free flight, no collision. Offline it pauses the scene tree;
 online nothing pauses and the rider's inputs are zeroed instead.
@@ -303,4 +363,9 @@ while you are online and come back offline. A server can switch the builder off
   bindings file, pointer stack, cameras, builder, glyphs.
 * `godot --headless --path game --fixed-fps 120 res://tests/kbm_ride_test.tscn` -
   raw binary keys vs the real key-event pipeline on the bike.
+* `godot --headless --path game --fixed-fps 120 res://tests/control_feel_test.tscn` -
+  smoothness of the path from the hands to the bike and of the camera: stick curve
+  (monotonic, no step at the dead zone, symmetric), bounded steering step, smoothing
+  delay, noise, snap-back, 60 / 120 / 144 Hz reads, event-to-input latency on the real
+  pipeline, camera distance against frame time, the settings.
 * `game/tests/kbm_shots.sh` - rendered screenshots into `build/kbm_shots/`.

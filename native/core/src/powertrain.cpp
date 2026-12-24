@@ -39,6 +39,12 @@ double thermal_derate(const PowertrainSpec& s, const PowertrainState& st) {
 PowertrainOut powertrain_eval(const PowertrainSpec& s, const PowertrainState& st,
                               double throttle, PowerMap map, int regen_level,
                               double wheel_spin, double wheel_radius, double regen_scale) {
+    return powertrain_eval_params(s, st, throttle, power_map_params(map), regen_level, wheel_spin, wheel_radius, regen_scale);
+}
+
+PowertrainOut powertrain_eval_params(const PowertrainSpec& s, const PowertrainState& st,
+                                     double throttle, const PowerMapParams& mp, int regen_level,
+                                     double wheel_spin, double wheel_radius, double regen_scale) {
     PowertrainOut o;
     const double kt = motor_kt(s);
     const double g = s.gear_ratio;
@@ -47,7 +53,6 @@ PowertrainOut powertrain_eval(const PowertrainSpec& s, const PowertrainState& st
     const double E = kt * wm;                       // back-EMF, signed
     const double voc = pack_open_circuit_voltage(s, st.soc);
     const double V = st.v_batt > 1.0 ? st.v_batt : voc;
-    const PowerMapParams mp = power_map_params(map);
     const double derate = thermal_derate(s, st);
     o.derate = derate;
     o.voltage = V;
@@ -56,6 +61,15 @@ PowertrainOut powertrain_eval(const PowertrainSpec& s, const PowertrainState& st
 
     double I = 0;          // phase current, + = motoring
     double dI_dE = 0;
+    {
+        // the throttle opening past which the power / voltage limit, not the
+        // twist grip, sets the torque (1 = the whole travel is live)
+        const double i_max = s.phase_amps_max * mp.phase_frac * derate;
+        const double i_lim = std::min((V - E) / R, (-E + std::sqrt(E * E + 4.0 * R * V * s.battery_amps_max * mp.power_frac * derate)) / (2.0 * R));
+        o.torque_full_scale = kt * i_max * g * s.efficiency;
+        o.sat_throttle = i_max > 1e-6 && i_lim < i_max
+                       ? 0.02 + 0.98 * std::pow(clampd(i_lim / i_max, 0.0, 1.0), 1.0 / std::max(mp.curve, 0.1)) : 1.0;
+    }
     if (throttle > 0.02 && st.soc > 0.0) {
         const double thr = std::pow((throttle - 0.02) / 0.98, mp.curve);
         const double i_cmd = thr * s.phase_amps_max * mp.phase_frac * derate;

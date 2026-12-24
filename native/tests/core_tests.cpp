@@ -1138,7 +1138,11 @@ void test_brake_stability() {
                         b.max_drift / kDeg, b.max_yaw, b.front_min_slip, crash_name(b.why));
             CHECK(!b.crashed && b.stopped, "reported case crashed (%s at %.0f km/h) or did not stop", crash_name(b.why), kmh(b.v_crash));
             CHECK(b.rear_locked_s > 0.5, "the rear should still unload and lock here (%.2f s)", b.rear_locked_s);
-            CHECK(b.max_lean < 15 * kDeg && b.max_drift < 15 * kDeg, "lean %.1f / drift %.1f deg", b.max_lean / kDeg, b.max_drift / kDeg);
+            // (drift limit 25 deg, was 15: the bike now answers the 0.3 s stick tap
+            // at 70 km/h - 6 deg of lean instead of 3 - and with the rear wheel
+            // locked the tail wags that much wider in the last metres, below
+            // 10 km/h. The splits table below is the same or calmer than before.)
+            CHECK(b.max_lean < 15 * kDeg && b.max_drift < 25 * kDeg, "lean %.1f / drift %.1f deg", b.max_lean / kDeg, b.max_drift / kDeg);
             CHECK(b.front_min_slip > -0.5, "front wheel locked (slip %.2f)", b.front_min_slip);
         }
     }
@@ -1558,7 +1562,10 @@ void test_regen_thermal() {
             bool measured = false, was_rear = true, flown = false;
             while (r.t < 9) {
                 const BikeTelemetry& t0 = r.sim.telemetry();
-                in.throttle = (r.dist() > 29.0) ? 0.0 : cruise_throttle(t0, v);      // roll off before the lip, stay closed
+                // roll off before the lip, stay closed (1.5 m earlier than before: regen
+                // now ramps in over 0.15 s after the throttle closes, and this
+                // scenario wants it fully in on the take-off as it always was)
+                in.throttle = (r.dist() > 27.5) ? 0.0 : cruise_throttle(t0, v);
                 const BikeTelemetry& t = r.step(in);
                 if (t.airborne) {
                     flown = true;
@@ -2260,7 +2267,11 @@ void test_lift() {
     std::printf("\n[v] front wheel up on every tier: weight back + throttle (Full map on tier 1, Street on the others)\n");
     for (int tier = 0; tier < 4; ++tier) {
         const PowerMap map = tier == 0 ? PowerMap::Full : PowerMap::Street;
-        const double kmh = 13;
+        // (12 km/h, was 13: the tier 2 bike on its Street map power-wheelies
+        // up to about 12.5 km/h, before and after the control-feel changes;
+        // at 13 this run sat on that edge, where a 4 ms difference in how the
+        // cruise throttle closes decided between 45 and 17 deg.)
+        const double kmh = 12;
         const LiftResult r = run_lift(tier, false, map, kmh, -1, 1, 3.0), a = run_lift(tier, true, map, kmh, -1, 1, 3.0);
         const LiftResult n = run_lift(tier, false, map, kmh, 0, 1, 3.0);
         std::printf("    tier %d from %.0f km/h  Realistic: peak %.0f deg, front up %.2f s, end %.0f deg%s   neutral weight: peak %.0f deg   Arcade: peak %.0f deg, front up %.2f s, end %.0f deg%s\n",
@@ -2393,6 +2404,324 @@ void test_key_steer() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// [x] control feel: what a smooth hand on the stick, throttle and levers gets
+// back. Arcade and Realistic are the two presets of game/settings/
+// handling_mode.gd.
+BikeSpec feel_spec(int tier, bool arcade) {
+    BikeSpec s = make_preset(kTier[tier]);
+    if (arcade) {
+        AssistSpec& a = s.assist;
+        a.balance = 1.6; a.low_speed_stability = 2.0; a.max_lean_deg = 42; a.wheelie_assist = 1; a.air_control = 1.8;
+        a.grip_lean_margin = 0.72; a.wheelie_control = 1; a.air_stability = 1; a.air_spin = 1; a.hop_assist = 1; a.manual_assist = 1;
+    }
+    return s;
+}
+// raised-cosine move from a to b starting at t0 over T (how a thumb moves a stick)
+double feel_move(double t, double t0, double T, double a, double b) {
+    if (t <= t0) return a;
+    if (t >= t0 + T) return b;
+    return a + (b - a) * 0.5 * (1.0 - std::cos(kPi * (t - t0) / T));
+}
+void feel_settle(Rig& r, double v, double secs = 2.5) {
+    BikeInput in;
+    for (int i = 0; i < (int)(secs / DT); ++i) { in.throttle = cruise_throttle(r.sim.telemetry(), v); r.step(in); }
+    r.t = 0;
+}
+
+void test_control_feel() {
+    std::printf("\n[x] control feel: smooth inputs in, smooth bike out (Realistic / Arcade presets)\n");
+    const char* mode_name[2] = {"Realistic", "Arcade"};
+
+    // --- 1. stick step (0.1 s thumb move), held 4 s: rise, overshoot, settling, no hunting
+    std::printf("    stick step, lean response:  t63 / t90 (s), overshoot, wander of the settled lean, front-limit easing\n");
+    for (int tier : {0, 1, 3}) for (int mode = 0; mode < 2; ++mode) for (double kmh : {25.0, 45.0, 70.0}) for (double amp : {0.5, 1.0}) {
+        if (tier == 0 && kmh > 50) continue;
+        Rig r(feel_spec(tier, mode == 1));
+        const double v = kmh / 3.6;
+        r.place(v);
+        feel_settle(r, v);
+        BikeInput in;
+        std::vector<double> lean;
+        double ease_min = 1, lim = 0;
+        bool crashed = false;
+        for (int i = 0; i < (int)(4.25 / DT); ++i) {
+            in.steer = feel_move(i * DT, 0.25, 0.10, 0, amp);
+            in.throttle = cruise_throttle(r.sim.telemetry(), v);
+            const BikeTelemetry& t = r.step(in);
+            lean.push_back(t.lean_angle);
+            ease_min = std::fmin(ease_min, t.lean_ease);
+            lim = t.lean_limit;
+            crashed |= t.crashed;
+        }
+        const int n = (int)lean.size(), i0 = (int)(0.25 / DT);
+        double fin = 0;
+        for (int i = n - 120; i < n; ++i) fin += lean[i] / 120;
+        double pk = 0, lo = 1e9, hi = -1e9, t63 = -1, t90 = -1;
+        for (int i = i0; i < n; ++i) {
+            pk = std::fmax(pk, lean[i]);
+            if (t63 < 0 && lean[i] >= 0.63 * fin) t63 = (i - i0) * DT;
+            if (t90 < 0 && lean[i] >= 0.90 * fin) t90 = (i - i0) * DT;
+            if (i >= n - 360) { lo = std::fmin(lo, lean[i]); hi = std::fmax(hi, lean[i]); }
+        }
+        const double over = (pk - fin) / std::fmax(fin, 1e-6);
+        std::printf("      tier %d %-9s %2.0f km/h stick %.1f: lean %4.1f deg, %.2f / %.2f s, over %4.1f %%, wander %.2f deg, ease %.2f\n",
+                    tier + 1, mode_name[mode], kmh, amp, fin / kDeg, t63, t90, over * 100, (hi - lo) / kDeg, ease_min);
+        CHECK(!crashed, "tier %d %s %.0f km/h stick %.1f: crashed", tier + 1, mode_name[mode], kmh, amp);
+        // the bike answers: most of the lean a full stick asks for, in well under a second at town speed
+        CHECK(fin > 0.85 * amp * lim, "tier %d %s %.0f km/h stick %.1f: settled at %.1f deg of the %.1f asked", tier + 1, mode_name[mode], kmh, amp, fin / kDeg, amp * lim / kDeg);
+        CHECK(t63 > 0.25 && t63 < (kmh > 50 ? 0.95 : 0.75), "tier %d %s %.0f km/h stick %.1f: t63 %.2f s", tier + 1, mode_name[mode], kmh, amp, t63);
+        CHECK(t90 > 0 && t90 < (kmh > 50 ? 1.45 : 1.10), "tier %d %s %.0f km/h stick %.1f: t90 %.2f s", tier + 1, mode_name[mode], kmh, amp, t90);
+        // ... without leaning past what was asked and creeping back (was 25-60 %)
+        CHECK(over < (mode == 1 ? 0.10 : 0.15), "tier %d %s %.0f km/h stick %.1f: overshoot %.1f %%", tier + 1, mode_name[mode], kmh, amp, over * 100);
+        // ... and a held stick is a held lean: no limit cycle, no hunting of the front-tyre easing on dry asphalt
+        // (a slow +-1.3 deg settling wave is left at 70 km/h full stick: the trim taking up the last 2 deg)
+        CHECK(hi - lo < 3.0 * kDeg, "tier %d %s %.0f km/h stick %.1f: the settled lean wanders %.2f deg", tier + 1, mode_name[mode], kmh, amp, (hi - lo) / kDeg);
+        CHECK(ease_min > 0.85, "tier %d %s %.0f km/h stick %.1f: front-limit easing dropped to %.2f on dry asphalt", tier + 1, mode_name[mode], kmh, amp, ease_min);
+    }
+
+    // --- 2. release to centre from full stick: back upright without swinging through
+    for (int tier : {1, 3}) for (int mode = 0; mode < 2; ++mode) for (double kmh : {25.0, 70.0}) {
+        Rig r(feel_spec(tier, mode == 1));
+        const double v = kmh / 3.6;
+        r.place(v);
+        feel_settle(r, v);
+        BikeInput in;
+        double lean0 = 0, through = 0, t10 = -1, end_pp = 0;
+        for (int i = 0; i < (int)(7.0 / DT); ++i) {
+            const double t = i * DT;
+            in.steer = t < 3.0 ? feel_move(t, 0.25, 0.10, 0, 1.0) : feel_move(t, 3.0, 0.10, 1.0, 0);
+            in.throttle = cruise_throttle(r.sim.telemetry(), v);
+            const BikeTelemetry& tt = r.step(in);
+            if (t < 3.0) lean0 = tt.lean_angle;
+            else {
+                through = std::fmax(through, -tt.lean_angle);
+                if (t10 < 0 && tt.lean_angle < 0.1 * lean0) t10 = t - 3.0;
+                if (t > 6.0) end_pp = std::fmax(end_pp, std::fabs(tt.lean_angle));
+            }
+        }
+        std::printf("    release from full stick, tier %d %-9s %2.0f km/h: from %.1f deg, within 10 %% after %.2f s, swings %.2f deg through, %.2f deg left after 3 s\n",
+                    tier + 1, mode_name[mode], kmh, lean0 / kDeg, t10, through / kDeg, end_pp / kDeg);
+        CHECK(t10 > 0 && t10 < 1.9, "tier %d %s %.0f km/h: %.2f s to come back upright", tier + 1, mode_name[mode], kmh, t10);
+        CHECK(through < 0.10 * lean0, "tier %d %s %.0f km/h: swung %.1f deg through upright (was 8-21 %% of the lean)", tier + 1, mode_name[mode], kmh, through / kDeg);
+        CHECK(end_pp < 1.5 * kDeg, "tier %d %s %.0f km/h: still %.2f deg off upright 3 s after the release", tier + 1, mode_name[mode], kmh, end_pp / kDeg);
+    }
+
+    // --- 3. walking pace to 18 km/h with half stick held: turns the way asked, tighter the slower
+    for (int tier : {0, 1, 3}) for (int mode = 0; mode < 2; ++mode) {
+        std::printf("    half stick, tier %d %-9s turn radius (m):", tier + 1, mode_name[mode]);
+        double r_prev = 0;
+        bool ok_sign = true, ok_mono = true, ok_crash = true;
+        for (double v : {1.0, 1.6, 2.0, 2.4, 2.8, 3.2, 3.6, 4.2, 5.0}) {
+            Rig r(feel_spec(tier, mode == 1));
+            r.place(v);
+            feel_settle(r, v, 3.0);
+            BikeInput in;
+            double yaw = 0, lean = 0, spd = 0;
+            int n = 0;
+            for (int i = 0; i < (int)(5.0 / DT); ++i) {
+                in.steer = feel_move(i * DT, 0.25, 0.10, 0, 0.5);
+                in.throttle = cruise_throttle(r.sim.telemetry(), v);
+                const BikeTelemetry& t = r.step(in);
+                if (i * DT > 4.0) { yaw += t.yaw_rate; lean += t.lean_angle; spd += t.forward_speed; ++n; }
+                if (t.crashed) ok_crash = false;
+            }
+            yaw /= n; lean /= n; spd /= n;
+            const double rad = spd / (std::fabs(yaw) > 1e-4 ? yaw : 1e-4);
+            std::printf(" %.1f", rad);
+            // (+steer = right; a right turn is +lean and a positive yaw_rate in the telemetry)
+            if (!(yaw > 0.05 && lean > -0.5 * kDeg)) ok_sign = false;
+            if (r_prev > 0 && rad < 0.85 * r_prev) ok_mono = false;
+            r_prev = rad;
+        }
+        std::printf("  at 1.0 .. 5.0 m/s\n");
+        CHECK(ok_crash, "tier %d %s: crashed holding half stick at low speed", tier + 1, mode_name[mode]);
+        CHECK(ok_sign, "tier %d %s: half stick at low speed turned the wrong way or not at all (was the case at 9-11 km/h)", tier + 1, mode_name[mode]);
+        CHECK(ok_mono, "tier %d %s: turn radius does not grow smoothly with speed", tier + 1, mode_name[mode]);
+    }
+
+    // --- 4. the lean target is a smooth function of a smooth stick, through every hand-over
+    // (ground / wheelie / flight / surface change / slow to a stop): bounded rate and bounded
+    // rate change per tick. A jump in it is a jerk at the bars.
+    {
+        struct Scen { const char* name; int kind; };
+        const Scen scen[] = {{"sine sweep 0.2-3 Hz", 0}, {"surface strips (wet, gravel) at half stick", 1}, {"kicker with half stick held", 2},
+                             {"slow to a stop and away with half stick", 3}, {"hop in a corner", 4}, {"throttle on / lift in a corner", 5}};
+        for (const Scen& sc : scen) for (int mode = 0; mode < 2; ++mode) {
+            double worst_rate = 0, worst_step = 0, worst_lean_acc = 0;
+            bool crashed = false;
+            for (int tier : {1, 3}) {
+                Rig r(feel_spec(tier, mode == 1));
+                const double v = (sc.kind == 3 ? 20.0 : 40.0) / 3.6;
+                if (sc.kind == 1) r.g.strips = {{60, 75, Surface::WetAsphalt}, {90, 105, Surface::Gravel}};
+                if (sc.kind == 2) { r.g.ramp_s0 = 60; r.g.ramp_len = 3.0; r.g.ramp_slope = 0.22; }
+                r.place(v);
+                feel_settle(r, v);
+                BikeInput in;
+                double tgt_prev = 0, rate_prev = 0, lr_prev = 0, lean_prev = 0, phase = 0;
+                const double dur = sc.kind == 0 ? 12.0 : 8.0;
+                for (int i = 0; i < (int)(dur / DT); ++i) {
+                    const double t = i * DT;
+                    const BikeTelemetry& t0 = r.sim.telemetry();
+                    in.throttle = cruise_throttle(t0, v);
+                    switch (sc.kind) {
+                    case 0: { const double f = 0.2 * std::pow(15.0, t / dur); phase += 2 * kPi * f * DT; in.steer = 0.5 * std::sin(phase) * std::fmin(1.0, t / 0.5); break; }
+                    case 1: case 2: in.steer = feel_move(t, 0.25, 0.3, 0, sc.kind == 2 ? 0.3 : 0.5); break;
+                    case 3:
+                        in.steer = feel_move(t, 0.25, 0.3, 0, 0.5);
+                        if (t > 1.5 && t < 5.0) { in.throttle = 0; in.front_brake = feel_move(t, 1.5, 0.4, 0, 0.35); in.rear_brake = 0.5 * in.front_brake; }
+                        else { in.front_brake = in.rear_brake = 0; if (t >= 5.0) in.throttle = feel_move(t, 5.0, 0.5, 0, 0.5); }
+                        break;
+                    case 4: in.steer = feel_move(t, 0.25, 0.3, 0, 0.5); in.crouch = t < 2.5 ? feel_move(t, 2.0, 0.15, 0, 1) : feel_move(t, 2.5, 0.05, 1, 0); break;
+                    case 5:
+                        in.steer = feel_move(t, 0.25, 0.3, 0, 0.5);
+                        if (t > 2.0 && t < 3.5) in.throttle = feel_move(t, 2.0, 0.15, in.throttle, 1.0);
+                        else if (t >= 3.5 && t < 5.0) in.throttle = feel_move(t, 3.5, 0.10, 1.0, 0.0);
+                        break;
+                    }
+                    const BikeTelemetry& tt = r.step(in);
+                    const double rate = (tt.lean_target - tgt_prev) / DT, lr = (tt.lean_angle - lean_prev) / DT;
+                    if (i > 2) {
+                        worst_rate = std::fmax(worst_rate, std::fabs(rate));
+                        worst_step = std::fmax(worst_step, std::fabs(rate - rate_prev));
+                        if (!tt.airborne) worst_lean_acc = std::fmax(worst_lean_acc, std::fabs(lr - lr_prev) / DT);
+                    }
+                    tgt_prev = tt.lean_target; rate_prev = rate; lr_prev = lr; lean_prev = tt.lean_angle;
+                    crashed |= tt.crashed;
+                }
+            }
+            std::printf("    %-44s %-9s lean target rate up to %.2f rad/s, rate step %.3f rad/s per tick, roll accel up to %.0f rad/s2\n",
+                        sc.name, mode_name[mode], worst_rate, worst_step, worst_lean_acc);
+            CHECK(!crashed, "%s, %s: crashed", sc.name, mode_name[mode]);
+            // a target that jumped by 0.6 deg in a tick would show as 2.6 rad/s here (the follower's slew is 2.2);
+            // its rate turns round through a 20 ms lag (a fifth of the change per tick at most)
+            CHECK(worst_rate < 2.6, "%s, %s: lean target moved at %.2f rad/s", sc.name, mode_name[mode], worst_rate);
+            CHECK(worst_step < 0.60, "%s, %s: lean target rate jumped %.3f rad/s in one tick", sc.name, mode_name[mode], worst_step);
+            // and the bike itself rolls smoothly: wheels on the ground throughout / through a take-off and landing
+            CHECK(worst_lean_acc < (sc.kind == 2 || sc.kind == 4 ? 150.0 : 30.0), "%s, %s: roll acceleration %.0f rad/s2", sc.name, mode_name[mode], worst_lean_acc);
+        }
+    }
+
+    // --- 5. bumpless hand-back after a wheelie with the stick held: the target starts from the
+    // lean the bike has when the front wheel comes down (was 20 deg away from it)
+    for (int tier : {1, 3}) {
+        Rig r(feel_spec(tier, true));
+        const double v = 30 / 3.6;
+        r.place(v);
+        feel_settle(r, v);
+        BikeInput in;
+        in.power_map = PowerMap::Full;
+        double gap_td = -1, pitch_pk = 0;
+        bool was_front = true, lifted = false, crashed = false;
+        for (int i = 0; i < (int)(8.0 / DT); ++i) {
+            const double t = i * DT;
+            in.steer = feel_move(t, 1.5, 0.3, 0, 0.6);
+            in.body_fore = t < 4.0 ? feel_move(t, 0.3, 0.15, 0, -1) : feel_move(t, 4.0, 0.2, -1, 0);
+            in.throttle = t < 4.0 ? feel_move(t, 0.35, 0.12, cruise_throttle(r.sim.telemetry(), v), 0.85) : feel_move(t, 4.0, 0.25, 0.85, 0.1);
+            const BikeTelemetry& tt = r.step(in);
+            pitch_pk = std::fmax(pitch_pk, tt.pitch_angle);
+            if (!tt.wheel[0].grounded && tt.pitch_angle > 15 * kDeg) lifted = true;
+            if (lifted && tt.wheel[0].grounded && !was_front && gap_td < 0 && t > 4.0) gap_td = std::fabs(tt.lean_target - tt.lean_angle);
+            was_front = tt.wheel[0].grounded;
+            crashed |= tt.crashed;
+        }
+        std::printf("    wheelie with 0.6 stick held, tier %d Arcade: front up to %.0f deg, lean target %.1f deg from the bike's lean at touchdown\n",
+                    tier + 1, pitch_pk / kDeg, gap_td / kDeg);
+        CHECK(!crashed && lifted && gap_td >= 0, "tier %d: no clean wheelie and touchdown (peak %.0f deg)", tier + 1, pitch_pk / kDeg);
+        CHECK(gap_td < 6 * kDeg, "tier %d: lean target %.1f deg away from the bike at front touchdown", tier + 1, gap_td / kDeg);
+    }
+
+    // --- 6. drive torque is continuous for a smooth wrist and through a map change
+    for (int tier : {1, 3}) {
+        Rig r(feel_spec(tier, false));
+        const double v = 40 / 3.6;
+        r.place(v);
+        feel_settle(r, v);
+        BikeInput in;
+        in.regen_level = 2;
+        in.power_map = PowerMap::Eco;
+        r.sim.set_state_of_charge(0.80);          // (a full pack takes no regen)
+        double tq_prev = r.sim.telemetry().wheel_torque, step_lift = 0, step_regen = 0, step_map = 0, tq_pk = 1, regen_pk = 0, slip_pk = 0, thr0 = 0;
+        for (int i = 0; i < (int)(9.0 / DT); ++i) {
+            const double t = i * DT;
+            if (t < 0.5) thr0 = in.throttle = cruise_throttle(r.sim.telemetry(), v);
+            else if (t < 3.0) in.throttle = t < 1.5 ? feel_move(t, 0.5, 0.15, thr0, 0.8) : feel_move(t, 1.5, 0.15, 0.8, 0.0);   // roll on, lift into regen
+            else {
+                in.throttle = feel_move(t, 3.0, 0.3, 0.0, 0.4);
+                in.power_map = t < 5.0 ? PowerMap::Eco : (t < 6.5 ? PowerMap::Race : (t < 8.0 ? PowerMap::Street : PowerMap::Full));
+            }
+            const BikeTelemetry& tt = r.step(in);
+            const double d = std::fabs(tt.wheel_torque - tq_prev);
+            // (the drive torque is still on its way out for a moment after
+            // the grip is shut: that part belongs to the lift, not to regen)
+            const bool driving = in.throttle > 0.02 || tq_prev > 0;
+            tq_prev = tt.wheel_torque;
+            tq_pk = std::fmax(tq_pk, std::fabs(tt.wheel_torque));
+            if (t < 3.0) {
+                if (driving) step_lift = std::fmax(step_lift, d);
+                else { step_regen = std::fmax(step_regen, d); regen_pk = std::fmax(regen_pk, -tt.wheel_torque); slip_pk = std::fmax(slip_pk, -tt.wheel[1].slip_ratio); }
+            } else if (t > 4.5 && !tt.crashed && tt.wheel[0].grounded) step_map = std::fmax(step_map, d);
+        }
+        std::printf("    tier %d wheel torque (peak %.0f N m): largest change in one tick %.1f N m rolling on and off (0.15 s wrist), %.1f N m as regen comes in (to %.0f N m), %.1f N m across Eco > Race > Street > Full\n",
+                    tier + 1, tq_pk, step_lift, step_regen, regen_pk, step_map);
+        CHECK(step_lift < 0.10 * tq_pk, "tier %d: torque stepped %.1f N m in a tick with a smooth wrist", tier + 1, step_lift);
+        CHECK(regen_pk > 5.0 && step_regen < 0.05 * regen_pk, "tier %d: regen came in %.1f N m in one tick (of %.0f N m)", tier + 1, step_regen, regen_pk);
+        // (regen 2 skidded the big bike's rear wheel at 80 % slip on every lift)
+        CHECK(slip_pk < 0.30, "tier %d: regen slid the rear tyre to %.0f %% slip on a throttle lift", tier + 1, slip_pk * 100);
+        CHECK(step_map < 0.04 * tq_pk, "tier %d: torque stepped %.1f N m in a tick on a power-map change", tier + 1, step_map);
+    }
+
+    // --- 6b. a key or a trigger let go and pressed again (the throttle as a
+    // step): the controller slews the torque, also where the power limit
+    // flattens the top of the grip travel, and the regen leaves under the
+    // opening throttle instead of at a stroke
+    for (int tier : {1, 3}) {
+        Rig r(feel_spec(tier, false));
+        const double v = 60 / 3.6;
+        r.place(v);
+        feel_settle(r, v);
+        BikeInput in;
+        in.regen_level = 2;
+        r.sim.set_state_of_charge(0.80);
+        double tq_prev = r.sim.telemetry().wheel_torque, step_pk = 0, tq_pk = 1, ax_prev = 0, jerk_pk = 0, v_prev = r.sim.telemetry().forward_speed;
+        for (int i = 0; i < (int)(3.0 / DT); ++i) {
+            const double t = i * DT;
+            in.throttle = (t >= 0.2 && t < 1.0) || t >= 2.0 ? 1.0 : 0.0;       // on, off (regen comes in), on again
+            const BikeTelemetry& tt = r.step(in);
+            if (t > 0.1) step_pk = std::fmax(step_pk, std::fabs(tt.wheel_torque - tq_prev));
+            tq_prev = tt.wheel_torque;
+            tq_pk = std::fmax(tq_pk, std::fabs(tt.wheel_torque));
+            if (i % 4 == 3) {                                                  // jerk over 1/60 s
+                const double ax = (tt.forward_speed - v_prev) / (4 * DT);
+                if (t > 0.1) jerk_pk = std::fmax(jerk_pk, std::fabs(ax - ax_prev) / (4 * DT));
+                ax_prev = ax; v_prev = tt.forward_speed;
+            }
+        }
+        std::printf("    tier %d, 60 km/h, throttle as a 0/1 step with regen 2: torque (peak %.0f N m) moves %.1f N m a tick at most, jerk %.0f m/s3\n", tier + 1, tq_pk, step_pk, jerk_pk);
+        // (410 m/s3 on tier 4 and 100 on tier 2 before the controller slewed
+        // its torque; the small bikes are left direct)
+        CHECK(jerk_pk < 160, "tier %d: a stepped throttle jerked the bike at %.0f m/s3", tier + 1, jerk_pk);
+    }
+
+    // --- 7. rear brake to a stop: the tyre does not shove the bike back out of the stop
+    for (int tier : {1, 3}) {
+        Rig r(feel_spec(tier, false));
+        r.place(4.0);
+        feel_settle(r, 4.0, 1.0);
+        BikeInput in;
+        double s_max = 0, back = 0, v_min = 0;
+        for (int i = 0; i < (int)(4.0 / DT); ++i) {
+            in.rear_brake = 0.6 * std::fmin(1.0, i * DT / 0.4);
+            const BikeTelemetry& tt = r.step(in);
+            s_max = std::fmax(s_max, r.dist());
+            back = std::fmax(back, s_max - r.dist());
+            v_min = std::fmin(v_min, tt.forward_speed);
+        }
+        std::printf("    rear brake to a stop, tier %d: rocks back %.1f cm at up to %.2f m/s (fork rebound; was 12 cm at 0.5 m/s with a 270 m/s3 jolt)\n", tier + 1, back * 100, -v_min);
+        CHECK(back < 0.08 && v_min > -0.30, "tier %d: pushed back %.1f cm at %.2f m/s after a rear-brake stop", tier + 1, back * 100, -v_min);
+    }
+}
+
 struct TestEntry { char id; void (*fn)(); };
 const TestEntry kTests[] = {{'a', test_rest}, {'b', test_accel}, {'c', test_corner}, {'d', test_slalom},
                             {'e', test_brake}, {'f', test_wheelie}, {'g', test_surfaces}, {'h', test_unsprung},
@@ -2400,7 +2729,7 @@ const TestEntry kTests[] = {{'a', test_rest}, {'b', test_accel}, {'c', test_corn
                             {'l', test_misc}, {'m', test_brake_stability}, {'n', test_flight_and_tricks},
                             {'o', test_leg_out}, {'p', test_regen_thermal},
                             {'q', test_air_control}, {'r', test_launch_control}, {'s', test_kerb}, {'t', test_force_crash},
-                            {'u', test_hop}, {'v', test_lift}, {'w', test_key_steer}};
+                            {'u', test_hop}, {'v', test_lift}, {'w', test_key_steer}, {'x', test_control_feel}};
 
 }  // namespace
 

@@ -25,7 +25,10 @@ extends Node
 ## pressing the modifier does not start a trick). Everything is duck-typed:
 ## with no rider rig in the scene the trick layer does nothing.
 ##
-## Sticks: radial deadzone, then a power curve (finer control around centre).
+## Sticks and triggers go through PadAnalog (input/pad_analog.gd: dead zones
+## with rescale, response curve, speed-sensitive steering, a short adaptive
+## low pass); its tuning is `pad.tuning`, the Controls menu writes the stick
+## dead zone, steering sensitivity and steering curve into it.
 ## Keyboard + mouse: every riding key goes through KBVirtualAnalog
 ## (input/kb_virtual_analog.gd: speed-sensitive steering, throttle ramp per
 ## handling mode, tap / hold rear brake, modulated front brake, key or
@@ -47,13 +50,6 @@ extends Node
 @export var enabled := true
 
 @export_group("Controller")
-@export_range(0.0, 0.5, 0.01) var stick_deadzone := 0.12
-@export_range(0.0, 0.3, 0.01) var trigger_deadzone := 0.04
-## Exponent applied to stick deflection after the deadzone (1 = linear).
-@export_range(1.0, 3.0, 0.05) var steer_curve := 1.6
-@export_range(1.0, 3.0, 0.05) var body_curve := 1.3
-@export_range(1.0, 3.0, 0.05) var throttle_curve := 1.25
-@export_range(1.0, 3.0, 0.05) var brake_curve := 1.4
 ## L1 / LB is a digital button: ramp it so the rear brake is not an on/off switch.
 @export var rear_brake_attack_s := 0.12
 @export var rear_brake_release_s := 0.08
@@ -119,10 +115,14 @@ var _leg_out_sent := 0.0
 
 ## The virtual analog filter the keyboard path runs through.
 var filter := KBVirtualAnalog.new()
+## The shaping the controller path runs through.
+var pad := PadAnalog.new()
 
 var _bike: EBikeBody3D
 var _keyboard := false
+var _was_keyboard := false
 var _raw := {}
+var _pad_in := {}
 var _mode := HandlingMode.REALISTIC
 var _mode_poll := 0
 var _was_enabled := true
@@ -134,6 +134,7 @@ var _knee_tap_t := -10.0
 var _clock := 0.0
 var _capture_id := 0
 var _steer := 0.0
+var _stick_steer := 0.0        # where the stick is (before smoothing): picks a trick's left-hand variant
 var _throttle := 0.0
 var _front_brake := 0.0
 var _rear_brake := 0.0
@@ -175,6 +176,9 @@ func _sync_settings() -> void:
 	filter.tuning["throttle_ramp_scale"] = float(InputHub.setting("throttle_ramp_scale"))
 	filter.tuning["mouse_balance_invert_y"] = bool(InputHub.setting("invert_y"))
 	filter.tuning["mouse_balance_sens"] = float(InputHub.setting("look_sensitivity"))
+	pad.tuning["stick_deadzone"] = float(InputHub.setting("pad_deadzone"))
+	pad.tuning["steer_sensitivity"] = float(InputHub.setting("pad_steer_sensitivity"))
+	pad.tuning["steer_expo"] = float(InputHub.setting("pad_steer_curve"))
 	if str(InputHub.setting("wheel_mode")) != "ceiling" and filter.throttle_ceiling != 1.0:
 		filter.set_ceiling(1.0)
 		throttle_ceiling_changed.emit(1.0)
@@ -249,7 +253,9 @@ func _physics_process(delta: float) -> void:
 			# Hands off: do not leave the last throttle / steer on the bike.
 			_was_enabled = false
 			filter.reset()
+			pad.reset()
 			_steer = 0.0
+			_stick_steer = 0.0
 			_throttle = 0.0
 			_front_brake = 0.0
 			_rear_brake = 0.0
@@ -261,10 +267,18 @@ func _physics_process(delta: float) -> void:
 	_clock += delta
 
 	stunt_modifier = Input.is_action_pressed(&"stunt_modifier")
+	if _keyboard != _was_keyboard:
+		# The other device takes over from where the bike's inputs are, not from zero.
+		_was_keyboard = _keyboard
+		if _keyboard:
+			filter.seed(_steer, _throttle)
+		else:
+			pad.seed(_steer, _throttle, _front_brake, _body)
+	var speed := absf(_bike.linear_velocity.dot(-_bike.global_transform.basis.z)) if _bike.is_inside_tree() else 0.0
 	if _keyboard:
-		_sample_keyboard(delta)
+		_sample_keyboard(delta, speed)
 	else:
-		_sample_pad(delta)
+		_sample_pad(delta, speed)
 
 	if _trick_actions_ok:
 		_update_tricks()
@@ -291,13 +305,10 @@ func _physics_process(delta: float) -> void:
 	_bike.set_input(_steer, _throttle, _front_brake, _rear_brake, _body.x, _body.y, _crouch)
 
 
-# Controller: exactly the shaping the pad always had. A key held on the
+# Controller: raw sticks and triggers -> PadAnalog -> bike. A key held on the
 # keyboard at the same time is taken out (the pad alone is read for that action).
-func _sample_pad(delta: float) -> void:
-	var steer_raw := _pad_raw(&"steer_right") - _pad_raw(&"steer_left")
+func _sample_pad(delta: float, speed: float) -> void:
 	var body_raw := Vector2(_pad_raw(&"body_right") - _pad_raw(&"body_left"), _pad_raw(&"body_fore") - _pad_raw(&"body_back"))
-	var throttle_raw := _pad_raw(&"throttle")
-	var front_raw := _pad_raw(&"front_brake")
 	var rear_raw := _pad_raw(&"rear_brake")
 	var crouch_raw := _pad_raw(&"crouch")
 	if stunt_modifier or _pad_look_held():
@@ -305,12 +316,20 @@ func _sample_pad(delta: float) -> void:
 		body_raw = Vector2.ZERO
 		if stunt_modifier:
 			crouch_raw = 0.0
-	_steer = _shape(steer_raw, stick_deadzone, steer_curve)
-	_throttle = _shape(throttle_raw, trigger_deadzone, throttle_curve)
-	_front_brake = _shape(front_raw, trigger_deadzone, brake_curve)
+	_pad_in["steer"] = _pad_raw(&"steer_right") - _pad_raw(&"steer_left")
+	_pad_in["body"] = body_raw
+	# The stunt layer / the camera takes the right stick at once, not after the smoothing has let go.
+	_pad_in["body_cut"] = stunt_modifier or _pad_look_held()
+	_pad_in["throttle"] = _pad_raw(&"throttle")
+	_pad_in["front_brake"] = _pad_raw(&"front_brake")
+	var o := pad.step(delta, _pad_in, speed)
+	_steer = o.steer
+	_stick_steer = pad.steer_curve(_pad_in.steer, speed)
+	_throttle = o.throttle
+	_front_brake = o.front_brake
 	var ramp := rear_brake_attack_s if rear_raw > _rear_brake else rear_brake_release_s
 	_rear_brake = move_toward(_rear_brake, rear_raw, delta / maxf(ramp, 0.001))
-	_body = _shape_radial(body_raw, stick_deadzone, body_curve)
+	_body = Vector2(o.body_x, o.body_y)
 	_crouch = crouch_raw
 
 
@@ -347,7 +366,7 @@ func _pad_raw(action: StringName) -> float:
 
 
 # Keyboard + mouse: binary keys -> KBVirtualAnalog -> bike.
-func _sample_keyboard(delta: float) -> void:
+func _sample_keyboard(delta: float, speed: float) -> void:
 	_mode_poll -= 1
 	if _mode_poll <= 0:
 		_mode_poll = 30
@@ -371,11 +390,11 @@ func _sample_keyboard(delta: float) -> void:
 		_raw["mouse_look"] = cut or bool(mgr.mouse_is_look())
 		_raw["mouse_dx"] = d.x
 		_raw["mouse_dy"] = d.y
-	var speed := absf(_bike.linear_velocity.dot(-_bike.global_transform.basis.z)) if _bike.is_inside_tree() else 0.0
 	# The brake keys feel the tyres through the telemetry (only read while braking).
 	var braking: bool = _raw["front_brake"] or _raw["rear_brake"] or _front_brake > 0.0 or _rear_brake > 0.0
 	var o := filter.step(delta, _raw, speed, _mode, _bike.get_telemetry() if braking and _bike.is_inside_tree() else _NO_TELEMETRY)
 	_steer = o.steer
+	_stick_steer = _steer
 	_throttle = o.throttle
 	_front_brake = o.front_brake
 	_rear_brake = o.rear_brake
@@ -432,7 +451,7 @@ func _update_tricks() -> void:
 
 	if active and pressed >= 0:
 		_active_trick = pressed
-		var mirror := _steer < -trick_mirror_steer
+		var mirror := _stick_steer < -trick_mirror_steer
 		if rider != null and rider.has_method(&"request_trick"):
 			rider.request_trick(TRICK_IDS[pressed], mirror)
 		trick_requested.emit(TRICK_IDS[pressed], mirror)
@@ -473,7 +492,7 @@ func _update_stances(rider: Node, active: bool, in_wheelie: bool) -> void:
 				id = KNEE_HOP_ID
 			_knee_tap_t = _clock
 		_active_stance = pressed
-		var mirror := _steer < -trick_mirror_steer
+		var mirror := _stick_steer < -trick_mirror_steer
 		stance_requested.emit(id, mirror, request_stance(rider, id, mirror))
 	elif _active_stance >= 0 and (not active or not in_wheelie or _stance_down[_active_stance] == 0):
 		var id := STANCE_IDS[_active_stance]
@@ -536,24 +555,3 @@ func _find_rider() -> Node:
 					_rider = node
 					break
 	return _rider
-
-
-func _raw_axis(negative: StringName, positive: StringName) -> float:
-	return Input.get_action_raw_strength(positive) - Input.get_action_raw_strength(negative)
-
-
-## Deadzone, rescale to 0..1, power curve; sign preserved.
-static func _shape(value: float, deadzone: float, curve: float) -> float:
-	var mag := absf(value)
-	if mag <= deadzone:
-		return 0.0
-	mag = minf((mag - deadzone) / (1.0 - deadzone), 1.0)
-	return signf(value) * pow(mag, curve)
-
-
-static func _shape_radial(value: Vector2, deadzone: float, curve: float) -> Vector2:
-	var mag := value.length()
-	if mag <= deadzone:
-		return Vector2.ZERO
-	var shaped := pow(minf((mag - deadzone) / (1.0 - deadzone), 1.0), curve)
-	return value / mag * shaped

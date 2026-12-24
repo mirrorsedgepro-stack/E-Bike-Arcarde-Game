@@ -69,6 +69,9 @@ void visit_telemetry(const ebike::BikeTelemetry &t, F &f) {
     f("drift_angle", t.drift_angle);
     f("accel_long", t.accel_long);
     f("accel_lat", t.accel_lat);
+    f("lean_target", t.lean_target);
+    f("lean_limit", t.lean_limit);
+    f("lean_ease", t.lean_ease);
     f("airborne", t.airborne);
     f("air_time", t.air_time);
     f("landing_impact", t.landing_impact);
@@ -113,7 +116,7 @@ void visit_telemetry(const ebike::BikeTelemetry &t, F &f) {
 // Tripwire: a field added to the telemetry structs in api.hpp changes their
 // size and fails here until it is added to the visitors above (then update
 // the expected size). Keeps the Dictionary contract complete.
-static_assert(sizeof(ebike::WheelTelemetry) == 216 && sizeof(ebike::BikeTelemetry) == 800,
+static_assert(sizeof(ebike::WheelTelemetry) == 216 && sizeof(ebike::BikeTelemetry) == 824,
         "telemetry structs changed in api.hpp: update visit_wheel()/visit_telemetry() in ebike_body_3d.cpp");
 
 struct KeyCollector {

@@ -19,6 +19,18 @@ extends Camera3D
 ##
 ## The chase views follow the heading (not lean or pitch) and widen the FOV
 ## with speed, as before; `distance`, `height`, ... are the Chase view.
+##
+## Follow: the camera sits at its place behind the bike minus the bike's
+## low-passed velocity times a lag (`1 / position_stiffness` s). That is the
+## usual "lerp toward the target" chase camera written in closed form: the
+## distance it hangs back depends on the speed only, not on the frame rate
+## (the lerp was 23 cm closer at 30 fps than at 144 fps at 70 km/h) and a
+## single long frame does not pop it. The velocity is the bike's, interpolated
+## between physics ticks like its transform.
+##
+## Player settings (Controls menu, InputBindings.settings): `camera_fov`
+## (base_fov; max_fov keeps its distance above it), `camera_shake`
+## (shake_gain) and `camera_smoothing` (`smoothing`).
 
 signal mode_changed(mode: int)
 signal drone_changed(active: bool)
@@ -89,11 +101,23 @@ var drone_wheel_fov := true
 @export var shake_max_deg := 0.7
 ## Extra FOV at 1 s of air time and more, deg.
 @export var air_fov := 4.0
+## Scales how far the camera hangs back at speed and how softly it comes round
+## to a new heading: 0 = bolted to the bike, 1 = the standard feel.
+@export_range(0.0, 1.5) var smoothing := 1.0
+## False: the Controls-menu camera settings are not applied (scripted cameras).
+@export var use_player_settings := true
 
 var mode := Mode.CHASE
 
 var _target: RigidBody3D
 var _heading := Vector3.FORWARD
+var _vel_prev := Vector3.ZERO      # the target's velocity at the last two physics ticks
+var _vel_now := Vector3.ZERO
+var _vel_smooth := Vector3.ZERO    # low-passed (the follow lag)
+var _vel_in := Vector3.ZERO        # the velocity the last frame was given
+var _want_yaw := 0.0               # the heading the last frame was turning toward
+var _head_prev := Vector3.ZERO     # helmet view: the eye point (bike frame) at the last two physics ticks
+var _head_now := Vector3.ZERO
 var _fov := 66.0
 var _base_near := 0.05
 
@@ -130,9 +154,24 @@ func _ready() -> void:
 	_target = get_node_or_null(target_path) as RigidBody3D
 	if _target == null:
 		_target = get_tree().get_first_node_in_group(&"player_bike") as RigidBody3D
-	_fov = base_fov
 	_base_near = near
+	_sync_settings()
+	var bindings := InputHub.bindings()
+	if bindings != null:
+		bindings.changed.connect(_sync_settings)
+	_fov = base_fov
 	snap()
+
+
+## Copies the Controls-menu camera settings in.
+func _sync_settings() -> void:
+	if not use_player_settings or InputHub.bindings() == null:
+		return
+	var span := max_fov - base_fov
+	base_fov = float(InputHub.setting("camera_fov"))
+	max_fov = base_fov + span
+	shake_gain = float(InputHub.setting("camera_shake"))
+	smoothing = float(InputHub.setting("camera_smoothing"))
 
 
 # ------------------------------------------------------------------ views ---
@@ -182,7 +221,28 @@ func snap() -> void:
 	_orbit = Vector2.ZERO
 	_return_t = -1.0
 	_attach_valid = false
-	_place(xf, _heading, 1.0, 0.0)
+	_vel_now = _target.linear_velocity
+	_vel_prev = _vel_now
+	_vel_smooth = _vel_now
+	_vel_in = _vel_now
+	_want_yaw = atan2(_heading.x, _heading.z)
+	if mode == Mode.HELMET:
+		_head_now = _helmet_point()
+		_head_prev = _head_now
+	_place(xf, _heading, 0.0)
+
+
+func _physics_process(_delta: float) -> void:
+	if _target != null:
+		_vel_prev = _vel_now
+		_vel_now = _target.linear_velocity
+		if mode == Mode.HELMET and not _drone:
+			# The rider's bones move once per physics tick: keep the last two
+			# head positions so a rendered frame can sit between them, as the
+			# bike under it does (9 mm of shake against the bars in a hop at
+			# 144 fps without this).
+			_head_prev = _head_now
+			_head_now = _helmet_point()
 
 
 func _process(delta: float) -> void:
@@ -191,18 +251,37 @@ func _process(delta: float) -> void:
 		return
 	if _target == null:
 		return
-	var xf := _target.get_global_transform_interpolated()
-	var vel := _target.linear_velocity
+	# The bike between two physics ticks: its transform and, the same way, its velocity.
+	var vel := _vel_prev.lerp(_vel_now, Engine.get_physics_interpolation_fraction()) if is_physics_processing() else _target.linear_velocity
+	advance(delta, _target.get_global_transform_interpolated(), vel)
+
+
+## One rendered frame: the target is at `xf` moving at `vel` (m/s). _process
+## calls this; tests call it with their own path and frame times.
+func advance(delta: float, xf: Transform3D, vel: Vector3) -> void:
 	var speed := vel.length()
+	var soft := clampf(smoothing, 0.0, 1.5)
 
 	# Blend from "where the bike points" at walking pace to "where it is going".
 	var facing := _flat(-xf.basis.z, _heading)
 	var travel := _flat(vel, facing)
 	var want := _turn(facing, travel, smoothstep(2.0, 8.0, speed)) if facing.dot(travel) > -0.95 else facing
-	_heading = _turn(_heading, want, 1.0 - exp(-heading_stiffness * delta))
+	# Both low passes are stepped as if their input moved evenly over the frame
+	# (exact for a steady turn / a steady acceleration at any frame time).
+	var k_head := heading_stiffness / lerpf(0.3, 1.0, minf(soft, 1.0))
+	var want_yaw := atan2(want.x, want.z)
+	var keep := exp(-k_head * delta)
+	var lead := (1.0 - keep) / (k_head * delta) if delta > 1e-6 else 1.0
+	var err := keep * angle_difference(atan2(_heading.x, _heading.z), _want_yaw) + lead * angle_difference(_want_yaw, want_yaw)
+	_want_yaw = want_yaw
+	_heading = Vector3(sin(want_yaw - err), 0.0, cos(want_yaw - err))
+	keep = exp(-position_stiffness * delta)
+	lead = (1.0 - keep) / (position_stiffness * delta) if delta > 1e-6 else 1.0
+	_vel_smooth = vel - keep * (_vel_in - _vel_smooth) - lead * (vel - _vel_in)
+	_vel_in = vel
 
 	_update_free_look(delta)
-	_place(xf, _heading, 1.0 - exp(-position_stiffness * delta), delta)
+	_place(xf, _heading, delta)
 
 	var wide := max_fov
 	var narrow := base_fov
@@ -290,14 +369,16 @@ func _update_free_look(delta: float) -> void:
 		_return_t = -1.0
 
 
-# Positions the camera for the current view. `blend` = position smoothing (1 = jump).
-func _place(xf: Transform3D, heading: Vector3, blend: float, delta: float) -> void:
+# Positions the camera for the current view (`delta` 0 = no smoothing of the attached views).
+func _place(xf: Transform3D, heading: Vector3, delta: float) -> void:
 	var look_back := InputMap.has_action(&"look_back") and Input.is_action_pressed(&"look_back")
 	var yaw := _orbit.x + (PI if look_back else 0.0)
 	var pitch := _orbit.y
 
 	if mode == Mode.HELMET or mode == Mode.HANDLEBAR:
-		var local := _helmet_point() if mode == Mode.HELMET else _handlebar_point()
+		var local := _handlebar_point()
+		if mode == Mode.HELMET:
+			local = _head_prev.lerp(_head_now, Engine.get_physics_interpolation_fraction()) if is_physics_processing() and delta > 0.0 else _helmet_point()
 		var b := xf.basis.orthonormalized()
 		if _attach_valid and delta > 0.0:
 			_attach_basis = _attach_basis.slerp(b, 1.0 - exp(-22.0 * delta)).orthonormalized()
@@ -331,11 +412,9 @@ func _place(xf: Transform3D, heading: Vector3, blend: float, delta: float) -> vo
 			ahead = 0.0
 			look_h = 0.35
 	var desired := xf.origin - view * dist * cos(pitch) + Vector3.UP * (up + dist * sin(pitch))
-	# Free-look moves the camera around the bike: follow it tightly, or the
-	# orbit lags behind the mouse.
-	if _orbit != Vector2.ZERO:
-		blend = maxf(blend, 1.0 - exp(-24.0 * delta) if delta > 0.0 else 1.0)
-	global_position = global_position.lerp(desired, blend)
+	# Hang back by the low-passed velocity (see the header): what a lerp toward
+	# `desired` settles to, without its frame-rate dependence.
+	global_position = desired - _vel_smooth * (clampf(smoothing, 0.0, 1.5) / maxf(position_stiffness, 0.01))
 
 	var look_target := xf.origin + view * ahead + Vector3.UP * look_h
 	if global_position.distance_squared_to(look_target) > 0.01:

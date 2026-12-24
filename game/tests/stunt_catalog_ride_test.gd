@@ -70,7 +70,7 @@ var _done := false
 var _flag := false
 var _flag_reset := false
 var _saved_target := 0.0
-var _p1 := 0.35
+var _p1 := 0.45
 var _w_speed := 17.0
 var _w_z := 2.0
 var _w_steer := 0.9
@@ -87,6 +87,13 @@ var _grind_dir := Vector3.FORWARD
 var _drift_prev := 0.0
 var _pk := 3.0
 var _pd := 0.5
+# Drift turn-in (--ds / --db): nine tenths of the stick, rider sitting in the
+# middle. It used to be 0.4 stick with the rider hung right off the inside:
+# the lean cap now counts the rider's weight (the bike stays more upright
+# under a rider who hangs off), so that pose no longer leans the frame the
+# 16 deg at which the inside leg comes out on dirt.
+var _d_steer := -0.9
+var _d_body := 0.0
 
 
 func _ready() -> void:
@@ -122,6 +129,10 @@ func _ready() -> void:
 			_pk = float(arg.trim_prefix("--pk="))
 		elif arg.begins_with("--pd="):
 			_pd = float(arg.trim_prefix("--pd="))
+		elif arg.begins_with("--ds="):
+			_d_steer = float(arg.trim_prefix("--ds="))
+		elif arg.begins_with("--db="):
+			_d_body = float(arg.trim_prefix("--db="))
 		elif arg.begins_with("--only="):
 			_only = arg.trim_prefix("--only=")
 	_testbed = (load("res://testbed/testbed.tscn") as PackedScene).instantiate() as Testbed
@@ -291,13 +302,13 @@ func _run_drift(t: Dictionary, xf: Transform3D, _pitch: float, _pitch_rate: floa
 			# the slide: more throttle when it grips, bars into the slide and
 			# a little less throttle (never shut) when it steps out too far.
 			var turn_in := dt < _p3
-			var steer := -0.4 if turn_in else clampf(-0.4 + _p2 * (mag - want * 0.5), -0.4, 0.6)
+			var steer := _d_steer if turn_in else clampf(_d_steer + _p2 * (mag - want * 0.5), _d_steer, 0.6)
 			# The slide has to stay inside the paying window (18..55 deg): a
 			# spin-out voids it. Throttle follows the slip angle and its rate.
 			var rate := (mag - _drift_prev) * 120.0
 			_drift_prev = mag
 			var throttle := 0.15 if turn_in else clampf(_p1 + _pk * (want - mag) - _pd * rate, 0.0, _p1 + 0.2)
-			_bike.set_input(steer, throttle, 0.0, 0.0, -1.0, 0.3)
+			_bike.set_input(steer, throttle, 0.0, 0.0, _d_body, 0.3)
 			if dt > 4.5 or t.crashed:
 				_go(3)
 		3:

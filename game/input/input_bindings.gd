@@ -43,6 +43,17 @@ const SETTING_DEFAULTS := {
 	"invert_y": false,             # free-look, drone and mouse-balance pitch
 	"mouse_balance": false,        # Pro Mouse-Balance mode
 	"wheel_mode": "off",           # mouse wheel while riding: off | ceiling | power_map
+	"pad_deadzone": 0.10,          # 0.02 .. 0.30, controller stick dead zone (PadAnalog)
+	"pad_steer_sensitivity": 1.0,  # 0.5 .. 2.0, controller steering: > 1 = full lock before the stick's end
+	"pad_steer_curve": 0.45,       # 0 .. 1, controller steering expo: 0 = linear, 1 = finest around the centre
+	"camera_smoothing": 1.0,       # 0 .. 1.5, how far the chase camera hangs back / how softly it follows
+	"camera_shake": 1.0,           # 0 .. 2, landing / kerb / crash shake and the air FOV kick; 0 = off
+	"camera_fov": 66.0,            # 55 .. 90 deg, chase views at a standstill (it widens with speed)
+}
+## Range of each float setting (anything not listed: 0.5 .. 2.0).
+const SETTING_RANGES := {
+	"look_sensitivity": [0.2, 3.0], "pad_deadzone": [0.02, 0.30], "pad_steer_curve": [0.0, 1.0],
+	"camera_smoothing": [0.0, 1.5], "camera_shake": [0.0, 2.0], "camera_fov": [55.0, 90.0],
 }
 const WHEEL_MODES: PackedStringArray = ["off", "ceiling", "power_map"]
 const WHEEL_MODE_TITLES: PackedStringArray = ["Off", "Throttle ceiling 30-100 %", "Power map"]
@@ -442,9 +453,8 @@ static func _clean_setting(key: String, value: Variant) -> Variant:
 		var v := float(value)
 		if is_nan(v) or is_inf(v):
 			return def
-		match key:
-			"look_sensitivity": return clampf(v, 0.2, 3.0)
-			_: return clampf(v, 0.5, 2.0)
+		var r: Array = SETTING_RANGES.get(key, [0.5, 2.0])
+		return clampf(v, r[0], r[1])
 	if key == "wheel_mode":
 		return value if value is String and WHEEL_MODES.has(value) else def
 	return def

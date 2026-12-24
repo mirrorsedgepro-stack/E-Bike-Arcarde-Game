@@ -32,6 +32,7 @@ const GLOBAL_KEYS: PackedStringArray = [
 	"tail_scrape_bar", "rider_english", "tuck", "lift_control",
 	"kerb_strike_count", "kerb_strike_speed", "kerb_strike_side", "kerb_contact",
 	"hop_count", "hop_strength", "manual_pull",
+	"lean_target", "lean_limit", "lean_ease",
 ]
 const WHEEL_KEYS: PackedStringArray = [
 	"grounded", "surface", "load", "slip_ratio", "slip_angle", "spin", "long_force",

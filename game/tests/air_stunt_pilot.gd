@@ -43,7 +43,13 @@ const DEFAULTS := {
 	"scrub": {
 		"realistic": {"jump": "medium", "speed": 12.0, "map": 2, "carve_d": 5.0, "carve_steer": 0.6, "carve_lat": 1.0, "carve_throttle": 0.2,
 			"carve_crouch": 1.0, "hold_t": 0.25, "kl": 6.0, "kld": 0.6, "air_crouch": -1.0},
-		"arcade": {"jump": "medium", "speed": 12.0, "map": 2, "carve_d": 3.0, "carve_steer": 0.4, "carve_lat": 1.0, "carve_throttle": 0.2,
+		# (carve_steer -1 = the stick INTO the scrub for the last 3 m of the
+		# face; it used to be 0.4 the other way, with the rider's weight
+		# tipping the bike in against the stick. The lean loop now holds the
+		# bike against the rider's weight, so the bike is laid over the way
+		# the stick says. air_steer is the old 0.4 of opposite bars once off
+		# the lip.)
+		"arcade": {"jump": "medium", "speed": 12.0, "map": 2, "carve_d": 3.0, "carve_steer": -1.0, "air_steer": 0.4, "carve_lat": 1.0, "carve_throttle": 0.2,
 			"carve_crouch": 1.0, "hold_t": 0.25, "kl": 6.0, "kld": 0.0, "air_crouch": -1.0},
 	},
 	"spin360": {
@@ -331,7 +337,7 @@ func _fly(c: Dictionary, t: Dictionary, pitch: float, pitch_rate: float, lean: f
 		"scrub":
 			if _air < float(P.hold_t):
 				c.lat = _dir * 1.0
-				c.steer = -_dir * float(P.carve_steer)
+				c.steer = -_dir * float(P.get("air_steer", P.carve_steer))
 			else:
 				c.lat = clampf(-float(P.kl) * lean - float(P.kld) * _rate_lean, -1.0, 1.0)
 				c.steer = clampf(float(P.get("ky", 2.0)) * yaw, -1.0, 1.0)

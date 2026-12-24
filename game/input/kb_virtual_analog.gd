@@ -35,6 +35,10 @@ const DEFAULTS := {
 	"steer_return_rate": 14.0,         # 1/s back to centre when released
 	"steer_reverse_rate": 18.0,        # 1/s while the opposite key is held
 	"steer_sensitivity": 1.0,          # user setting, scales the rise rate
+	# Second stage (1/s): rounds the corner where a key goes down, comes up or
+	# is swapped for the other one, so the request has no step in its rate
+	# (0.11 per tick on release, 0.26 on a swap without it). Adds 1 / rate s.
+	"steer_smooth_rate": 40.0,
 	# Authority (max |steer|) vs speed: 1 below `lo`, falling smoothly to
 	# `steer_min_authority` at and above `hi`.
 	"steer_authority_lo_mps": 6.0,     # pump-track pace: full lock
@@ -109,6 +113,7 @@ var out := {
 }
 
 var _steer := 0.0
+var _steer_out := 0.0          # after the second stage
 var _throttle := 0.0           # ramp position before the ceiling
 var _throttle_idle := 10.0     # s since the throttle key was last down
 var _throttle_fast := false    # this press is a feathering re-press
@@ -132,6 +137,7 @@ func reset() -> void:
 	_front_ease = 1.0
 	_rear_ease = 1.0
 	_steer = 0.0
+	_steer_out = 0.0
 	_throttle = 0.0
 	_throttle_idle = 10.0
 	_throttle_fast = false
@@ -146,6 +152,13 @@ func reset() -> void:
 	_crouch = 0.0
 	for key: String in out:
 		out[key] = 0.0
+
+
+## Continues from these values (the controller had the bike until now).
+func seed(steer: float, throttle: float) -> void:
+	_steer = steer
+	_steer_out = steer
+	_throttle = clampf(throttle / maxf(throttle_ceiling, 0.01), 0.0, 1.0)
 
 
 ## Largest |steer| the keys can ask for at `speed` (m/s). Monotonic, 1 -> min.
@@ -189,6 +202,9 @@ func step(dt: float, raw: Dictionary, speed: float, mode: int, bike: Dictionary 
 	_steer += (target - _steer) * (1.0 - exp(-rate * dt))
 	if absf(target - _steer) < 0.002:
 		_steer = target
+	_steer_out += (_steer - _steer_out) * (1.0 - exp(-float(tuning.steer_smooth_rate) * dt))
+	if absf(_steer - _steer_out) < 0.001:
+		_steer_out = _steer
 
 	# ---- throttle ----
 	var ramps: Array = tuning.throttle_ramp_s
@@ -313,7 +329,7 @@ func step(dt: float, raw: Dictionary, speed: float, mode: int, bike: Dictionary 
 		_front_ease = 1.0
 		_rear_ease = 1.0
 
-	out.steer = _steer
+	out.steer = _steer_out
 	out.throttle = _throttle * throttle_ceiling
 	out.front_brake = clampf(front_out, 0.0, 1.0)
 	out.rear_brake = rear_out

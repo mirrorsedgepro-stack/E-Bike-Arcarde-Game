@@ -131,3 +131,6 @@ event ride oran         | assets,slow   | EVENT RIDE TEST: [0-9]+ passed, 0 fail
 event ride traffic      | slow          | EVENT RIDE TEST: [0-9]+ passed, 0 failed | godot: --fixed-fps 120 res://tests/event_ride_test.tscn -- --map=tokyo --only=tokyo_courier
 event perf              | perf          | EVENT PERF TEST: PASS        | godot: --fixed-fps 120 res://tests/event_perf_test.tscn
 event online            | net,slow,alone | event_online: [0-9]+ passed, 0 failed | sh: game/tests/event_online.sh
+
+# Control feel: hands -> bike input -> camera smoothness (docs/CONTROLS.md "Control feel").
+control feel            |               | CONTROL FEEL TEST: PASS      | godot: --fixed-fps 120 res://tests/control_feel_test.tscn

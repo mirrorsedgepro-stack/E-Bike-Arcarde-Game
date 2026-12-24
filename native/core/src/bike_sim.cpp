@@ -21,7 +21,19 @@
 //   * lean controller: stick -> target lean (capped by speed and by the grip
 //     left under the tyres) -> PD bar torque on the steering DOF; countersteer
 //     emerges from "steer into the fall".
-//   * feet-down roll righting below ~1.5-3.5 m/s (low_speed_stability).
+//     Control feel (v5): the target follows the stick through a rate-limited
+//     follower, the loop is a damped second-order one (kLeanStiff, kLeanZeta)
+//     whose stiffness eases with speed, the integral only trims a settled
+//     lean, the lean per stick follows the SURFACE grip (slowly) while the
+//     fast drive/brake grip estimate only clamps, and after a wheelie or a
+//     flight the target starts from the lean the bike has (bumpless).
+//   * feet-down roll righting below ~1.5-5 m/s (low_speed_stability), sprung
+//     about the lean the controller is steering for.
+//   * in the air the bars' yaw english / Arcade flat spin fade in over the
+//     first 0.12-0.40 s off the ground (a stick still held from the corner
+//     does not spin a small hop), and the Arcade flat spin is progressive.
+//   * regen ramps in over 0.15 s after the throttle closes; a power-map
+//     change blends in over 0.12 s.
 //   * wheelie hold: while the front wheel is unloaded and the rear is on the
 //     ground, a roll spring/damper keeps the bike upright (stick gives ~6 deg
 //     of lean authority) and the yaw rate is slaved to the coordinated rate
@@ -67,6 +79,9 @@ constexpr double kCamberGain = 0.95;           // camber thrust / (Fz * tan(camb
 constexpr double kLoadSens = 0.08;             // mu drop per 100 % load above static
 constexpr double kLowSpeedDamp = 5.0;          // N s/m per N of load, fades with speed
 constexpr double kSlipStateMax = 12.0;         // clamp of normalised transient slip
+constexpr double kSlipElastic = 0.35;          // x the slip at peak mu: the most a tyre at rest holds as carcass deflection (about 3 mm)
+constexpr double kSlipRestRate = 40.0;         // 1/s the slip past that relaxes once the contact patch has (nearly) stopped sliding ...
+constexpr double kSlipRestSpeed = 0.5;         // ... m/s of rolling + sliding speed where that has faded to half
 constexpr double kSinkRefLoad = 1500.0;        // N
 constexpr double kSinkRefWidth = 0.06;         // m
 constexpr double kBodyK = 60000.0, kBodyC = 1800.0, kBodyMu = 0.55;
@@ -85,7 +100,14 @@ constexpr double kMinFlight = 0.10;            // s shortest flight that counts 
 constexpr double kBounceWindow = 0.45;         // s after a landing in which a short hop is a rebound...
 constexpr double kBounceFlight = 0.30;         // ...if that hop is shorter than this
 constexpr double kLandWindow = 0.30;           // s after touchdown in which the other wheel still belongs to it
-constexpr double kRegenFadeIn = 0.15;          // s regen ramps back after the rear wheel touches down
+constexpr double kThrottleSlewPitch = 0.14;    // rad of pitch past which, front wheel up, the throttle is direct
+constexpr double kThrottleJerk = 100.0;        // m/s3: how fast the controller lets the thrust come and go
+constexpr double kRegenFadeOut = 0.05;         // s for the regen to go when the throttle opens
+constexpr double kRegenFadeIn = 0.15;          // s regen ramps in after the rear wheel touches down or the throttle closes
+constexpr double kRegenSlip = 0.07;            // rear slip ratio regen is held to (peak mu is at 0.11)
+constexpr double kRegenSlipBand = 0.03;        // slip below that where the ramp-in slows to a stop
+constexpr double kRegenSlipGain = 40.0;        // 1/s per unit of slip past it
+constexpr double kMapBlend = 0.12;             // s a power-map change takes to come in (torque / power share, throttle curve)
 constexpr double kBottomRearm = 0.05;          // s off the bump stop before it can count again
 // trick landings (feet / hands off the bike at touchdown)
 constexpr double kTrickMinFlight = 0.25;       // s of air before a touchdown is a "trick landing"
@@ -131,6 +153,11 @@ constexpr double kSpinRollAngle = 80.0 * kDeg; // lay-over at full side stick
 constexpr double kSpinRollK = 48.0, kSpinRollC = 11.0, kSpinRollAcc = 70.0;   // lay-over servo: 1/s^2, 1/s, rad/s^2 limit
 constexpr double kSpinGain = 9.0;              // 1/s rate servo
 constexpr double kSpinDeadzone = 0.25;         // stick below this commands nothing
+// The bars in the air (yaw body english, arcade flat spin) come in with the
+// time off the ground: a stick still held over from the corner the bike left
+// (a crest, a drop off a kerb, a hop) does not twist it before it is back down.
+constexpr double kAirBarsLo = 0.12, kAirBarsHi = 0.40;   // s off the ground
+constexpr double kAirLevelIn = 0.10;           // s over which the flight levelling comes in
 // bunny hop (rider's vertical DOF; see the rider body section)
 constexpr double kHopMinCrouch = 0.35;         // crouch input that arms a pop
 constexpr double kHopRelease = 0.75;           // x the held input: falling below this is letting go
@@ -151,10 +178,40 @@ constexpr double kHopFadeLo = 0.8, kHopFadeHi = 1.6, kHopFade = 0.20;   // s hel
 constexpr double kHopArcade = 0.45;            // extra leg drive at hop_assist 1 ...
 constexpr double kHopArcadeMass = 110.0;       // ... and x (total mass / this) above it (heavy bikes hop too)
 // front tyre at its side-force limit: the rider eases the lean (see the balance controller)
-constexpr double kFrontEase = 0.85;            // share of mu x load in side force where that starts
-constexpr double kFrontEaseRate = 10.0;        // 1/s of lean limit given up per unit over it
-constexpr double kFrontEaseBack = 0.12;        // 1/s it comes back
+// (an integral controller on the front tyre's side-force usage: slow enough
+// to sit well inside the lean loop's own response - a faster one winds up
+// against the lean lag and hunts between full lean and half of it)
+constexpr double kFrontEase = 0.92;            // share of mu x load in side force the rider holds the front tyre at
+constexpr double kFrontEaseRate = 2.0;         // 1/s of lean limit given up per unit over it
+constexpr double kFrontEaseBack = 0.8;         // 1/s per unit under it that it comes back
+constexpr double kFrontEaseUse = 0.10;         // s low-pass of the usage (a flick's counter-steer spike is not a tyre at its limit)
 constexpr double kFrontEaseMin = 0.45;
+// lean controller (see the balance controller)
+constexpr double kLeanStiff = 1.8;             // roll stiffness of the closed loop, x M g h (natural frequency = sqrt(this x g / h))
+constexpr double kLeanStiffFast = 0.60;        // share of it left at speed (a bike is heavier to flick the faster it goes) ...
+constexpr double kLeanStiffLoose = 0.5;       // share of it left while the rear tyre is loose
+constexpr double kLeanFastLo = 10.0, kLeanFastHi = 34.0;   // ... m/s over which that comes in
+constexpr double kLeanZeta = 0.70, kLeanZetaAssist = 0.80;   // damping ratio at balance 1.0 / 1.6 and above
+constexpr double kLeanTrim = 1.0, kLeanTrimMax = 0.12;   // 1/s, rad s: slow trim of the steady lean (only once settled)
+constexpr double kFeetLo = 1.5, kFeetHi = 5.0; // m/s over which the feet-down righting hands over to the lean loop
+constexpr double kLeanZetaLoose = 0.2;         // and while the rear tyre is loose
+constexpr double kLeanZetaFast = 0.25;         // more damping where the loop is softer (kLeanFastLo .. Hi)
+constexpr double kThrowTime = 0.20;            // s the arcade rider takes to bring the roll rate to the target's
+constexpr double kThrowMax = 0.20;             // x m g h of roll torque at most
+constexpr double kLeanTrimBleed = 8.0;         // 1/rad the trim is forgotten as the target moves
+constexpr double kLeanSlew = 2.2;              // rad/s the lean target moves at most
+constexpr double kLeanSlewLoose = 0.35;        // share of that left while the rear tyre is loose
+constexpr double kLeanFollow = 20.0;           // 1/s the target's rate closes on the stick ...
+constexpr double kLeanFollowLag = 0.02;        // ... through this lag (s): the target starts and stops moving without a corner
+constexpr double kLeanTrack = 0.06;            // s the target follows the bike's own lean while the front tyre is unloaded
+constexpr double kGripScaleDown = 0.35, kGripScaleUp = 0.60;   // s the stick's lean range follows the surface grip
+// the rider's arms hold the bars against the tyre's aligning torque and the
+// wheel's gyroscopic torque (a low-passed feed-forward on the steer servo:
+// without it the servo sags under load and the lean loop goes soft with speed)
+constexpr double kArmHold = 0.05;              // s low-pass of that load
+constexpr double kArmHoldMax = 160.0;          // N m the arms can hold
+constexpr double kArmTrail = 0.15;             // s low-pass of the tyre's aligning load the arms lean against
+constexpr double kArmTrailMax = 15.0;          // N m of it
 // manual / wheelie pull (rider's fore-aft throw; see the rider body section)
 constexpr double kPullGain = 4.4;              // N m s of nose-up impulse per kg m of rider thrown back
 constexpr double kSitUpThrottle = 0.25;        // throttle (smoothed) at which that is fully in (none with the throttle shut)
@@ -315,6 +372,11 @@ struct BikeSim::Impl {
     double hop_gain = 0;             // 0..1 strength of the hop under way
     double hop_pull = 1.0;           // share of the pop left (over a crest it is a pump)
     double lean_ease = 1.0;          // share of the lean limit the rider uses (front tyre at its limit: less)
+    double front_use = 0;            // low-passed side-force usage of the front tyre
+    double lean_trate = 0;           // rad/s the lean target is moving at
+    double mu_surf = 1.0;            // lateral grip of the surface under the tyres (slow: scales the stick's lean range)
+    double arm_hold = 0;             // N m the arms hold against the steering load
+    double arm_trail = 0;            // N m low-passed tyre aligning load
     double situp_thr = 0.0;          // throttle memory of the wheelie posture (see kSitUp)
     bool hop_flew = false;           // both wheels have left the ground in this hop
     bool hop_big = false;            // ... with more upward speed than a hop off the flat gives (a lip)
@@ -330,12 +392,17 @@ struct BikeSim::Impl {
     double ground_time = 0, since_landing = 10.0, land_window = 0, land_flight = 0;
     int land_kicked = 0;             // bit per wheel: trick-landing kick already applied
     bool bail_pending = false;
-    double regen_gate = 1.0;         // 0 while the rear wheel is unloaded, ramps back after touchdown
+    double thr_cut = 1.0;            // what the lift limiters left of the throttle last step (1 = all of it)
+    double thr_f = 0;                // the rider's throttle as the controller follows it (falls over kThrottleFall)
+    double regen_gate = 1.0;         // 0 while the rear wheel is unloaded or driven, ramps back after touchdown / throttle lift
+    PowerMapParams map_f;            // the power map in effect (blended over kMapBlend after a switch)
+    bool map_set = false;
     // monotonic event counters: survive reset_state()
     int landing_count = 0, bottom_out_count = 0, crash_count = 0;
     bool crashed = false;
     CrashReason reason = CrashReason::None;
     double lean_target = 0, lean_int = 0;
+    double lean_limit = 0;           // telemetry: lean at full stick (speed / grip / mode cap)
     bool tail_prev = false;
     double since_wheelie = 10.0;     // s since the bike was last in a grounded wheelie
     double mu_est = 1.0;
@@ -417,6 +484,7 @@ void BikeSim::Impl::reset_state() {
     tuck = 0; lift_cut = 0; downed_time = 0;
     crouch_peak = crouch_hold = crouch_depth = 0;
     hop_phase = 0; hop_time = 0; hop_gain = 0; hop_flew = false; hop_big = false; situp_thr = 0; lean_ease = 1.0; hop_pull = 1.0;
+    front_use = 0; lean_trate = 0; mu_surf = 1.0; arm_hold = 0; arm_trail = 0;
     pull_torque = 0;
     pt = PowertrainState{};
     pt.motor_temp = pt.ctrl_temp = cfg.ambient_temp;
@@ -429,6 +497,9 @@ void BikeSim::Impl::reset_state() {
     land_kicked = 0;
     bail_pending = false;
     regen_gate = 1.0;
+    thr_f = 0;
+    thr_cut = 1.0;
+    map_set = false;
     crashed = false;
     reason = CrashReason::None;
     lean_target = lean_int = 0;
@@ -534,7 +605,38 @@ void BikeSim::Impl::substep(double dt, const BikeInput& in_raw, const IGroundQue
     Vec3 hop_leg{};                      // the rider's leg force on the bike while popping (along `up`)
 
     // ---- powertrain ---------------------------------------------------------
-    double throttle = in.throttle;
+    // The controller slews the drive torque: it comes and goes at
+    // kThrottleJerk, not at a stroke. Measured in torque, not in grip
+    // travel: at speed the power limit sets the torque over the top half of
+    // the travel, so a key or a trigger let go took all of it away in the
+    // last two or three ticks of its own ramp (200-400 m/s3 on the big bike
+    // on every lift, whatever the ramp).
+    // (not in a wheelie or in the air: there the throttle is the rider's
+    // pitch control, and there is nothing to jolt)
+    // Coming out of regen the two do not cross: the regen torque goes first
+    // (kRegenFadeOut), then the drive comes in.
+    bool regen_leaving = false;
+    if (w[1].grounded && (w[0].grounded || pitch < kThrottleSlewPitch)) {
+        regen_leaving = in.throttle > 0.02 && thr_f <= 0.02 && regen_gate > 0 && in.regen_level > 0 && pt_out.wheel_torque < 0;
+    }
+    if (regen_leaving) thr_f = 0;
+    else if (w[1].grounded && (w[0].grounded || pitch < kThrottleSlewPitch)) {
+        // (in units of torque: grip travel through the map's curve)
+        const double curve = std::max(map_set ? map_f.curve : power_map_params(in.power_map).curve, 0.1);
+        auto to_u = [&](double th) { return std::pow(std::max(th - 0.02, 0.0) / 0.98, curve); };
+        // The travel above the limit is dead: skip it. (A lift limiter
+        // scaling the throttle down by thr_cut moves the limit up the grip.)
+        const double sat = to_u(clampd(pt_out.sat_throttle / std::max(thr_cut, 0.05), 0.1, 1.0));
+        // (a rate of thrust, kThrottleJerk: the small bikes, with 1-3 m/s2
+        // to give, stay direct; the big one takes about 70 ms over 9 m/s2)
+        const double from = std::min(to_u(thr_f), sat), to = std::min(to_u(in.throttle), sat);
+        double step = dt * kThrottleJerk * d.M * s.wheel[1].radius / std::max(pt_out.torque_full_scale, 1.0);
+        // (the rider's weight thrown back asks for the front wheel: then the
+        // snap is the point, and the throttle is direct)
+        step /= std::max(1.0 - smoothstep(0.2, 0.6, -in.body_fore), 1e-3);
+        thr_f = std::fabs(to - from) <= step ? in.throttle : 0.02 + 0.98 * std::pow(from + (to > from ? step : -step), 1.0 / curve);
+    } else thr_f = in.throttle;
+    double throttle = thr_f;
     double assist_rear_brake = 0;
     double hold_pitch = d.balance_pitch;      // where the assisted wheelie is held (limiter + hold servo)
     if (s.assist.wheelie_assist > 0 && w[1].grounded) {
@@ -581,12 +683,46 @@ void BikeSim::Impl::substep(double dt, const BikeInput& in_raw, const IGroundQue
             throttle *= 1.0 - lift_cut;
         }
     }
+    thr_cut = thr_f > 1e-6 ? clampd(throttle / thr_f, 0.0, 1.0) : 1.0;
     // No regen into a wheel that is off the ground: with a closed throttle it
     // would act as a rear brake in the air and pitch the nose down.
+    // Nor does it come in at a stroke when the throttle closes: the drive
+    // torque is zero by then, and the regen torque ramps in from there (the
+    // step from drive to full regen in one tick was a jolt on every lift).
+    // It goes the same way when the throttle opens again (over
+    // kRegenFadeOut, under the rising drive torque).
     if (!w[1].grounded) regen_gate = 0;
-    else regen_gate = std::min(1.0, regen_gate + dt / kRegenFadeIn);
-    pt_out = powertrain_eval(s.power, pt, throttle, in.power_map, in.regen_level,
-                             w[1].spin, s.wheel[1].radius, regen_gate);
+    else if (throttle > 0.02 || regen_leaving) regen_gate = std::max(0.0, regen_gate - dt / kRegenFadeOut);
+    else {
+        // ... and the controller backs it off when the rear tyre starts to
+        // slip under it (regen 2 and 3 on the big bike skidded the rear wheel
+        // at 80 % slip on every lift, upright and on dry asphalt): it holds
+        // the tyre just short of its peak instead.
+        // (not with the rear brake on: a skid the rider asks for is theirs)
+        const double over = in.rear_brake > 0.1 ? -kRegenSlipBand : -tel.wheel[1].slip_ratio - kRegenSlip;
+        if (over > 0) regen_gate = std::max(0.0, regen_gate - kRegenSlipGain * over * dt);
+        else regen_gate = std::min(1.0, regen_gate + dt / kRegenFadeIn * std::min(1.0, -over / kRegenSlipBand));
+    }
+    {
+        const PowerMapParams mp = power_map_params(in.power_map);
+        if (!map_set) { map_f = mp; map_set = true; }
+        const double k = std::min(1.0, dt / kMapBlend);
+        map_f.power_frac += (mp.power_frac - map_f.power_frac) * k;
+        map_f.phase_frac += (mp.phase_frac - map_f.phase_frac) * k;
+        map_f.curve += (mp.curve - map_f.curve) * k;
+    }
+    pt_out = powertrain_eval_params(s.power, pt, throttle, map_f, in.regen_level,
+                                    w[1].spin, s.wheel[1].radius, regen_gate);
+    if (throttle > 0.02 && regen_gate > 0 && in.regen_level > 0) {
+        // the tail of the regen under the opening throttle
+        const PowertrainOut rg = powertrain_eval_params(s.power, pt, 0.0, map_f, in.regen_level,
+                                                        w[1].spin, s.wheel[1].radius, regen_gate);
+        pt_out.wheel_torque += rg.wheel_torque;
+        pt_out.motor_torque += rg.motor_torque;
+        pt_out.power_w += rg.power_w;
+        pt_out.battery_current += rg.battery_current;
+        pt_out.phase_current = std::fabs(pt_out.phase_current - rg.phase_current);
+    }
 
     // ---- wheels -------------------------------------------------------------
     const Vec3 a_w = right * d.a_b.x + up * d.a_b.y - fwd * d.a_b.z;   // steer axis, world
@@ -606,7 +742,7 @@ void BikeSim::Impl::substep(double dt, const BikeInput& in_raw, const IGroundQue
         return right * ib.x + up * ib.y - fwd * ib.z;
     };
     const double steer_now = steer, steer_rate_now = steer_rate;
-    double mu_min = 10.0;
+    double mu_min = 10.0, mu_raw = 10.0;
 
     for (int i = 0; i < 2; ++i) {
         const WheelSpec& ws = s.wheel[i];
@@ -861,6 +997,17 @@ void BikeSim::Impl::substep(double dt, const BikeInput& in_raw, const IGroundQue
             // lateral transient slip (implicit decay)
             wh.eta = (wh.eta - dt * vy) / (1.0 + dt * avx / sigy);
             wh.eta = clampd(wh.eta, -kSlipStateMax * sigy * ap, kSlipStateMax * sigy * ap);
+            // A tyre that slid to a standstill keeps no more deflection than
+            // its carcass holds elastically. The slip state past the peak is
+            // slip, not stretch, and it only relaxes with distance rolled:
+            // without this a locked-wheel stop left ~9 cm of it wound up and
+            // the bike was pushed back out of the stop at the friction limit.
+            {
+                const double vs = avx + std::fabs(vy);
+                const double rel = std::min(1.0, dt * kSlipRestRate / (1.0 + (vs / kSlipRestSpeed) * (vs / kSlipRestSpeed)));
+                const double el = kSlipElastic * sigy * ap;
+                wh.eta -= (wh.eta - clampd(wh.eta, -el, el)) * rel;
+            }
             const double sy = wh.eta / (sigy * ap);
             const double sx_old = wh.xi / (sigx * kp);
             const double gs = curve_over_s(cv, std::sqrt(sx_old * sx_old + sy * sy));
@@ -903,6 +1050,12 @@ void BikeSim::Impl::substep(double dt, const BikeInput& in_raw, const IGroundQue
                 xi_new = a * (wh.xi + dt * (Rl * spin_new - vx));
             }
             wh.xi = clampd(xi_new, -kSlipStateMax * sigx * kp, kSlipStateMax * sigx * kp);
+            {
+                const double vs = avx + std::fabs(Rl * spin_new - vx);
+                const double rel = std::min(1.0, dt * kSlipRestRate / (1.0 + (vs / kSlipRestSpeed) * (vs / kSlipRestSpeed)));
+                const double el = kSlipElastic * sigx * kp;
+                wh.xi -= (wh.xi - clampd(wh.xi, -el, el)) * rel;
+            }
             wh.spin = spin_new;
 
             // rolling resistance + sinkage drag (on the chassis, not the spin)
@@ -924,6 +1077,7 @@ void BikeSim::Impl::substep(double dt, const BikeInput& in_raw, const IGroundQue
             {
                 const double ux = std::min(std::fabs(Fx - drag) / (mux * Fn), 0.85);
                 mu_min = std::min(mu_min, sp.mu_lat * grip * std::sqrt(1.0 - ux * ux));
+                mu_raw = std::min(mu_raw, sp.mu_lat * grip);
             }
             // chassis: perpendicular part at the contact point, axial part via the spring
             const double along = dot(Ftire, d_w);
@@ -1059,6 +1213,7 @@ void BikeSim::Impl::substep(double dt, const BikeInput& in_raw, const IGroundQue
         }
     }
     if (mu_min < 10.0) mu_est += (mu_min - mu_est) * std::min(1.0, dt / (mu_min < mu_est ? 0.08 : 0.4));
+    if (mu_raw < 10.0) mu_surf += (mu_raw - mu_surf) * std::min(1.0, dt / (mu_raw < mu_surf ? kGripScaleDown : kGripScaleUp));
 
     // ---- rider balance controller (assist layer) ---------------------------
     const double steer_lim = clampd(geo.steer_limit_deg, 5.0, 85.0) * kDeg;
@@ -1085,22 +1240,82 @@ void BikeSim::Impl::substep(double dt, const BikeInput& in_raw, const IGroundQue
         {
             const WheelTelemetry& f = tel.wheel[0];
             const bool sliding = std::fabs(in.leg_out) > 0.1 || rear_loose > 0.3;   // a drift is the rider's own doing
-            const double use = f.grounded && in.front_brake < 0.2 && !crashed && !sliding
+            // (raw mode, grip_lean_margin <= 0: the rider leans until the tyres let go)
+            const double use = f.grounded && in.front_brake < 0.2 && !crashed && !sliding && s.assist.grip_lean_margin > 0
                                    ? std::fabs(f.lat_force) / std::max(mu_est * f.load, 1.0) : 0.0;
-            if (use > kFrontEase) lean_ease = std::max(kFrontEaseMin, lean_ease - kFrontEaseRate * (use - kFrontEase) * dt);
-            else lean_ease = std::min(1.0, lean_ease + kFrontEaseBack * dt);
+            front_use += (std::min(use, 1.5) - front_use) * std::min(1.0, dt / kFrontEaseUse);
+            if (front_use > kFrontEase) lean_ease = std::max(kFrontEaseMin, lean_ease - kFrontEaseRate * (front_use - kFrontEase) * dt);
+            else lean_ease = std::min(1.0, lean_ease + kFrontEaseBack * (kFrontEase - front_use) * dt);
         }
-        const double want = in.steer * lean_ease * std::min(max_lean, std::min(lean_grip, lean_speed)) - kLegLeanTrim * leg_ang;
-        const double slew = 2.2 * dt;                                   // rad/s target slew
-        lean_target += clampd(want - lean_target, -slew, slew);
+        // The stick's range maps to the lean this surface carries (followed
+        // slowly: rolling onto gravel re-scales a half-stick corner over half
+        // a second); what the tyres have left right now (drive / brake force,
+        // a sudden patch of paint) only caps it. A part-stick corner therefore
+        // keeps its lean when the throttle moves.
+        const double lean_cap = s.assist.grip_lean_margin > 0 ? lean_grip : 1e9;
+        const double lean_scale = std::min(max_lean, std::min(lean_speed,
+                s.assist.grip_lean_margin > 0 ? std::atan(s.assist.grip_lean_margin * mu_surf) : max_lean));
+        lean_limit = std::min(lean_scale, lean_cap);
+        // The rider's weight is part of the lean: 15 cm of hang-off is worth
+        // some 8 deg, and the grip margin is about lateral acceleration, not
+        // about the angle of the frame. So the cap applies to bike + rider:
+        // leaning in at part stick tightens the line as before (body
+        // english), leaning in at full stick stands the bike up under the
+        // rider instead of asking the tyres for a tenth of a g they do not
+        // have (full stick + half a body lean low-sided on dry asphalt).
+        const double body_k = front_w * s.rider.mass / (d.M * std::max(geo.com_height, 0.2));
+        const double body_ang = std::atan(body_k * rider_off.x);
+        const double body_rate = body_k * rider_vel.x;      // (the rider on the move is lean on the move)
+        const double want = clampd(in.steer * lean_ease * lean_scale + body_ang - kLegLeanTrim * leg_ang, -lean_cap, lean_cap) - body_ang;
+        // The target follows the stick at a limited rate, and that rate itself
+        // through a short lag (no corner where it starts or stops moving).
+        // With the front tyre unloaded (wheelie, flight) the lean loop has no
+        // say: the target follows the bike's own lean instead, so the loop
+        // picks the bike up where it is when the tyre comes back down.
+        {
+            const double slew = kLeanSlew * lerp(1.0, kLeanSlewLoose, rear_loose);
+            const double rate_des = clampd(kLeanFollow * (want - lean_target), -slew, slew) * front_w;
+            lean_trate += (rate_des - lean_trate) * std::min(1.0, dt / kLeanFollowLag);
+            lean_target += lean_trate * dt;
+            if (front_w < 1.0 && !crashed) {
+                const double cap_now = std::min(max_lean, lean_cap);
+                lean_target += (clampd(lean, -cap_now, cap_now) - lean_target) * (1.0 - front_w) * std::min(1.0, dt / kLeanTrack);
+            }
+        }
         const double blend = smoothstep(1.5, 4.0, av);
         // slow trim so the steady-state lean matches the request
+        // (only once the bike has settled on a steady target: integrating
+        // through the roll-in winds the trim up by the whole transient, the
+        // bike then over-leans by a quarter and takes two seconds to creep back)
         if (blend > 0.99 && front_w > 0.9 && !crashed)
-            lean_int = clampd(lean_int + (lean - lean_target) * dt, -0.12, 0.12);
+            lean_int = clampd(lean_int + (lean - lean_target) * dt * (1.0 - smoothstep(0.04, 0.20, std::fabs(lean_rate))) *
+                                                 (1.0 - smoothstep(0.02, 0.15, std::fabs(lean_trate))), -kLeanTrimMax, kLeanTrimMax);
         else
             lean_int *= 1.0 - std::min(1.0, dt / 0.5);
-        const double k_lean = 2.6, k_rate = 0.42, k_int = 1.5;
-        double a_c = grav * (std::tan(lean_target) + k_lean * (lean - lean_target) + k_rate * lean_rate + k_int * lean_int);
+        // The trim belongs to the lean it was learned at: it goes as the
+        // target moves away (kLeanTrimBleed per radian), instead of being
+        // carried into the next corner or the straight and unwound there
+        // over seconds (the bike stayed 2 deg off upright after a release).
+        lean_int *= 1.0 - std::min(1.0, kLeanTrimBleed * std::fabs(lean_trate) * dt);
+        // Closed loop: an inverted pendulum of height h steered to
+        //   lean'' = -wn^2 (lean - target) - 2 zeta wn lean',  wn^2 = stiff g / h,
+        // softer at speed, better damped with a higher `balance` (arcade).
+        const double h_roll = std::max(geo.com_height, 0.3);
+        // (and while the rear tyre is loose - locked, spinning, unloaded -
+        // the rider does not throw the bike about: the tail would follow)
+        const double stiff = kLeanStiff * lerp(1.0, kLeanStiffFast, smoothstep(kLeanFastLo, kLeanFastHi, av)) * lerp(1.0, kLeanStiffLoose, rear_loose);
+        const double zeta_l = lerp(kLeanZeta, kLeanZetaAssist, clampd((bal - 1.0) / 0.6, 0.0, 1.0)) + kLeanZetaFast * smoothstep(kLeanFastLo, kLeanFastHi, av) + kLeanZetaLoose * rear_loose;
+        const double k_rate = 2.0 * zeta_l * std::sqrt(stiff * h_roll / grav), k_int = kLeanTrim;
+        // (between walking pace and 12 km/h the rider's feet share the
+        // balancing - see the feet-down righting below - and the loop's
+        // counter-steer fades with them: the stick turns the bike at once
+        // instead of first steering away to tip it in)
+        const double fb = 1.0 - (1.0 - smoothstep(kFeetLo, kFeetHi, av)) * std::min(1.0, clampd(s.assist.low_speed_stability, 0.0, 2.0));
+        // (gravity is compensated at the lean the bike has, not the one it
+        // should have: tan() is convex, and with a far-away target the old
+        // form tan(target) + k (lean - target) balanced at a lean well short of it)
+        const double tan_t = std::tan(clampd(lean_target + body_ang, -1.1, 1.1)), tan_l = std::tan(clampd(lean + body_ang, -1.1, 1.1));
+        double a_c = grav * (tan_t + fb * (tan_l - tan_t + stiff * (lean - lean_target) + k_rate * (lean_rate + body_rate)) + k_int * lean_int);
         const double a_lim = 1.25 * grav * std::max(mu_est, 0.2);
         a_c = clampd(a_c, -a_lim, a_lim);
         const double ve = std::max(av, 2.5);
@@ -1152,18 +1367,34 @@ void BikeSim::Impl::substep(double dt, const BikeInput& in_raw, const IGroundQue
             else if (w[0].grounded) h = clampd(cs.pos.y - tel.wheel[0].contact_point.y, 0.5 * h, 2.5 * h);
             const double Ig = d.I.z + d.M * h * h;
             const double mgh = d.M * grav * h;
-            const double w_fd = (1.0 - smoothstep(1.5, 3.5, av)) * clampd(s.assist.low_speed_stability, 0.0, 2.0);
+            const double w_fd = (1.0 - smoothstep(kFeetLo, kFeetHi, av)) * clampd(s.assist.low_speed_stability, 0.0, 2.0);
             const double w_wh = (1.0 - front_w) * (w[1].grounded ? 1.0 : 0.0) * std::min(bal, 1.0) * smoothstep(1.0, 3.0, av);
             const double K = w_fd * 3.0 * mgh + w_wh * 3.0 * mgh;
-            // feet-down: hold the coordinated lean for the current turn; wheelie: a little stick authority
-            const double lean_turn = std::atan(clampd(vfwd * -om.y / grav, -0.45, 0.45));
-            const double lean_ref = K > 0 ? (w_fd * 3.0 * mgh * lean_turn + w_wh * 3.0 * mgh * in.steer * 0.10) / K : 0.0;
+            // feet-down: hold the lean the stick asks for (at walking pace that
+            // is next to upright); wheelie: a little stick authority.
+            // (Not the coordinated lean of the turn the bike happens to be in:
+            // that reference follows the bike, so between 9 and 11 km/h, where
+            // this spring and the lean loop are both strong, nothing anchored
+            // the lean - the loop counter-steered against the feet for as long
+            // as the stick was held and the bike turned the wrong way.)
+            const double lean_ref = K > 0 ? (w_fd * 3.0 * mgh * lean_target + w_wh * 3.0 * mgh * in.steer * 0.10) / K : 0.0;
             const double Dm = 2.0 * std::sqrt(std::max(K, 0.0) * Ig) * 0.8;
             // Apply as an angular acceleration purely about the heading axis
             // (T = I*alpha): with the bike pitched up, a plain torque about
             // `head` would leak into yaw through the unequal roll/yaw inertias.
             const Vec3 Ih = inertia_mul(head);
-            const double tau = -(K * (lean - lean_ref) + Dm * lean_rate);
+            double tau = -(K * (lean - lean_ref) + Dm * lean_rate);
+            // Arcade (balance above 1): the rider also throws the bike into
+            // the lean the stick is moving to, instead of waiting for the
+            // counter-steer to tip it (0.3 s before anything happened after
+            // a flick), and picks it up the same way on the way out. Only
+            // while the target is on the move, and never more than a firm
+            // shove: the tyres still do the cornering.
+            {
+                const double w_thr = clampd((bal - 1.0) / 0.6, 0.0, 1.0) * front_w * smoothstep(kFeetLo, kFeetHi, av) * (1.0 - rear_loose) *
+                                     smoothstep(0.05, 0.40, std::fabs(lean_trate)) * (crashed ? 0.0 : 1.0);
+                if (w_thr > 0) tau += w_thr * clampd(Ig * (lean_trate - lean_rate) / kThrowTime, -kThrowMax * mgh, kThrowMax * mgh);
+            }
             T += Ih * (tau / std::max(dot(Ih, head), 1e-6));
             // wheelie: nothing but the rear tyre resists yaw, so the rider also
             // damps the yaw rate towards the coordinated rate for the current lean
@@ -1208,7 +1439,18 @@ void BikeSim::Impl::substep(double dt, const BikeInput& in_raw, const IGroundQue
         const Vec3 nega = a_w * -1.0;
         const double Qc = dot(cross(front_rc - front_axis_pt, front_force), nega);
         const double Qg = dot(cross(om, Lspin[0]) * -1.0, nega);
-        const double Q = Qc + Qg + raw_torque + kerb_steer_q;
+        {
+            const double hold_w = std::min(bal, 1.0) * hands * front_w;
+            // ... and, slower and only up to a firm push, against the tyre's
+            // steady self-aligning load. (All of it at once threw the bars
+            // about on a kerb strike; none of it left the bars a third short
+            // of where the rider wanted them whenever the bike cornered more
+            // upright than its speed asks - hanging off, picking the bike up.)
+            if (kerb_steer_q == 0) arm_trail += (clampd(Qc, -kArmTrailMax, kArmTrailMax) - arm_trail) * std::min(1.0, dt / kArmTrail);
+            // (not in a slide: there the tyre's pull on the bars is what points the wheel down the road)
+            arm_hold += (clampd(-(Qg + arm_trail * (1.0 - rear_loose)) * hold_w, -kArmHoldMax, kArmHoldMax) - arm_hold) * std::min(1.0, dt / kArmHold);
+        }
+        const double Q = Qc + Qg + raw_torque + kerb_steer_q + arm_hold;
         const double cdamp = std::max(geo.steer_damping, 0.0) + kd_arm;
         double rate_new = (steer_rate + dt / Is * (Q + kp_arm * (steer_target - steer))) /
                           (1.0 + dt * cdamp / Is + dt * dt * kp_arm / Is);
@@ -1424,7 +1666,8 @@ void BikeSim::Impl::substep(double dt, const BikeInput& in_raw, const IGroundQue
             Vec3 tgt{};
             if (in_air && !crashed) {
                 const double hold = (1.0 - kEngFeetOff * in.feet_off) * (1.0 - kEngHandsOff * in.hands_off);
-                tgt = {in.body_fore * kEngPitchMax * hold, in.steer * kEngYawMax * hold * (1.0 - in.hands_off),
+                const double bars = hop_small ? 0.0 : smoothstep(kAirBarsLo, kAirBarsHi, unloaded_time);
+                tgt = {in.body_fore * kEngPitchMax * hold, in.steer * kEngYawMax * hold * (1.0 - in.hands_off) * bars,
                        in.body_lat * kEngRollMax * hold};
                 // a hop off the flat is too short to throw the bike about: the
                 // rider keeps it under them
@@ -1507,11 +1750,14 @@ void BikeSim::Impl::substep(double dt, const BikeInput& in_raw, const IGroundQue
     // sticks command rotation rates / a lay-over angle.
     bool spin_cmd = false;
     bool spin_pitch = false, spin_yaw = false, spin_roll = false;
+    double spin_yaw_w = 0;               // 0..1 how much of the yaw axis the bars have taken (the rest stays with the levelling)
     if (s.assist.air_spin > 0 && !crashed && !w[0].grounded && !w[1].grounded && unloaded_time > kAirDebounce) {
         const double g_ = clampd(s.assist.air_spin, 0, 1);
         auto dz = [](double x) { return std::fabs(x) <= kSpinDeadzone ? 0.0 : sgn(x) * (std::fabs(x) - kSpinDeadzone) / (1.0 - kSpinDeadzone); };
         // (no flips out of a hop off the flat: there is not the air for one)
-        const double cf = hop_small ? 0.0 : dz(in.body_fore), cy = dz(in.steer), cl = dz(in.body_lat);
+        // (nor a flat spin; and the bars come in with the air time, see kAirBarsLo)
+        const double cf = hop_small ? 0.0 : dz(in.body_fore), cl = dz(in.body_lat);
+        const double cy = hop_small ? 0.0 : dz(in.steer) * smoothstep(kAirBarsLo, kAirBarsHi, unloaded_time);
         const Vec3 wb = qrot_inv(q, om);                     // body rates: x pitch(+up), y yaw(+left), z roll(+left)
         Vec3 alpha_b{};
         if (cf != 0) { alpha_b.x = clampd(kSpinGain * (-cf * kSpinPitchRate - wb.x), -45.0, 45.0); spin_cmd = spin_pitch = true; }
@@ -1519,12 +1765,18 @@ void BikeSim::Impl::substep(double dt, const BikeInput& in_raw, const IGroundQue
         // stays a spin whatever the pitch (the levelling below keeps holding
         // pitch and roll meanwhile)
         if (cy != 0) {
-            const double a_yaw = clampd(kSpinGain * (-cy * kSpinYawRate - om.y), -45.0, 45.0);
+            // (progressive: a stick held half over - the corner the bike
+            // left the ground in - asks for a ninth of the full rate and
+            // leaves most of the yaw axis to the levelling, which keeps the
+            // bike near its flight path; full stick is the full spin)
+            spin_yaw_w = std::fabs(cy);
+            const double a_yaw = spin_yaw_w * clampd(kSpinGain * (-cy * spin_yaw_w * kSpinYawRate - om.y), -45.0, 45.0);
             alpha_b = alpha_b + qrot_inv(q, Y * a_yaw);
             // ... and without the wheels' gyroscopic kick (it would roll the
             // bike over at this yaw rate): assist, not physics
-            T += (cross(om, Lspin[0]) + cross(om, Lspin[1])) * g_;
-            spin_cmd = spin_yaw = true;
+            T += (cross(om, Lspin[0]) + cross(om, Lspin[1])) * (g_ * spin_yaw_w);
+            spin_cmd = true;
+            spin_yaw = spin_yaw_w > 0.5;
         }
         if (cl != 0 && std::fabs(pitch) < 60.0 * kDeg && up.y > 0) {
             const double a_roll = clampd(kSpinRollK * (cl * kSpinRollAngle - lean) - kSpinRollC * lean_rate, -kSpinRollAcc, kSpinRollAcc);
@@ -1540,7 +1792,7 @@ void BikeSim::Impl::substep(double dt, const BikeInput& in_raw, const IGroundQue
         // zero. Applied as an angular acceleration (T = I * alpha).
         const double hold = clampd(s.assist.air_stability, 0, 1)
                 * (1.0 - clampd(std::max(hop_small ? 0.0 : std::fabs(in.body_fore), std::fabs(in.body_lat)), 0.0, 1.0))
-                * ((spin_pitch || spin_roll) ? 0.0 : 1.0);
+                * ((spin_pitch || spin_roll) ? 0.0 : 1.0) * smoothstep(0.0, kAirLevelIn, unloaded_time);
         if (hold > 0) {
             const double vh = std::sqrt(v.x * v.x + v.z * v.z);
             const double path = clampd(std::atan2(v.y, std::max(vh, 1.0)), -30.0 * kDeg, 30.0 * kDeg);
@@ -1552,9 +1804,9 @@ void BikeSim::Impl::substep(double dt, const BikeInput& in_raw, const IGroundQue
             // (v3) and point the bike down its flight path again (after a whip
             // or a flat spin), by the shorter way round
             double a_yaw = 0;
-            if (vh > 3.0 && up.y > 0.3 && !spin_yaw) {
+            if (vh > 3.0 && up.y > 0.3 && spin_yaw_w < 1.0) {
                 const double err = std::atan2(dot(v, right_h), dot(v, head));   // + = path is to the right of the nose
-                a_yaw = clampd(-(0.6 * k * err) - c * om.y, -40.0, 40.0);      // yaw right = -Y
+                a_yaw = clampd(-(0.6 * k * err) - c * om.y, -40.0, 40.0) * (1.0 - spin_yaw_w);      // yaw right = -Y
             }
             const Vec3 alpha_b = qrot_inv(q, right * a_pitch + head * a_roll + Y * a_yaw);
             T += qrot(q, mul(d.I, alpha_b)) * hold;
@@ -1660,6 +1912,9 @@ void BikeSim::Impl::substep(double dt, const BikeInput& in_raw, const IGroundQue
     tel.lift_control = lift_cut;
     tel.hop_count = hop_count;
     tel.manual_pull = pull_torque;
+    tel.lean_target = lean_target;
+    tel.lean_limit = lean_limit;
+    tel.lean_ease = lean_ease;
 }
 
 // ============================================================================

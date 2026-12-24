@@ -13,6 +13,8 @@ struct PowertrainState {
 
 struct PowertrainOut {
     double wheel_torque = 0;   // N m at the rear wheel (- = regen)
+    double sat_throttle = 1;   // throttle past which the power / voltage limit sets the torque
+    double torque_full_scale = 0; // N m at the wheel the map's whole phase current would give
     double dtorque_dspin = 0;  // d(wheel_torque)/d(wheel spin), <= 0
     double motor_torque = 0;   // N m at the shaft
     double phase_current = 0;  // A (magnitude)
@@ -42,6 +44,13 @@ PowertrainOut powertrain_eval(const PowertrainSpec& s, const PowertrainState& st
                               double throttle, PowerMap map, int regen_level,
                               double wheel_spin, double wheel_radius,
                               double regen_scale = 1.0);
+
+// The same with the map given as parameters (the sim blends power_frac,
+// phase_frac and curve over a moment when the rider switches maps).
+PowertrainOut powertrain_eval_params(const PowertrainSpec& s, const PowertrainState& st,
+                                     double throttle, const PowerMapParams& mp, int regen_level,
+                                     double wheel_spin, double wheel_radius,
+                                     double regen_scale = 1.0);
 
 // Integrate SoC, sag and temperatures using the currents of `out`.
 void powertrain_integrate(const PowertrainSpec& s, PowertrainState& st,

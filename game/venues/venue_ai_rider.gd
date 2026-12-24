@@ -32,6 +32,7 @@ var curvature_preview := 0.5
 var max_steer := 1.0
 var lean_gain := 2.4
 var loose_gain := 0.25
+var dirt_gain := 0.5
 var max_lean := deg_to_rad(40.0)
 var settle_time := 0.6
 
@@ -276,6 +277,11 @@ func _physics_process(_delta: float) -> void:
 	var lg := lean_gain * fast
 	if int(t.get("front_surface", 0)) >= 5:
 		lg *= loose_gain
+	elif int(t.get("front_surface", 0)) == 4:
+		# Packed dirt: the bike now answers the stick in half a second and
+		# without the old creep, and at the full gain this loop swung the big
+		# bike from lock to lock on the way into a jump face.
+		lg *= dirt_gain
 	var steer := clampf(lean / maxf(cap, 0.03) + lg * (lean - lean_now), -max_steer, max_steer)
 	if v < 2.5:
 		steer = clampf(lean / maxf(cap, 0.03), -max_steer, max_steer)

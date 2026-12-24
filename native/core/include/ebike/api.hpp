@@ -345,6 +345,13 @@ struct BikeTelemetry {
     // Nose-up torque (N m) the rider's pull on the bars is adding right now
     // (weight thrown back with the rear wheel on the ground; see v4 notes).
     double manual_pull = 0;
+    // (additions, v5: control feel) what the lean controller is steering for:
+    // the lean it wants right now (rad, follows the stick), the lean a full
+    // stick would ask for at this speed and grip (rad), and the share of that
+    // the rider is using while the front tyre is at its limit (0..1).
+    double lean_target = 0;
+    double lean_limit = 0;
+    double lean_ease = 1;
 };
 
 // --------------------------------------------------------------------- sim --
